@@ -1,0 +1,128 @@
+"""启动自检测试。
+
+这些配置错误不会让进程崩溃，只会让系统静默失效——比如 memory 仓储配 celery 队列，
+用户提交后任务永远停在排队。所以必须有断言把这类组合钉住。
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+from app.config import Settings
+from app.infra import preflight
+from app.infra.preflight import ERROR, WARNING, check_config, run_preflight
+
+
+def _settings(**overrides: object) -> Settings:
+    base: dict[str, object] = {
+        "API_KEYS": "k1",
+        "REPOSITORY": "db",
+        "EVENT_BUS": "redis",
+        "QUEUE_BACKEND": "celery",
+        "DATABASE_URL": "postgresql+asyncpg://u:p@h:5432/d",
+        "AI_LABEL_ENABLED": True,
+        "VIDEO_MODE": "image2video",
+    }
+    base.update(overrides)
+    return Settings(_env_file=None, **base)  # type: ignore[call-arg]
+
+
+def _levels(findings: list[preflight.Finding]) -> list[str]:
+    return [f.level for f in findings]
+
+
+def _messages(findings: list[preflight.Finding]) -> str:
+    return " ".join(f.message for f in findings)
+
+
+def test_production_combo_is_clean() -> None:
+    findings = check_config(_settings(), font_file="/usr/share/fonts/x.ttf")
+
+    assert findings == []
+
+
+def test_missing_api_keys_warns_about_open_paid_endpoints() -> None:
+    findings = check_config(_settings(API_KEYS=""), font_file="/f.ttf")
+
+    assert WARNING in _levels(findings)
+    assert "API_KEYS" in _messages(findings)
+
+
+def test_celery_with_memory_repository_is_an_error() -> None:
+    """worker 看不到 API 进程的内存仓储，任务会永久排队。"""
+    findings = check_config(_settings(REPOSITORY="memory"), font_file="/f.ttf")
+
+    assert ERROR in _levels(findings)
+    assert "REPOSITORY=db" in _messages(findings)
+
+
+def test_celery_with_memory_bus_is_an_error() -> None:
+    findings = check_config(_settings(EVENT_BUS="memory"), font_file="/f.ttf")
+
+    assert ERROR in _levels(findings)
+    assert "EVENT_BUS=redis" in _messages(findings)
+
+
+def test_memory_mode_without_celery_is_fine_for_local_dev() -> None:
+    findings = check_config(
+        _settings(
+            REPOSITORY="memory",
+            EVENT_BUS="memory",
+            QUEUE_BACKEND="memory",
+            DATABASE_URL="",
+            API_KEYS="local",
+        ),
+        font_file="/f.ttf",
+    )
+
+    assert findings == [], "本地全内存模式是合法组合，不应报错"
+
+
+def test_disabled_ai_label_warns() -> None:
+    findings = check_config(_settings(AI_LABEL_ENABLED=False), font_file="/f.ttf")
+
+    assert WARNING in _levels(findings)
+    assert "AI_LABEL_ENABLED" in _messages(findings)
+
+
+def test_missing_font_blocks_ai_label() -> None:
+    findings = check_config(_settings(), font_file="")
+
+    assert ERROR in _levels(findings)
+    assert "字体" in _messages(findings)
+
+
+def test_s3_storage_without_bucket_is_an_error() -> None:
+    findings = check_config(
+        _settings(STORAGE_BACKEND="s3", S3_BUCKET=""), font_file="/f.ttf"
+    )
+
+    assert ERROR in _levels(findings)
+    assert "S3_BUCKET" in _messages(findings)
+
+
+def test_invalid_video_mode_is_an_error() -> None:
+    findings = check_config(_settings(VIDEO_MODE="hybrid"), font_file="/f.ttf")
+
+    assert ERROR in _levels(findings)
+    assert "VIDEO_MODE" in _messages(findings)
+
+
+def test_run_preflight_logs_errors(caplog) -> None:  # type: ignore[no-untyped-def]
+    with caplog.at_level(logging.WARNING, logger="app.infra.preflight"):
+        run_preflight(_settings(REPOSITORY="memory"), font_file="/f.ttf")
+
+    assert any(r.levelno == logging.ERROR for r in caplog.records)
+    assert "REPOSITORY=db" in caplog.text
+
+
+def test_font_detection_used_when_not_injected(monkeypatch, tmp_path: Path) -> None:
+    """不传 font_file 时应走真实探测；探测到字体则不应报字体错误。"""
+    fake_font = tmp_path / "f.ttf"
+    fake_font.write_bytes(b"\x00")
+    monkeypatch.setattr(preflight, "detect_font_file", lambda: str(fake_font))
+
+    findings = check_config(_settings())
+
+    assert findings == []

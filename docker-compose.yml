@@ -1,0 +1,120 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: aigc
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports: ["5432:5432"]
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d aigc"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # 一次性迁移任务：api / worker 启动前必须先把表建好。
+  # 原先靠人手动 exec alembic，容易漏；这里做成依赖前置条件。
+  migrate:
+    build: .
+    command: alembic upgrade head
+    # 容器内必须连服务名而不是 localhost，且必须脱离 memory 模式，
+    # 否则 api 与 worker 各自持有独立的内存仓储，任务永远看不到彼此的数据。
+    environment:
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/aigc
+      REDIS_URL: redis://redis:6379/0
+      REPOSITORY: db
+      EVENT_BUS: redis
+      QUEUE_BACKEND: celery
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build: .
+    command: uvicorn app.api.routes:app --host 0.0.0.0 --port 8000
+    environment:
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/aigc
+      REDIS_URL: redis://redis:6379/0
+      REPOSITORY: db
+      EVENT_BUS: redis
+      QUEUE_BACKEND: celery
+    env_file: .env
+    ports: ["8000:8000"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    volumes: ["./storage:/app/storage"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/health')\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  worker:
+    build: .
+    # celery_app 模块导出 celery_app；用明确的属性名，避免依赖别名
+    command: celery -A app.workers.celery_app:celery_app worker --loglevel=info --concurrency=2
+    environment:
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/aigc
+      REDIS_URL: redis://redis:6379/0
+      REPOSITORY: db
+      EVENT_BUS: redis
+      QUEUE_BACKEND: celery
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    volumes: ["./storage:/app/storage"]
+    # worker 崩了必须自动拉起，否则任务会永久停在队列里
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.workers.celery_app:celery_app inspect ping -d celery@$$HOSTNAME"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 30s
+
+  beat:
+    build: .
+    command: celery -A app.workers.beat:celery_app beat --loglevel=info
+    environment:
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/aigc
+      REDIS_URL: redis://redis:6379/0
+      REPOSITORY: db
+      EVENT_BUS: redis
+      QUEUE_BACKEND: celery
+    env_file: .env
+    depends_on:
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    volumes: ["./storage:/app/storage"]
+    restart: unless-stopped
+
+volumes:
+  pgdata:

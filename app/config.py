@@ -1,0 +1,153 @@
+from functools import lru_cache
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    APP_NAME: str = "AIGC_FREE"
+    LOG_LEVEL: str = "INFO"
+
+    DATABASE_URL: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/aigc"
+    REDIS_URL: str = "redis://localhost:6379/0"
+    # 数据库兜底：连接超时防止 DNS/网络挂起，语句超时防止锁等待拖死 worker，
+    # pool_pre_ping 防止拿到已被服务端断开的死连接。
+    DB_CONNECT_TIMEOUT: float = 10.0
+    DB_COMMAND_TIMEOUT: float = 30.0
+    DB_POOL_SIZE: int = 5
+    DB_MAX_OVERFLOW: int = 10
+    DB_POOL_RECYCLE: int = 1800
+    DB_POOL_PRE_PING: bool = True
+    # Redis 兜底：没有 socket 超时时，一次网络抖动就能让 SSE / 事件发布永久挂住
+    REDIS_SOCKET_TIMEOUT: float = 5.0
+    REDIS_CONNECT_TIMEOUT: float = 5.0
+    REDIS_PUBLISH_RETRIES: int = 2
+
+    # 运行模式：memory 便于本地无依赖跑通，db / redis / celery 用于生产
+    REPOSITORY: str = "memory"  # memory | db
+    EVENT_BUS: str = "memory"  # memory | redis
+    QUEUE_BACKEND: str = "memory"  # memory | celery
+
+    STORAGE_BACKEND: str = "local"  # local | s3
+    LOCAL_STORAGE_DIR: str = "./storage"
+    MEDIA_URL_PREFIX: str = "/media"
+    FFMPEG_BINARY: str = "ffmpeg"  # 可为命令名或绝对路径
+    # ffmpeg 合成超时（秒）。挂起会让任务永久卡在 composing 状态
+    FFMPEG_TIMEOUT: float = 900.0
+    # ---------------- AI 生成内容标识（合规） ----------------
+    # 《人工智能生成合成内容标识办法》要求视频起始画面有显著标识、文件元数据有隐式标识。
+    # 关闭标识属于合规风险，仅在内部测试时使用。
+    AI_LABEL_ENABLED: bool = True
+    AI_LABEL_TEXT: str = "AI生成"
+    AI_LABEL_FONT_SIZE: int = 36
+    AI_LABEL_SECONDS: float = 3.0
+    # 中文字体文件路径；留空时由 ffmpeg 通过 fontconfig 解析，容器内可能缺中文字体
+    AI_LABEL_FONT_FILE: str = ""
+    # 隐式标识里的服务提供者名称或编码
+    AI_LABEL_PROVIDER_NAME: str = "AIGC_FREE"
+    S3_BUCKET: str = ""
+    S3_ENDPOINT: str = ""
+    S3_ACCESS_KEY: str = ""
+    S3_SECRET_KEY: str = ""
+
+    CORS_ORIGINS: str = "http://localhost:5173"
+    RETENTION_DAYS: int = 7
+    # SSE 事件流兜底：心跳防止反代按空闲断连；定期回读状态覆盖丢事件；
+    # 总时长上限避免连接永久挂着。
+    SSE_HEARTBEAT_SECONDS: float = 15.0
+    SSE_STATUS_POLL_SECONDS: float = 30.0
+    SSE_MAX_SECONDS: float = 3600.0
+
+    # ---------------- 鉴权与限流 ----------------
+    # API_KEYS 为空表示关闭鉴权（仅限本地开发）；生产必须配置，格式：key1,key2
+    API_KEYS: str = ""
+    # 每个身份每分钟允许的请求数（读接口）
+    RATE_LIMIT_PER_MINUTE: int = 120
+    # 每个身份每分钟允许的「提交任务」次数——提交会触发付费 AI 调用，必须更严
+    RATE_LIMIT_CREATE_PER_MINUTE: int = 6
+    # 全局同时在跑的任务上限，防止并发提交把余额刷爆
+    MAX_CONCURRENT_PROJECTS: int = 3
+    # 单个身份同时在跑的任务上限
+    MAX_CONCURRENT_PROJECTS_PER_KEY: int = 2
+
+    # Celery 长任务超时（秒）。视频生成是分钟级，必须有上限，
+    # 否则一个卡死的任务会永久占住 worker 槽位。
+    CELERY_TASK_SOFT_TIME_LIMIT: int = 1800
+    CELERY_TASK_TIME_LIMIT: int = 1900
+
+    DEFAULT_STYLE: str = "cinematic"
+    DEFAULT_VIDEO_SECONDS: float = 5.0
+    MAX_PARALLEL_SCENES: int = 4
+
+    LLM_PROVIDER: str = "openai"
+    IMAGE_PROVIDER: str = "openai"
+    VIDEO_PROVIDER: str = "kling"
+    TTS_PROVIDER: str = "edge"
+
+    # image2video: 文生图→图生视频（多分镜一致性强）；text2video: 提示词一步成片（单镜头）
+    VIDEO_MODE: str = "image2video"  # image2video | text2video
+    T2V_API_BASE_URL: str = ""  # 文生视频 API 根地址，留空表示未配置
+    T2V_API_KEY: str = ""
+    T2V_MODEL: str = ""
+    T2V_TIMEOUT: float = 300.0
+    T2V_POLL_INTERVAL: float = 5.0
+    T2V_SUBMIT_PATH: str = "/v1/videos/generations"
+    T2V_TASK_PATH: str = "/v1/videos/generations/{task_id}"
+
+    PROVIDER_RETRIES: int = 3
+    PROVIDER_BACKOFF: float = 1.0
+    # 单次尝试的硬上限（秒）。HTTP 调用有 httpx timeout 兜着，但 Edge TTS 的
+    # websocket 流没有，必须靠这层 wait_for 才能不挂死。
+    PROVIDER_ATTEMPT_TIMEOUT: float = 120.0
+    # 退避上限：3 次重试的理论等待是 1+2+4，加大重试次数时不至于指数爆炸
+    PROVIDER_MAX_BACKOFF: float = 30.0
+    EDGE_TTS_TIMEOUT: float = 60.0
+
+    OPENAI_API_KEY: str = ""
+    OPENAI_BASE_URL: str = "https://api.openai.com/v1"
+    OPENAI_LLM_MODEL: str = "gpt-4o-mini"
+    OPENAI_IMAGE_MODEL: str = "dall-e-3"
+    OPENAI_IMAGE_SIZE: str = "1024x1024"
+    OPENAI_TIMEOUT: float = 60.0
+
+    KLING_ACCESS_KEY: str = ""
+    KLING_SECRET_KEY: str = ""
+    KLING_BASE_URL: str = "https://api.klingai.com"
+    KLING_VIDEO_MODEL: str = "kling-v1-6"
+    KLING_TIMEOUT: float = 300.0
+    KLING_POLL_INTERVAL: float = 5.0
+
+    EDGE_TTS_VOICE: str = "zh-CN-XiaoxiaoNeural"
+
+    # 硅基流动（SiliconFlow）：一个密钥覆盖 LLM / 生图 / 视频 / 语音
+    SILICONFLOW_API_KEY: str = ""
+    SILICONFLOW_BASE_URL: str = "https://api.siliconflow.cn/v1"
+    SILICONFLOW_LLM_MODEL: str = "Qwen/Qwen3-8B"
+    SILICONFLOW_IMAGE_MODEL: str = "Kwai-Kolors/Kolors"
+    SILICONFLOW_IMAGE_SIZE: str = "1024x1024"
+    SILICONFLOW_VIDEO_MODEL: str = "MiniMaxAI/MiniMax-H3"
+    SILICONFLOW_VIDEO_RESOLUTION: str = "768p"  # 480p | 768p
+    SILICONFLOW_TTS_MODEL: str = "FunAudioLLM/CosyVoice2-0.5B"
+    SILICONFLOW_TTS_VOICE: str = "FunAudioLLM/CosyVoice2-0.5B:anna"
+    SILICONFLOW_TIMEOUT: float = 120.0
+    SILICONFLOW_VIDEO_TIMEOUT: float = 900.0
+    SILICONFLOW_VIDEO_POLL_INTERVAL: float = 10.0
+    SILICONFLOW_ENABLE_WATERMARK: bool = True
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        return [item.strip() for item in self.CORS_ORIGINS.split(",") if item.strip()]
+
+    @property
+    def api_key_list(self) -> list[str]:
+        return [item.strip() for item in self.API_KEYS.split(",") if item.strip()]
+
+    @property
+    def auth_enabled(self) -> bool:
+        return bool(self.api_key_list)
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

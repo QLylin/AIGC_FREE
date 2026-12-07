@@ -1,0 +1,16 @@
+{
+  "scenes": [
+    {
+      "narration": "夜色下的赛博城市，霓虹在雨里闪烁。",
+      "image_prompt": "cyberpunk city street at night, neon reflections on wet asphalt, cinematic lighting",
+      "motion_prompt": "slow dolly in, light rain falling",
+      "duration_seconds": 5.0
+    },
+    {
+      "narration": "一只猫从巷口走出，脚步轻得像风。",
+      "image_prompt": "a small black cat walking out of an alley, neon rim light, shallow depth of field",
+      "motion_prompt": "tracking shot following the cat, subtle camera shake",
+      "duration_seconds": 5.0
+    }
+  ]
+}

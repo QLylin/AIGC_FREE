@@ -1,0 +1,13 @@
+{
+  "terminal.integrated.profiles.windows": {
+    "Git Bash (AIGC_FREE)": {
+      "path": "D:\\ProgramFiles\\Git\\bin\\bash.exe",
+      "args": ["--login", "-i"]
+    }
+  },
+  "terminal.integrated.defaultProfile.windows": "Git Bash (AIGC_FREE)",
+  "terminal.integrated.shellIntegration.enabled": true,
+  "files.associations": {
+    "*.sh": "shellscript"
+  }
+}

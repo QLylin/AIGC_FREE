@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: aigc
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -e ".[dev]"
+      - run: ruff check app tests scripts
+      - run: python -m compileall -q app tests scripts
+      - run: pytest -q
+      - name: 本地全链路冒烟（demo Provider，不产生费用）
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+          python scripts/smoke_local.py
+      - run: alembic upgrade head
+        env:
+          DATABASE_URL: postgresql+asyncpg://postgres:postgres@localhost:5432/aigc
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+  image:
+    runs-on: ubuntu-latest
+    needs: [backend, frontend]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: aigc-free:ci
+      # 这些断言本机 Docker 起不来时无法验证，必须由 CI 兜底：
+      # 镜像里少了中文字体，drawtext 会直接失败，合规标识反而变成合成故障。
+      - name: 镜像自检（迁移脚本 / 中文字体 / 中文 drawtext）
+        run: |
+          docker run --rm aigc-free:ci bash -c '
+            set -e
+            test -f /app/alembic.ini || { echo "缺少 alembic.ini"; exit 1; }
+            test -d /app/migrations/versions || { echo "缺少迁移脚本"; exit 1; }
+            FONT=$(fc-match -f "%{file}" "Noto Sans CJK SC")
+            echo "font=$FONT"
+            test -f "$FONT" || { echo "缺少中文字体"; exit 1; }
+            ffmpeg -v error -f lavfi -i color=c=black:s=320x180:d=1 \
+              -vf "drawtext=fontfile=$FONT:text=AI生成:fontsize=24:fontcolor=white:box=1:boxcolor=black@0.4" \
+              -frames:v 1 -y /tmp/label.png
+            test -s /tmp/label.png || { echo "drawtext 中文渲染失败"; exit 1; }
+            echo "镜像自检通过"
+          '

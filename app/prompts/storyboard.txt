@@ -1,0 +1,33 @@
+你是一名资深短视频编导。请把下面的主题拆分成 {{scene_count}} 个连续分镜，用于自动生成短视频。
+
+主题：{{topic}}
+画面风格：{{style}}
+每个分镜时长：{{seconds_per_scene}} 秒
+
+要求：
+1. 分镜之间要有叙事递进，第一幕交代环境与主体，最后一幕给出收束。
+2. narration 是中文旁白，每幕 1~2 句，不要出现「第一幕」「分镜」这类词。
+3. image_prompt 用于文生图：描述画面主体、具体动作、场景、光线色温与氛围，使用英文，不要写镜头运动。它是画面描述，不要只写主题词。
+4. motion_prompt 是文生视频的核心提示词，必须同时包含下面四项，使用英文，写成一整段连贯描述：
+   - 主体在做什么：具体动作或状态变化，不要写「一个人站着」这种静态描述
+   - 镜头怎么动：只选一种运镜（推进 / 拉远 / 横摇 / 跟随 / 环绕），不要多种叠加
+   - 光线与氛围：主光方向与色温、氛围词（宁静 / 紧张 / 温暖 / 冷峻）
+   - 结束状态：镜头结束时画面停在什么样子，避免结尾飘忽
+5. motion_prompt 的写法示例（仅为格式参考，不要照抄内容）：
+   "A tabby cat walks calmly along a rain-soaked cyberpunk street, tail swaying gently,
+   low-angle camera slowly tracking forward, cyan and magenta neon reflections on wet asphalt,
+   quiet and slightly lonely mood, ending with the cat fading into neon haze deep in the alley."
+6. 所有分镜保持主体与画风一致，避免出现互相矛盾的设定。
+7. 不要输出解释文字。
+
+只输出 JSON，结构如下：
+{
+  "scenes": [
+    {
+      "narration": "中文旁白",
+      "image_prompt": "english subject, action, scene, lighting description",
+      "motion_prompt": "english action + one camera move + lighting mood + ending state",
+      "duration_seconds": {{seconds_per_scene}}
+    }
+  ]
+}

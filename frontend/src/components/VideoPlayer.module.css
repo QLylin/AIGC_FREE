@@ -1,0 +1,57 @@
+.player {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: flex-start;
+}
+
+.video {
+  width: 100%;
+  max-height: 480px;
+  border-radius: 8px;
+  background: #000000;
+}
+
+.download {
+  padding: 8px 16px;
+  border: 1px solid var(--color-border-secondary);
+  border-radius: 8px;
+  color: var(--color-text-primary);
+  font-size: 13px;
+  text-decoration: none;
+}
+
+.aiNotice {
+  margin: 0;
+  padding: 6px 10px;
+  border-left: 3px solid var(--color-accent);
+  background: var(--color-background-tertiary);
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.download:hover {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+}
+
+.download:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 200px;
+  border: 1px dashed var(--color-border-secondary);
+  border-radius: 8px;
+  background: var(--color-background-tertiary);
+}
+
+.placeholderText {
+  font-size: 13px;
+  color: var(--color-text-tertiary);
+}

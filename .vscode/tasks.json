@@ -1,0 +1,80 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "AIGC_FREE: 启动开发服务",
+      "detail": "启动 API(8000) + 前端(5173)，等价于 bash scripts/dev.sh",
+      "type": "shell",
+      "command": "scripts/dev.sh",
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "PYTHON_BIN": "C:\\Users\\Assess\\.workbuddy\\binaries\\python\\versions\\3.13.12\\python.exe",
+          "NPM_BIN": "C:\\Users\\Assess\\.workbuddy\\binaries\\node\\versions\\22.22.2-6\\npm.cmd"
+        },
+        "shell": {
+          "executable": "D:\\ProgramFiles\\Git\\bin\\bash.exe",
+          "args": []
+        }
+      },
+      "problemMatcher": [],
+      "presentation": {
+        "echo": true,
+        "reveal": "always",
+        "focus": true,
+        "panel": "dedicated",
+        "clear": true
+      },
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      }
+    },
+    {
+      "label": "AIGC_FREE: 冒烟测试（生成占位视频）",
+      "detail": "用 ffmpeg 生成占位素材，验证分镜→生图→生视频→配音→合成全链路",
+      "type": "shell",
+      "command": "${env:PYTHON_BIN} scripts/smoke_demo.py",
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "PYTHON_BIN": "C:\\Users\\Assess\\.workbuddy\\binaries\\python\\versions\\3.13.12\\python.exe"
+        },
+        "shell": {
+          "executable": "D:\\ProgramFiles\\Git\\bin\\bash.exe",
+          "args": []
+        }
+      },
+      "problemMatcher": [],
+      "presentation": {
+        "echo": true,
+        "reveal": "always",
+        "panel": "shared",
+        "clear": true
+      }
+    },
+    {
+      "label": "AIGC_FREE: 后端测试",
+      "detail": "运行 pytest 全量测试",
+      "type": "shell",
+      "command": "${env:PYTHON_BIN} -m pytest -q",
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "PYTHON_BIN": "C:\\Users\\Assess\\.workbuddy\\binaries\\python\\versions\\3.13.12\\python.exe"
+        },
+        "shell": {
+          "executable": "D:\\ProgramFiles\\Git\\bin\\bash.exe",
+          "args": []
+        }
+      },
+      "problemMatcher": [],
+      "presentation": {
+        "echo": true,
+        "reveal": "always",
+        "panel": "shared",
+        "clear": true
+      }
+    }
+  ]
+}
