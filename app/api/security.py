@@ -19,9 +19,11 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 
 from app.config import Settings
 from app.core.exceptions import NotFoundError, RateLimitError, UnauthorizedError
@@ -182,8 +184,87 @@ class ConcurrencyGate:
         self._by_principal.clear()
 
 
+class DailyQuota:
+    """按自然日统计的提交配额（每身份 + 全站）。
+
+    限流解决的是「一分钟内刷多少次」，解决不了「一天能烧多少钱」：
+    即便限制每分钟 6 次，一个泄漏的 key 持续 24 小时也能提交 8640 次任务。
+    真正的成本闸门必须落在「每天多少个任务」上，所以单独做一层。
+
+    计数存在进程内存，与限流、并发闸门同一口径：单进程精确，多副本各自计数
+    （整体偏松但仍在）。要精确全局限额需要落 Redis，规模到了再说。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._per_principal: dict[str, tuple[str, int]] = {}
+        self._global: tuple[str, int] = ("", 0)
+
+    def consume(
+        self,
+        principal_id: str,
+        *,
+        per_key_limit: int,
+        global_limit: int,
+        now: datetime | None = None,
+    ) -> None:
+        """占用一个当日名额；超限抛 RateLimitError，并告知多久后重置。"""
+        if per_key_limit <= 0 and global_limit <= 0:
+            return
+
+        moment = now or datetime.now()
+        day = moment.date().isoformat()
+        retry_after = _seconds_to_midnight(moment)
+
+        with self._lock:
+            global_day, global_count = self._global
+            if global_day != day:
+                global_day, global_count = day, 0
+
+            key_day, key_count = self._per_principal.get(principal_id, (day, 0))
+            if key_day != day:
+                key_day, key_count = day, 0
+
+            if global_limit > 0 and global_count >= global_limit:
+                logger.warning("全站日额度用尽：%s/%s", global_count, global_limit)
+                raise RateLimitError(
+                    "全站今日生成额度已用完，请明天再试",
+                    retry_after=retry_after,
+                )
+            if per_key_limit > 0 and key_count >= per_key_limit:
+                logger.warning(
+                    "日额度用尽 principal=%s %s/%s", principal_id, key_count, per_key_limit
+                )
+                raise RateLimitError(
+                    f"今日生成额度已用完（{per_key_limit} 个/天），明日 00:00 重置",
+                    retry_after=retry_after,
+                )
+
+            self._per_principal[principal_id] = (key_day, key_count + 1)
+            self._global = (global_day, global_count + 1)
+
+    def used(self, principal_id: str, *, now: datetime | None = None) -> int:
+        """当日已用额度，便于测试与排障。"""
+        day = (now or datetime.now()).date().isoformat()
+        with self._lock:
+            key_day, key_count = self._per_principal.get(principal_id, (day, 0))
+        return key_count if key_day == day else 0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._per_principal.clear()
+            self._global = ("", 0)
+
+
+def _seconds_to_midnight(moment: datetime) -> int:
+    """到次日 00:00 的秒数，用于 Retry-After。"""
+    tomorrow = datetime.combine(moment.date() + timedelta(days=1), datetime.min.time())
+    return max(1, int((tomorrow - moment).total_seconds()))
+
+
 rate_limiter = RateLimiter()
 concurrency_gate = ConcurrencyGate()
+daily_quota = DailyQuota()
 
 
 def ensure_owner(project_owner: str | None, principal: Principal) -> None:

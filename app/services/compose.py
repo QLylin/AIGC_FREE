@@ -46,12 +46,33 @@ class ComposeInput:
 def _escape_filter_path(path: Path) -> str:
     text = str(path).replace("\\", "/")
     return text.replace(":", "\\:").replace("'", "\\'")
-
-
 def _concat_path(path: str) -> str:
     """concat 清单按自身所在目录解析相对路径，因此统一写绝对路径 + 正斜杠。"""
     text = str(Path(path).resolve()).replace("\\", "/")
     return text.replace("'", "'\\''")
+
+
+def _even(value: float) -> int:
+    """yuv420p 要求宽高为偶数，奇数会直接导致编码失败。"""
+    rounded = int(round(value))
+    return rounded + 1 if rounded % 2 else rounded
+
+
+def size_for_aspect(aspect_ratio: str, *, base: int = 720) -> tuple[int, int] | None:
+    """把 "16:9" 换算成偶数像素的目标尺寸；无法解析时返回 None（不归一化）。
+
+    以短边 720 为基准：16:9 → 1280×720，9:16 → 720×1280，1:1 → 720×720。
+    """
+    try:
+        width_part, height_part = aspect_ratio.split(":")
+        ratio = float(width_part) / float(height_part)
+    except (AttributeError, ValueError, ZeroDivisionError):
+        return None
+    if ratio <= 0:
+        return None
+    if ratio >= 1:
+        return _even(base * ratio), _even(base)
+    return _even(base), _even(base / ratio)
 
 
 class ComposeService:
@@ -65,6 +86,8 @@ class ComposeService:
         target_size: tuple[int, int] | None = None,
         ai_label: AiLabelOptions | None = None,
         provider_name: str = "",
+        bgm_path: str | None = None,
+        bgm_volume: float = 0.15,
     ) -> None:
         self.storage_dir = Path(storage_dir)
         self.storage_dir.mkdir(parents=True, exist_ok=True)
@@ -75,7 +98,20 @@ class ComposeService:
         # AI 生成内容标识：显式（起始画面文字）+ 隐式（文件元数据）
         self.ai_label = ai_label
         self.provider_name = provider_name
+        # 背景音乐：路径无效时降级为「无 BGM」，不让配错一个路径就整条片子失败
+        self.bgm_path = self._resolve_bgm(bgm_path)
+        self.bgm_volume = max(0.0, min(1.0, bgm_volume))
         self._subtitle = SubtitleService(self.storage_dir)
+
+    @staticmethod
+    def _resolve_bgm(bgm_path: str | None) -> Path | None:
+        if not bgm_path:
+            return None
+        candidate = Path(bgm_path)
+        if not candidate.exists():
+            logger.warning("BGM 文件不存在，将跳过混音: %s", bgm_path)
+            return None
+        return candidate
 
     def build_srt(self, scenes: list[Scene]) -> str:
         """兼容旧调用：委托给 SubtitleService。"""
@@ -83,7 +119,10 @@ class ComposeService:
 
     async def compose(self, project: VideoProject, *, srt_path: Path | None = None) -> str:
         inputs = await self._prepare_inputs(project)
-        command = self.build_command(project.id, inputs, srt_path=srt_path)
+        # 目标画幅按项目请求的比例算：模型常常忽略 aspect_ratio（图生视频尤其跟着
+        # 源图走），若不在这里归一化，用户要 16:9 会拿到 1:1 的方片。
+        target = self.target_size or size_for_aspect(project.aspect_ratio)
+        command = self.build_command(project.id, inputs, srt_path=srt_path, target_size=target)
         try:
             result = await asyncio.to_thread(
                 subprocess.run,
@@ -110,6 +149,7 @@ class ComposeService:
         inputs: list[ComposeInput],
         *,
         srt_path: Path | None = None,
+        target_size: tuple[int, int] | None = None,
     ) -> list[str]:
         if not inputs:
             raise ValueError("没有可合成的视频片段")
@@ -136,6 +176,14 @@ class ComposeService:
                 position += 1
             offset += item.duration
 
+        # BGM 作为最后一个输入：-stream_loop -1 让它循环覆盖整片，
+        # 否则 30 秒的成片配 15 秒音乐，后半段会突然没声音。
+        bgm_position: int | None = None
+        if self.bgm_path is not None:
+            command += ["-stream_loop", "-1", "-i", str(self.bgm_path)]
+            bgm_position = position
+            position += 1
+
         graph: list[str] = []
         # 当前视频流的标签名（不含方括号）。拼滤镜时统一用 f"[{video_label}]"，
         # 混用带/不带方括号会产生 "[[vnorm]]" 这种非法标签。
@@ -143,7 +191,7 @@ class ComposeService:
 
         # 参数归一化：统一分辨率、帧率与像素格式。
         # 不做这一步，不同分镜参数不一致时 concat 会报错或输出错乱画面。
-        normalize = self._normalize_chain()
+        normalize = self._normalize_chain(target_size or self.target_size)
         if normalize:
             graph.append(f"[{video_label}]{normalize}[vnorm]")
             video_label = "vnorm"
@@ -168,6 +216,20 @@ class ComposeService:
                 labels.append(f"[a{index}]")
             graph.append(f"{''.join(labels)}amix=inputs={len(labels)}:normalize=0[aout]")
             audio_label = "[aout]"
+
+        if bgm_position is not None:
+            total = sum(item.duration for item in inputs)
+            # 先截到成片长度（循环源是无限长），再压到背景音量：
+            # 旁白必须清晰，BGM 只做垫底
+            graph.append(
+                f"[{bgm_position}:a]atrim=duration={total:.3f},volume={self.bgm_volume:.3f}[abgm]"
+            )
+            if audio_label is not None:
+                # duration=first：以旁白长度为准，BGM 跟着被截断，不会把成片拉长
+                graph.append(f"{audio_label}[abgm]amix=inputs=2:duration=first:normalize=0[amix]")
+                audio_label = "[amix]"
+            else:
+                audio_label = "[abgm]"
 
         if graph:
             command += ["-filter_complex", ";".join(graph)]
@@ -195,11 +257,11 @@ class ComposeService:
         command.append(str(output_path))
         return command
 
-    def _normalize_chain(self) -> str:
+    def _normalize_chain(self, target_size: tuple[int, int] | None = None) -> str:
         """构造视频参数归一化滤镜链。"""
         parts: list[str] = []
-        if self.target_size is not None:
-            width, height = self.target_size
+        if target_size is not None:
+            width, height = target_size
             # force_original_aspect_ratio + pad 保证不变形；decrease 避免放大产生模糊
             parts.append(
                 f"scale={width}:{height}:force_original_aspect_ratio=decrease,"

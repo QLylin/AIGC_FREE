@@ -81,8 +81,13 @@ class ImageProvider(ABC, RetryMixin):
         style: str,
         seed: int | None = None,
         ref_image: str | None = None,
+        size: str | None = None,
     ) -> GenerationResult:
-        """文生图；ref_image 用于保持角色/画风一致。"""
+        """文生图；ref_image 用于保持角色/画风一致。
+
+        `size` 形如 "1024x576"：图生视频的输出比例基本由源图决定，
+        不做这一步就只能拿方形图去硬凑 16:9。Provider 不支持自定义尺寸时可忽略。
+        """
 
 
 class VideoProvider(ABC, RetryMixin):

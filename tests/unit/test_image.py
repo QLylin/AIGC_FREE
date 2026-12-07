@@ -22,6 +22,35 @@ def make_scenes(count: int) -> list[Scene]:
     ]
 
 
+async def test_image_service_requests_size_matching_project_aspect_ratio() -> None:
+    """开启该开关后，请求 16:9 就按 16:9 生图，而不是方图补边。"""
+    provider = FakeImageProvider()
+    service = ImageService(provider, max_parallel=2, aspect_size_enabled=True)
+
+    await service.generate_all("project-1", make_scenes(2), style="cinematic", aspect_ratio="16:9")
+
+    assert provider.sizes == ["1664x928", "1664x928"]
+
+
+async def test_aspect_size_is_off_by_default() -> None:
+    """未在真实账户验过尺寸前不能默认开启，否则可能整批卡在生图。"""
+    provider = FakeImageProvider()
+    service = ImageService(provider)
+
+    await service.generate_all("project-1", make_scenes(1), style="cinematic", aspect_ratio="16:9")
+
+    assert provider.sizes == [None]
+
+
+async def test_unknown_aspect_ratio_leaves_size_to_provider() -> None:
+    provider = FakeImageProvider()
+    service = ImageService(provider, aspect_size_enabled=True)
+
+    await service.generate_all("project-1", make_scenes(1), style="cinematic", aspect_ratio="auto")
+
+    assert provider.sizes == [None]
+
+
 async def test_first_scene_becomes_reference_for_others() -> None:
     provider = FakeImageProvider()
     service = ImageService(provider, max_parallel=2)

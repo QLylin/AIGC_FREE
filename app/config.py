@@ -46,6 +46,15 @@ class Settings(BaseSettings):
     AI_LABEL_FONT_FILE: str = ""
     # 隐式标识里的服务提供者名称或编码
     AI_LABEL_PROVIDER_NAME: str = "AIGC_FREE"
+    # ---------------- 背景音乐 ----------------
+    # 本地音频文件路径（mp3/wav/m4a）。留空即不混 BGM。
+    # 注意版权：用于对外服务时必须是已获授权的曲目，程序不做任何来源校验。
+    BGM_PATH: str = ""
+    # BGM 相对旁白的音量（0~1）。太高会盖住人声，0.1~0.2 是常见区间
+    BGM_VOLUME: float = 0.15
+    # 按项目比例生图（16:9 就生成 1664x928）。能避免合成时补黑边，
+    # 但「厂商是否接受该尺寸」必须先在真实账户验证一张图，故默认关闭。
+    IMAGE_SIZE_FROM_ASPECT: bool = False
     S3_BUCKET: str = ""
     S3_ENDPOINT: str = ""
     S3_ACCESS_KEY: str = ""
@@ -70,6 +79,11 @@ class Settings(BaseSettings):
     MAX_CONCURRENT_PROJECTS: int = 3
     # 单个身份同时在跑的任务上限
     MAX_CONCURRENT_PROJECTS_PER_KEY: int = 2
+    # 每日生成配额（0 表示不限）。限流按分钟管「刷多快」，这里按天管「烧多少」：
+    # 只有分钟限流时，一个泄漏的 key 一天仍能提交上万次付费任务。
+    DAILY_PROJECT_QUOTA_PER_KEY: int = 20
+    # 全站每日上限，防止多个泄漏 key 叠加把账户余额一次清空
+    DAILY_PROJECT_QUOTA: int = 60
 
     # Celery 长任务超时（秒）。视频生成是分钟级，必须有上限，
     # 否则一个卡死的任务会永久占住 worker 槽位。

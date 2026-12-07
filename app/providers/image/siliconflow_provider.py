@@ -94,13 +94,16 @@ class SiliconFlowImageProvider(ImageProvider):
         style: str,
         seed: int | None = None,
         ref_image: str | None = None,
+        size: str | None = None,
     ) -> GenerationResult:
         full_prompt = prompt if style.lower() in prompt.lower() else f"{style} style, {prompt}"
 
         payload: dict[str, Any] = {
             "model": self.settings.SILICONFLOW_IMAGE_MODEL,
             "prompt": full_prompt,
-            "image_size": _normalize_size(self.settings.SILICONFLOW_IMAGE_SIZE),
+            # 按项目比例推导的尺寸优先：图生视频的画面比例由源图决定，
+            # 一直用 1024x1024 就只能靠后期补边凑 16:9，白边很难看。
+            "image_size": _normalize_size(size or self.settings.SILICONFLOW_IMAGE_SIZE),
         }
         if seed is not None:
             payload["seed"] = seed

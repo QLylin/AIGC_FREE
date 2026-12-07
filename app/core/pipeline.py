@@ -125,7 +125,12 @@ class VideoPipeline:
                 await self._transition(project, TaskStatus.GENERATING_IMAGES, 0.15, "image", "正在生成分镜图")
                 for i, scene in enumerate(scenes):
                     scene.image_url = (
-                        await self.image.generate_all(project.id, [scene], style=project.style)
+                        await self.image.generate_all(
+                            project.id,
+                            [scene],
+                            style=project.style,
+                            aspect_ratio=project.aspect_ratio,
+                        )
                     )[0].image_url
                     await self._transition(
                         project,

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.deps import (
@@ -23,14 +23,16 @@ from app.api.deps import (
     get_settings_dep,
 )
 from app.api.middleware import RequestContextMiddleware, configure_cors, register_exception_handlers
+from app.api.observability import MetricsMiddleware
 from app.api.schemas import CreateVideoRequest, VideoListResponse, VideoResponse
-from app.api.security import Principal, concurrency_gate, ensure_owner, rate_limiter
+from app.api.security import Principal, concurrency_gate, daily_quota, ensure_owner, rate_limiter
 from app.config import Settings, get_settings
 from app.core.exceptions import AppError, ConflictError, NotFoundError
 from app.domain.events import project_cancelled, project_created
 from app.domain.models import TaskStatus, VideoProject
 from app.infra.db import ProjectRepository
 from app.infra.logging_redaction import install as install_log_redaction
+from app.infra.metrics import metrics
 from app.infra.preflight import run_preflight
 from app.services.moderation import check_topic
 
@@ -47,6 +49,7 @@ storage_dir = Path(settings.LOCAL_STORAGE_DIR)
 storage_dir.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title=settings.APP_NAME)
+app.add_middleware(MetricsMiddleware)
 app.add_middleware(RequestContextMiddleware)
 configure_cors(app, settings.cors_origin_list)
 register_exception_handlers(app)
@@ -103,6 +106,21 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/metrics", dependencies=[Depends(get_current_user)])
+async def metrics_endpoint() -> PlainTextResponse:
+    """Prometheus 文本格式指标。
+
+    鉴权与业务接口一致：启用 API_KEYS 后抓取端也要带 `X-API-Key`，
+    否则任何人都能从指标里读出你的调用量与错误率。
+    """
+    # 仪表要反映「此刻」，抓取时刷一次实时值（在跑任务数来自并发闸门）
+    metrics.set("aigc_tasks_inflight", float(concurrency_gate.inflight()))
+    return PlainTextResponse(
+        metrics.render(),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
+
+
 @app.post("/api/v1/videos", response_model=VideoResponse, status_code=202)
 async def create_video(
     req: CreateVideoRequest,
@@ -119,6 +137,14 @@ async def create_video(
     moderation = check_topic(req.topic)
     if not moderation.allowed:
         raise AppError(moderation.reason, code="content_rejected", status_code=400)
+
+    # 每日额度闸门：限流挡的是「一分钟内刷多少」，这里挡的是「一天能烧多少」。
+    # 一个泄漏的 key 只靠每分钟 6 次，24 小时仍能烧掉大量余额，必须有日上限。
+    daily_quota.consume(
+        principal.id,
+        per_key_limit=runtime.DAILY_PROJECT_QUOTA_PER_KEY,
+        global_limit=runtime.DAILY_PROJECT_QUOTA,
+    )
 
     project = VideoProject(
         topic=req.topic,

@@ -38,6 +38,7 @@ class StubImageProvider(ImageProvider):
         style: str,
         seed: int | None = None,
         ref_image: str | None = None,
+        size: str | None = None,
     ) -> GenerationResult:
         return GenerationResult(url=f"stub://image/{seed}", meta={"prompt": prompt})
 

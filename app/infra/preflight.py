@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 
 from app.config import Settings
 from app.services.ai_label import detect_font_file
@@ -71,6 +72,15 @@ def check_config(settings: Settings, *, font_file: str | None = None) -> list[Fi
     if settings.STORAGE_BACKEND == "s3" and not settings.S3_BUCKET:
         findings.append(
             Finding(ERROR, "STORAGE_BACKEND=s3 但 S3_BUCKET 为空，产物无处存放。")
+        )
+
+    if settings.BGM_PATH and not Path(settings.BGM_PATH).exists():
+        # 不报 error：合成会自动降级为无 BGM，只是配了却没生效容易让人以为功能坏了
+        findings.append(
+            Finding(
+                WARNING,
+                f"BGM_PATH 指向的文件不存在：{settings.BGM_PATH}。本次合成将不带背景音乐。",
+            )
         )
 
     if settings.VIDEO_MODE not in {"image2video", "text2video"}:

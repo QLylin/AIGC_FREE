@@ -14,6 +14,7 @@ from app.core.pipeline import VideoPipeline
 from app.domain.models import TaskStatus
 from app.infra.bus import EventBus
 from app.infra.db import ProjectRepository, build_repository
+from app.infra.metrics import metrics
 from app.infra.redis_bus import RedisEventBus
 from app.providers.base import ImageProvider, LLMProvider, TTSProvider, VideoProvider
 from app.providers.stub import (
@@ -168,7 +169,11 @@ def build_pipeline(
     bus = bus or build_bus(settings)
     return VideoPipeline(
         script=ScriptService(build_llm(settings)),
-        image=ImageService(build_image(settings), max_parallel=settings.MAX_PARALLEL_SCENES),
+        image=ImageService(
+            build_image(settings),
+            max_parallel=settings.MAX_PARALLEL_SCENES,
+            aspect_size_enabled=settings.IMAGE_SIZE_FROM_ASPECT,
+        ),
         video=VideoService(build_video(settings), max_parallel=2),
         audio=AudioService(
             build_tts(settings),
@@ -193,6 +198,8 @@ def build_pipeline(
                 else None
             ),
             provider_name=settings.AI_LABEL_PROVIDER_NAME,
+            bgm_path=settings.BGM_PATH or None,
+            bgm_volume=settings.BGM_VOLUME,
         ),
         bus=bus,
         subtitle=SubtitleService(settings.LOCAL_STORAGE_DIR),
@@ -226,6 +233,7 @@ async def execute(
             logger.info("project %s already running, skip duplicate delivery", project_id)
             return project.status.value
         _inflight.add(project_id)
+        metrics.set("aigc_tasks_inflight", float(len(_inflight)))
 
     # 闸门在事件循环里等待，但用线程信号量实现，跨线程/跨循环都安全。
     gate = _get_project_gate(settings)
@@ -236,12 +244,18 @@ async def execute(
         pipeline = build_pipeline(settings, repository=repository, bus=bus)
         result = await pipeline.run(project)
         await repository.save(result)
+        metrics.inc("aigc_task_total", {"status": result.status.value})
         return result.status.value
+    except Exception:
+        # 流水线内部已把异常转成 FAILED 并落库；能走到这里的是更外层的意外
+        metrics.inc("aigc_task_total", {"status": "error"})
+        raise
     finally:
         if gate is not None:
             gate.release()
         with _inflight_lock:
             _inflight.discard(project_id)
+            metrics.set("aigc_tasks_inflight", float(len(_inflight)))
 
 
 def run_pipeline_inprocess(

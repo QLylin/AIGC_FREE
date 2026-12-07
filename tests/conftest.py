@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +65,7 @@ class FakeImageProvider(_FastRetryMixin, ImageProvider):
         self.on_call = on_call
         self.prompts: list[str] = []
         self.refs: list[str | None] = []
+        self.sizes: list[str | None] = []
 
     async def text_to_image(
         self,
@@ -73,6 +74,7 @@ class FakeImageProvider(_FastRetryMixin, ImageProvider):
         style: str,
         seed: int | None = None,
         ref_image: str | None = None,
+        size: str | None = None,
     ) -> GenerationResult:
         if self.on_call is not None:
             self.on_call()
@@ -81,6 +83,7 @@ class FakeImageProvider(_FastRetryMixin, ImageProvider):
             raise ProviderTransientError("生图服务限流")
         self.prompts.append(prompt)
         self.refs.append(ref_image)
+        self.sizes.append(size)
         return GenerationResult(url=f"/media/img-{len(self.prompts)}.png", meta={"seed": seed})
 
 
@@ -136,6 +139,16 @@ class StubComposeService:
         self.storage_dir.mkdir(parents=True, exist_ok=True)
         (self.storage_dir / f"{project.id}.mp4").write_bytes(b"fake-video")
         return f"{self.media_prefix}/{project.id}.mp4"
+
+
+@pytest.fixture(autouse=True)
+def _reset_daily_quota() -> Iterator[None]:
+    """每日配额是进程级单例，跨用例会累积，必须每个用例前后清零。"""
+    from app.api.security import daily_quota
+
+    daily_quota.reset()
+    yield
+    daily_quota.reset()
 
 
 @pytest.fixture

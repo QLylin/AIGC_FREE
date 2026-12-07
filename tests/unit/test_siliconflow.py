@@ -151,6 +151,25 @@ async def test_llm_parses_scenes(tmp_path: Path) -> None:
 # ------------------------------------------------------------------ 生图
 
 
+async def test_image_size_from_aspect_ratio_overrides_config(tmp_path: Path) -> None:
+    """按项目比例传进来的尺寸必须覆盖配置默认值，否则永远只能拿到方图。"""
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/images/generations":
+            bodies.append(__import__("json").loads(request.read().decode()))
+            return httpx.Response(200, json={"images": [{"url": "https://cdn/pic.png?sig=1"}]})
+        return httpx.Response(200, content=b"PNG-BYTES")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="https://vendor"
+    ) as client:
+        provider = SiliconFlowImageProvider(make_settings(tmp_path), client=client)
+        await provider.text_to_image("a cat", style="cinematic", size="1664x928")
+
+    assert bodies[0]["image_size"] == "1664x928"
+
+
 async def test_image_uses_image_size_and_stores_signed_url(tmp_path: Path) -> None:
     bodies: list[dict[str, Any]] = []
 

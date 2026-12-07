@@ -59,7 +59,10 @@ class OpenAIImageProvider(ImageProvider):
         style: str,
         seed: int | None = None,
         ref_image: str | None = None,
+        size: str | None = None,
     ) -> GenerationResult:
+        # OpenAI 生图只接受固定档位（1024x1024 / 1792x1024 / 1024x1792），
+        # 传任意 WxH 会 400，所以这里沿用配置值，忽略按比例推导的尺寸。
         full_prompt = prompt if style.lower() in prompt.lower() else f"{style} style, {prompt}"
 
         async def call() -> dict[str, Any]:

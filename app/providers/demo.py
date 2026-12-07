@@ -52,7 +52,9 @@ class DemoImageProvider(ImageProvider):
         style: str,
         seed: int | None = None,
         ref_image: str | None = None,
+        size: str | None = None,
     ) -> GenerationResult:
+        # 占位图不需要尺寸（纯色块，合成阶段会归一化）
         value = int(seed or 0) % 0xFFFFFF
         color = f"0x{value:06x}"
         name = f"demo-image-{value:06x}.png"

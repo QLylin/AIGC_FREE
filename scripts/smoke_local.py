@@ -261,6 +261,16 @@ def main() -> int:
         status, events = request(base, f"/api/v1/videos/{project_id}/events?api_key={KEY_A}", timeout=15)
         check("SSE 事件流可读且已终态", status == 200 and "completed" in str(events), f"实际 {status}")
 
+        # 指标端点：无密钥必须拒绝，带密钥要能读到刚跑完的任务计数
+        status_no_key, _ = request(base, "/metrics", timeout=10)
+        check("指标端点无密钥返回 401", status_no_key == 401, f"实际 {status_no_key}")
+        status_metrics, body = request(base, "/metrics", key=KEY_A, timeout=10)
+        check(
+            "指标含任务成功计数",
+            status_metrics == 200 and 'aigc_task_total{status="completed"}' in str(body),
+            f"实际 {status_metrics}",
+        )
+
         # 关服务后读它的输出：SSE 的密钥在 query 里，必须确认访问日志已脱敏
         proc.terminate()
         try:

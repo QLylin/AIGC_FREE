@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from app.domain.models import Scene, VideoProject
-from app.services.compose import ComposeInput, ComposeService
+from app.services.compose import ComposeInput, ComposeService, size_for_aspect
 from app.services.subtitle import SubtitleService
 
 
@@ -38,6 +38,32 @@ def test_build_command_always_normalizes_video_params(tmp_path: Path) -> None:
     assert "format=yuv420p" in graph, "必须统一像素格式"
     assert command[command.index("-pix_fmt") + 1] == "yuv420p"
     assert command[command.index("-r") + 1] == "24"
+
+
+def test_size_for_aspect_maps_common_ratios() -> None:
+    assert size_for_aspect("16:9") == (1280, 720)
+    assert size_for_aspect("9:16") == (720, 1280)
+    assert size_for_aspect("1:1") == (720, 720)
+    assert size_for_aspect("4:3") == (960, 720)
+    assert size_for_aspect("21:9") == (1680, 720)
+
+
+def test_size_for_aspect_returns_none_on_invalid_input() -> None:
+    assert size_for_aspect("auto") is None
+    assert size_for_aspect("16:0") is None
+    assert size_for_aspect("") is None
+
+
+def test_build_command_uses_requested_target_size(tmp_path: Path) -> None:
+    """项目请求 9:16 时，输出必须按竖屏尺寸归一化，而不是沿用方形。"""
+    service = ComposeService(str(tmp_path))
+    inputs = [ComposeInput(video_path="a.mp4", duration=4.0)]
+
+    command = service.build_command("p1", inputs, target_size=size_for_aspect("9:16"))
+    graph = command[command.index("-filter_complex") + 1]
+
+    assert "scale=720:1280" in graph
+    assert "pad=720:1280" in graph
 
 
 def test_build_command_scales_to_target_size_without_distortion(tmp_path: Path) -> None:

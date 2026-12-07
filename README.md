@@ -28,7 +28,7 @@ flowchart LR
 - **先配音再生视频**：TTS 接口只返回音频流、不返回时长，而分镜时长是 LLM 估的。先实测旁白时长再请求视频，字幕才不会超出画面，也不会为多出来的秒数白付钱。
 - **可观测**：每个环节发布 `ProgressEvent`，前端通过 SSE 实时看到进度。
 
-> 说明：没有背景音乐（BGM）。早期文档提到过，但从未实现，也没有对应配置项。
+> 背景音乐（BGM）：已实现，通过 `BGM_PATH` + `BGM_VOLUME` 配置。BGM 会循环覆盖整片、按旁白长度截断，并以旁白为主混音（不拉长成片）。版权需自行确保。
 
 ---
 
@@ -234,7 +234,10 @@ curl -X POST http://localhost:8000/api/v1/videos \
 | 提交限流 | `RATE_LIMIT_CREATE_PER_MINUTE` | 提交会触发付费调用，默认更严 |
 | 全局并发 | `MAX_CONCURRENT_PROJECTS` | 同时在跑任务上限 |
 | 每身份并发 | `MAX_CONCURRENT_PROJECTS_PER_KEY` | 防止单密钥刷爆余额 |
+| 每日额度 | `DAILY_PROJECT_QUOTA_PER_KEY` / `DAILY_PROJECT_QUOTA` | 按自然日限「能烧多少」，超限 429 + `Retry-After` 到次日零点 |
 | 任务归属 | `owner_id` | 列表/查询按 key 隔离，越权读取返回 404 |
+
+**为什么分钟限流不够**：每分钟 6 次听着很严，算下来一天仍允许 8640 次提交——一个泄漏的 key 缓慢刷一整天，足以清空余额。所以另加一层按日配额，两个维度都卡。
 
 `scripts/deploy.sh` 在 `API_KEYS` 为空时会**拒绝部署**。
 
@@ -294,6 +297,48 @@ curl -X POST http://localhost:8000/api/v1/videos \
 - **Redis 挂了**：发布失败重试后只记 WARNING，不中断已付费的生成任务
 - **worker 挂了**：事件源结束时回读状态；若仍是终态则补发，否则由浏览器 EventSource 自动重连
 - **SSE 连接超上限**：到达 `SSE_MAX_SECONDS` 主动关闭，交给前端重连，避免连接永久堆积
+
+### 7.7 运行指标（/metrics）
+
+`GET /metrics` 输出 Prometheus 文本格式，与业务接口同一套鉴权（抓取端需带 `X-API-Key`）。
+
+| 指标 | 类型 | 用途 |
+| --- | --- | --- |
+| `aigc_http_requests_total{method,path,status}` | counter | 哪个接口在报错；`path` 用路由模板，不会按项目 id 膨胀 |
+| `aigc_http_request_duration_seconds{path}` | histogram | 慢在哪 |
+| `aigc_task_total{status}` | counter | 任务成功率（completed / failed / cancelled / error） |
+| `aigc_tasks_inflight` | gauge | 当前在跑任务数，持续不降说明 worker 卡了 |
+
+抓取配置示例（Prometheus）：
+
+```yaml
+scrape_configs:
+  - job_name: aigc
+    scrape_interval: 30s
+    authorization:
+      type: Bearer   # 或改用 headers: { X-API-Key: "..." }
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["api:8000"]
+```
+
+值得配告警的两条：`aigc_task_total{status="failed"}` 增长速率、`aigc_tasks_inflight` 长时间不下降。
+
+实现上刻意**不引第三方库**（`app/infra/metrics.py`，约 150 行）：这项目是单进程形态，需要的就计数器、仪表、直方图三类。中间件用纯 ASGI 而非 `@app.middleware("http")`，避免 `BaseHTTPMiddleware` 给 SSE 长连接再加一层缓冲把心跳吞掉。
+
+### 7.8 背景音乐与画幅
+
+**BGM**（`BGM_PATH` / `BGM_VOLUME`）：
+
+- 音乐通常短于成片，用 `-stream_loop -1` 循环 + `atrim` 截到成片长度，否则后半段会突然静音
+- 混音用 `amix duration=first`，以旁白长度为准，BGM 不会把成片拉长
+- BGM 默认压到 15% 音量（`BGM_VOLUME=0.15`），人声优先
+- 路径配错不会让任务失败：降级为无 BGM，启动自检与合成日志都会留告警
+- **版权**：程序不做任何来源校验，对外服务必须是已获授权曲目
+
+**画幅**：合成阶段按项目 `aspect_ratio` 归一化（`size_for_aspect`，短边 720），保证交付比例与用户请求一致。但厂商生图默认出方图，图生视频的画面比例又跟着源图走，所以 16:9 目前是「方图 + 左右补边」。
+
+想彻底消除黑边，打开 `IMAGE_SIZE_FROM_ASPECT=true`（按比例生图，16:9 → 1664x928）。**开启前必须先用一张图验证厂商接受该尺寸**——这条路径还没在真实账户上验过，所以默认关闭，避免整批任务卡在生图。
 
 
 ---

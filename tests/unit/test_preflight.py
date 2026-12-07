@@ -102,6 +102,25 @@ def test_s3_storage_without_bucket_is_an_error() -> None:
     assert "S3_BUCKET" in _messages(findings)
 
 
+def test_missing_bgm_file_warns_but_does_not_block(tmp_path: Path) -> None:
+    """BGM 配错路径时合成会降级，不该拦住启动，但必须让人知道没生效。"""
+    findings = check_config(
+        _settings(BGM_PATH=str(tmp_path / "nope.mp3")), font_file="/f.ttf"
+    )
+
+    assert _levels(findings) == [WARNING]
+    assert "BGM_PATH" in _messages(findings)
+
+
+def test_existing_bgm_file_is_clean(tmp_path: Path) -> None:
+    bgm = tmp_path / "bgm.mp3"
+    bgm.write_bytes(b"fake")
+
+    findings = check_config(_settings(BGM_PATH=str(bgm)), font_file="/f.ttf")
+
+    assert findings == []
+
+
 def test_invalid_video_mode_is_an_error() -> None:
     findings = check_config(_settings(VIDEO_MODE="hybrid"), font_file="/f.ttf")
 
