@@ -5,12 +5,13 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
-from sqlalchemy import JSON, DateTime, Float, ForeignKey, Integer, String, Text, func, select
+from sqlalchemy import JSON, DateTime, Float, ForeignKey, Integer, String, Text, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, selectinload
 
@@ -29,7 +30,8 @@ class VideoProjectModel(Base):
     topic: Mapped[str] = mapped_column(Text, nullable=False)
     style: Mapped[str] = mapped_column(String(64), nullable=False, default="cinematic")
     aspect_ratio: Mapped[str] = mapped_column(String(16), nullable=False, default="16:9")
-    scene_count: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
+    # 与 domain 默认值保持一致（实际插入时总由 _to_model 显式赋值，这里只是别让人误读）
+    scene_count: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default=TaskStatus.PENDING.value)
     output_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -114,6 +116,11 @@ class InMemoryVideoProjectRepository:
 class DbVideoProjectRepository:
     def __init__(self, factory: async_sessionmaker[AsyncSession]) -> None:
         self._factory = factory
+
+    @property
+    def session_factory(self) -> async_sessionmaker[AsyncSession]:
+        """暴露给就绪探针：复用同一个连接池，别为探活再建一个 engine。"""
+        return self._factory
 
     async def create(self, project: VideoProject) -> VideoProject:
         async with session_scope(self._factory) as session:
@@ -214,12 +221,51 @@ async def session_scope(factory: async_sessionmaker[AsyncSession]) -> AsyncItera
             raise
 
 
+_repository_cache: dict[str, ProjectRepository] = {}
+_repository_lock = threading.Lock()
+
+
 def build_repository(settings: Settings) -> ProjectRepository:
-    if settings.REPOSITORY == "db":
-        return DbVideoProjectRepository(
-            make_session_factory(settings.DATABASE_URL, settings)
-        )
-    return InMemoryVideoProjectRepository()
+    """仓储是长生命周期资源，db 模式必须复用。
+
+    `create_async_engine` 自带连接池，而 celery 模式下 `execute()` **每个任务**
+    都会调到这里。按任务重建就等于一个 worker 跑 100 个任务留下 100 个连接池，
+    PostgreSQL 的 max_connections 很快被打满，最后所有任务一起卡在等连接上，
+    表现为「任务莫名超时」而不是明显的连接错误。
+
+    memory 模式不缓存：它只是一个 dict，且必须跟着调用方走——缓存反而会让
+    不同测试、不同线程看到彼此的数据。
+    """
+    if settings.REPOSITORY != "db":
+        return InMemoryVideoProjectRepository()
+
+    with _repository_lock:
+        repository = _repository_cache.get(settings.DATABASE_URL)
+        if repository is None:
+            repository = DbVideoProjectRepository(
+                make_session_factory(settings.DATABASE_URL, settings)
+            )
+            _repository_cache[settings.DATABASE_URL] = repository
+        return repository
+
+
+def reset_repository_cache() -> None:
+    """测试用：清掉缓存的 engine，避免用例之间共享连接池。"""
+    with _repository_lock:
+        _repository_cache.clear()
+
+
+async def ping_database(settings: Settings) -> None:
+    """就绪探针用：执行 `SELECT 1`。
+
+    复用缓存的 engine —— 探针每次新建 engine 就等于每次新增一个连接池，
+    探活本身反而会把连接数打满。
+    """
+    factory = getattr(build_repository(settings), "session_factory", None)
+    if factory is None:
+        return  # 内存仓储没有数据库可探
+    async with factory() as session:
+        await session.execute(text("SELECT 1"))
 
 
 def _scene_to_model(project_id: str, scene: Scene) -> SceneModel:

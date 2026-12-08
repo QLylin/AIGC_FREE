@@ -142,13 +142,48 @@ class StubComposeService:
 
 
 @pytest.fixture(autouse=True)
-def _reset_daily_quota() -> Iterator[None]:
-    """每日配额是进程级单例，跨用例会累积，必须每个用例前后清零。"""
-    from app.api.security import daily_quota
+async def _reset_guards() -> AsyncIterator[None]:
+    """限流、并发闸门、日配额、段数预算与幂等都是单例，跨用例会累积。
 
-    daily_quota.reset()
+    漏掉任何一个都会让测试彼此污染：比如前面用例提交了 6 次，
+    后面的用例就会莫名其妙吃到「每分钟 6 次」的限流。
+
+    这些状态现在可能在 Redis（fakeredis）里，所以清理也必须是异步的。
+    `reset_guards()` 会顺带丢弃可能被 dependency_overrides 换上去的后端单例。
+    """
+    from app.api.guards import reset_guards
+    from app.api.idempotency import idempotency_store
+    from app.api.security import concurrency_gate, daily_quota, rate_limiter, video_budget
+
+    registries = (rate_limiter, concurrency_gate, daily_quota, video_budget)
+
+    async def _clear() -> None:
+        for registry in registries:
+            await registry.reset()
+        await idempotency_store.reset()
+
+    await reset_guards()
+    await _clear()
     yield
-    daily_quota.reset()
+    await _clear()
+    await reset_guards()
+
+
+@pytest.fixture(autouse=True)
+def _reset_resource_caches() -> Iterator[None]:
+    """引擎与 Redis 总线是按配置缓存的单例，用例之间必须清掉。
+
+    否则前一个用例创建的连接池会带着它的 DATABASE_URL 一直留在缓存里，
+    后一个用例改配置也不生效。
+    """
+    from app.infra.db import reset_repository_cache
+    from app.workers.tasks import reset_bus_cache
+
+    reset_repository_cache()
+    reset_bus_cache()
+    yield
+    reset_repository_cache()
+    reset_bus_cache()
 
 
 @pytest.fixture
@@ -219,6 +254,7 @@ def build_stub_pipeline(
     *,
     image: FakeImageProvider | None = None,
     video: FakeVideoProvider | None = None,
+    storage: Any | None = None,
 ) -> VideoPipeline:
     return VideoPipeline(
         script=ScriptService(FakeLLMProvider()),
@@ -230,6 +266,8 @@ def build_stub_pipeline(
         subtitle=SubtitleService(settings.LOCAL_STORAGE_DIR),
         should_stop=lambda project: repository.is_cancelled(project.id),
         on_project_updated=repository.save,
+        storage=storage,
+        storage_dir=settings.LOCAL_STORAGE_DIR,
     )
 
 

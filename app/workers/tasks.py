@@ -16,6 +16,7 @@ from app.infra.bus import EventBus
 from app.infra.db import ProjectRepository, build_repository
 from app.infra.metrics import metrics
 from app.infra.redis_bus import RedisEventBus
+from app.infra.storage import build_storage
 from app.providers.base import ImageProvider, LLMProvider, TTSProvider, VideoProvider
 from app.providers.stub import (
     StubImageProvider,
@@ -153,8 +154,32 @@ def build_tts(settings: Settings) -> TTSProvider:
     return StubTTSProvider()
 
 
+_bus_cache: dict[str, EventBusLike] = {}
+_bus_lock = threading.Lock()
+
+
 def build_bus(settings: Settings) -> EventBusLike:
-    return RedisEventBus(settings.REDIS_URL) if settings.EVENT_BUS == "redis" else EventBus()
+    """redis 模式复用同一个总线实例。
+
+    `RedisEventBus` 惰性创建 redis 连接池，而 celery 模式下每个任务都会走到
+    `execute()` → `build_bus()`。每次新建就是每个任务一个连接池，靠 GC 回收，
+    任务密集时 Redis 的 `maxclients` 会先被打满。
+    """
+    if settings.EVENT_BUS != "redis":
+        # memory 总线是进程内的，缓存无意义；调用方（API 层）本来就有单例
+        return EventBus()
+    with _bus_lock:
+        bus = _bus_cache.get(settings.REDIS_URL)
+        if bus is None:
+            bus = RedisEventBus(settings.REDIS_URL, settings=settings)
+            _bus_cache[settings.REDIS_URL] = bus
+        return bus
+
+
+def reset_bus_cache() -> None:
+    """测试用：清掉缓存的 redis 总线。"""
+    with _bus_lock:
+        _bus_cache.clear()
 
 
 def build_pipeline(
@@ -206,6 +231,9 @@ def build_pipeline(
         should_stop=lambda project: repository.is_cancelled(project.id),
         on_project_updated=repository.save,
         video_mode=settings.VIDEO_MODE,
+        # 本地模式是透明包装，s3 模式才会真正上传；两者都不改流程结构
+        storage=build_storage(settings),
+        storage_dir=settings.LOCAL_STORAGE_DIR,
     )
 
 

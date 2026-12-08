@@ -5,14 +5,17 @@ services 不知道彼此存在；providers 不知道流程存在。所有串联�
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
+from app.core.exceptions import AppError
 from app.domain.models import Scene, TaskStatus, VideoProject
 from app.infra.bus import EventBus
 from app.infra.logging_redaction import redact_known
+from app.infra.storage import Storage
 from app.services.audio import AudioService
 from app.services.compose import ComposeService
 from app.services.image import ImageService
@@ -40,6 +43,8 @@ class VideoPipeline:
         should_stop: ShouldStop | None = None,
         on_project_updated: ProjectSink | None = None,
         video_mode: str = "image2video",
+        storage: Storage | None = None,
+        storage_dir: str | Path | None = None,
     ) -> None:
         self.script = script
         self.image = image
@@ -51,6 +56,9 @@ class VideoPipeline:
         self.should_stop = should_stop
         self.on_project_updated = on_project_updated
         self.video_mode = video_mode if video_mode in ("image2video", "text2video") else "image2video"
+        # 产物发布：只在配置了对象存储时才动，本地模式保持原行为不变
+        self.storage = storage
+        self.storage_dir = Path(storage_dir or getattr(compose, "storage_dir", "."))
 
     async def _persist(self, project: VideoProject) -> None:
         if self.on_project_updated is not None:
@@ -103,6 +111,25 @@ class VideoPipeline:
             measured = durations.get(scene.index)
             if measured is not None and measured > 0:
                 scene.duration_seconds = max(MIN_SCENE_SECONDS, float(measured))
+
+    async def _publish_output(self, project: VideoProject, url: str) -> str:
+        """把成片发布到配置的存储，返回最终对外地址。
+
+        只有成片需要发布：分镜图、视频片段、配音都是中间产物，只在合成阶段
+        被本机 worker 读取，发布出去只是徒增对象存储成本和垃圾对象。
+
+        boto3 是同步阻塞客户端，直接 await 会卡住事件循环——SSE 的心跳和
+        状态推送都在同一个循环里，上传 6MB 期间前端会表现为「卡住」。
+        """
+        if self.storage is None:
+            return url
+
+        name = url.rsplit("/", 1)[-1]
+        if not name:
+            raise AppError("合成结果没有文件名，无法发布到对象存储", code="storage_error")
+
+        local_path = self.storage_dir / name
+        return await asyncio.to_thread(self.storage.publish, local_path, name)
 
     async def run(self, project: VideoProject) -> VideoProject:
         try:
@@ -187,6 +214,7 @@ class VideoPipeline:
             if self.subtitle is not None:
                 srt_path = self.subtitle.write_srt(project)
             project.output_url = await self.compose.compose(project, srt_path=srt_path)
+            project.output_url = await self._publish_output(project, project.output_url)
 
             await self._transition(project, TaskStatus.COMPLETED, 1.0, "done", "生成完成")
             return project

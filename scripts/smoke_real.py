@@ -9,11 +9,15 @@
 - 输出与断言都用真实产物（ffprobe 探测编码、元数据校验 AI 标识），不看日志自说自话。
 
 用法：
-    python scripts/smoke_real.py                 # 默认 1 分镜
-    python scripts/smoke_real.py --scenes 2      # 多分镜（成本增加）
-    python scripts/smoke_real.py --keep          # 保留产物，便于人工看片
+    python scripts/smoke_real.py                 # 默认 dry-run，只打印预估，不花钱
+    python scripts/smoke_real.py --yes           # 确认后真跑
+    python scripts/smoke_real.py --yes --scenes 2  # 多分镜（成本线性增加）
+    python scripts/smoke_real.py --yes --keep    # 保留产物，便于人工看片
 
-不传 --yes 时会先打印预估成本并要求确认，避免误触花了钱还不知道。
+为什么默认 dry-run：以前是交互式 `input()` 确认，在 CI、重定向、后台运行里
+会直接抛 EOFError；更糟的是有人图省事写 `yes | python ...` 就绕过了确认。
+改成「默认不花钱、必须显式 --yes」之后，误触成本这件事从「靠人记得回答」
+变成「靠参数默认值」。
 """
 
 from __future__ import annotations
@@ -88,12 +92,13 @@ async def run(args: argparse.Namespace) -> int:
     seconds = args.seconds or settings.DEFAULT_VIDEO_SECONDS
     print(f"Provider: {used}")
     print(f"规模: {args.scenes} 分镜 × {seconds:.0f}s | 模式: {settings.VIDEO_MODE}")
-    print(f"预估: 图片 {args.scenes} 张 + 视频 {args.scenes} 段 + 配音 {args.scenes} 段")
+    print(f"消耗: 图片 {args.scenes} 张 + 视频 {args.scenes} 段 + 配音 {args.scenes} 段")
+
     if not args.yes:
-        answer = input("确认产生真实费用？(y/N) ").strip().lower()
-        if answer != "y":
-            print("已取消，未调用任何付费接口。")
-            return 1
+        print("\nDRY-RUN：未调用任何付费接口，也没有写入任何产物。")
+        print(f"确认要真跑，请重跑并加 --yes（将产生约 {args.scenes} 段视频的实际费用）。")
+        print("注意：本脚本直接调 Provider，不经过 API 的 DAILY_VIDEO_SEGMENTS 预算闸门。")
+        return 0
 
     repository = InMemoryVideoProjectRepository()
     bus = EventBus()
@@ -172,15 +177,21 @@ async def run(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="真实厂商链路复测（会产生费用）")
-    parser.add_argument("--scenes", type=int, default=1)
+    parser = argparse.ArgumentParser(
+        description="真实厂商链路复测（默认 dry-run，加 --yes 才真正产生费用）"
+    )
+    parser.add_argument("--scenes", type=int, default=1, help="分镜数，成本与之线性相关")
     parser.add_argument("--seconds", type=float, default=0.0, help="每分镜时长，0 表示用配置默认")
     parser.add_argument("--topic", default="一只橘猫在雨后的霓虹街道上慢慢走过，水洼倒映灯光")
     parser.add_argument("--style", default="cinematic")
     parser.add_argument("--aspect-ratio", default="16:9")
     parser.add_argument("--voice", default="")
     parser.add_argument("--keep", action="store_true")
-    parser.add_argument("--yes", action="store_true", help="跳过费用确认")
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="真正执行并产生费用；不加则只打印预估后退出",
+    )
     return asyncio.run(run(parser.parse_args()))
 
 

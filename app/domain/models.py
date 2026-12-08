@@ -46,7 +46,9 @@ class VideoProject:
     topic: str = ""
     style: str = "cinematic"
     aspect_ratio: str = "16:9"
-    scene_count: int = 5
+    # 默认 2 而不是 5：一次任务的分镜数直接等于付费视频调用次数，
+    # 默认值开得大，演示一遍就是 5 段视频的钱。
+    scene_count: int = 2
     status: TaskStatus = TaskStatus.PENDING
     scenes: list[Scene] = field(default_factory=list)
     output_url: str | None = None

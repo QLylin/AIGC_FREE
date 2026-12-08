@@ -32,6 +32,16 @@ class Settings(BaseSettings):
     STORAGE_BACKEND: str = "local"  # local | s3
     LOCAL_STORAGE_DIR: str = "./storage"
     MEDIA_URL_PREFIX: str = "/media"
+    # ---------------- 对象存储（STORAGE_BACKEND=s3 时生效） ----------------
+    # 只有成片会发布到对象存储；分镜图/片段/配音是中间产物，留在本地即可。
+    S3_BUCKET: str = ""
+    S3_ENDPOINT: str = ""
+    S3_ACCESS_KEY: str = ""
+    S3_SECRET_KEY: str = ""
+    # 对象 key 前缀，便于和同桶里的其他数据分开
+    S3_KEY_PREFIX: str = "media"
+    # 上传的 connect/read 超时（秒）。boto3 默认可挂很久，会占死 worker 槽位
+    S3_TIMEOUT: float = 30.0
     FFMPEG_BINARY: str = "ffmpeg"  # 可为命令名或绝对路径
     # ffmpeg 合成超时（秒）。挂起会让任务永久卡在 composing 状态
     FFMPEG_TIMEOUT: float = 900.0
@@ -55,10 +65,6 @@ class Settings(BaseSettings):
     # 按项目比例生图（16:9 就生成 1664x928）。能避免合成时补黑边，
     # 但「厂商是否接受该尺寸」必须先在真实账户验证一张图，故默认关闭。
     IMAGE_SIZE_FROM_ASPECT: bool = False
-    S3_BUCKET: str = ""
-    S3_ENDPOINT: str = ""
-    S3_ACCESS_KEY: str = ""
-    S3_SECRET_KEY: str = ""
 
     CORS_ORIGINS: str = "http://localhost:5173"
     RETENTION_DAYS: int = 7
@@ -67,8 +73,20 @@ class Settings(BaseSettings):
     SSE_HEARTBEAT_SECONDS: float = 15.0
     SSE_STATUS_POLL_SECONDS: float = 30.0
     SSE_MAX_SECONDS: float = 3600.0
+    # 就绪探针单个依赖的超时（秒）。探针本身必须比业务请求更快失败，
+    # 否则编排会以为接口卡住而不是依赖不可用。
+    READINESS_TIMEOUT: float = 3.0
 
     # ---------------- 鉴权与限流 ----------------
+    # 护栏状态（限流/并发闸门/日配额/段数预算/幂等）的后端：
+    # memory = 进程内存，零依赖但多副本各算一份（N 副本 = N 倍额度）；
+    # redis  = 跨副本共享同一份计数，多副本部署必须用它。
+    GUARD_BACKEND: str = "memory"  # memory | redis
+    # 键前缀，便于和同实例上的其他数据分开
+    GUARD_REDIS_PREFIX: str = "aigc:guard"
+    # Redis 故障后多少秒内不再尝试它，直接走内存。
+    # 降级期间保护力度变弱，但比「Redis 抖一下整个提交入口全 503」更合理。
+    GUARD_REDIS_FALLBACK_SECONDS: float = 30.0
     # API_KEYS 为空表示关闭鉴权（仅限本地开发）；生产必须配置，格式：key1,key2
     API_KEYS: str = ""
     # 每个身份每分钟允许的请求数（读接口）
@@ -84,6 +102,16 @@ class Settings(BaseSettings):
     DAILY_PROJECT_QUOTA_PER_KEY: int = 20
     # 全站每日上限，防止多个泄漏 key 叠加把账户余额一次清空
     DAILY_PROJECT_QUOTA: int = 60
+    # 每日「视频段数」预算（0 表示不限）。项目配额粒度太粗：一个任务可能 1 段
+    # 也可能 20 段，成本差 20 倍，20 个任务/天可能等于 400 段。
+    # 真正贴着账单走的是「视频接口被调了几次」，所以按段数单独计一层，
+    # 并在提交时按 scene_count 预扣——等 worker 跑到一半才发现超限，钱已经花了。
+    DAILY_VIDEO_SEGMENTS_PER_KEY: int = 10
+    # 全站每日视频段数上限，防止多个泄漏 key 叠加
+    DAILY_VIDEO_SEGMENTS: int = 30
+    # 单任务分镜上限（可调业务上限）。请求体里还有 le=20 的硬约束防离谱值，
+    # 这里是真正的成本闸门：20 个分镜提交一次就是 20 次付费视频调用。
+    MAX_SCENE_COUNT: int = 6
 
     # Celery 长任务超时（秒）。视频生成是分钟级，必须有上限，
     # 否则一个卡死的任务会永久占住 worker 槽位。

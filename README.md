@@ -80,7 +80,7 @@ PENDING → SCRIPTING → GENERATING_IMAGES → GENERATING_VIDEOS
 - Web: FastAPI + uvicorn
 - 配置: pydantic-settings
 - 队列: Celery + Redis（broker/result backend）
-- 存储: 本地文件系统（开发）/ S3 兼容对象存储（生产）
+- 存储: 本地文件系统（开发、单机）/ S3 兼容对象存储（多副本部署时发布成片）
 - 元数据: PostgreSQL + SQLAlchemy async
 - 合成: ffmpeg（concat + 混音 + 烧字幕）
 - AI 能力: LLM / T2I / I2V / TTS 全部通过 `providers/base.py` 抽象接入
@@ -235,11 +235,61 @@ curl -X POST http://localhost:8000/api/v1/videos \
 | 全局并发 | `MAX_CONCURRENT_PROJECTS` | 同时在跑任务上限 |
 | 每身份并发 | `MAX_CONCURRENT_PROJECTS_PER_KEY` | 防止单密钥刷爆余额 |
 | 每日额度 | `DAILY_PROJECT_QUOTA_PER_KEY` / `DAILY_PROJECT_QUOTA` | 按自然日限「能烧多少」，超限 429 + `Retry-After` 到次日零点 |
+| **视频段数预算** | `DAILY_VIDEO_SEGMENTS_PER_KEY` / `DAILY_VIDEO_SEGMENTS` | 按「一次视频调用 = 一段」计，**提交时按 `scene_count` 预扣**，不够直接 429 |
+| 单任务分镜上限 | `MAX_SCENE_COUNT` | 压在请求体 `le=20` 的硬约束之内，默认 6 |
 | 任务归属 | `owner_id` | 列表/查询按 key 隔离，越权读取返回 404 |
 
 **为什么分钟限流不够**：每分钟 6 次听着很严，算下来一天仍允许 8640 次提交——一个泄漏的 key 缓慢刷一整天，足以清空余额。所以另加一层按日配额，两个维度都卡。
 
+**为什么按任务数的日配额也不够**：一个任务可能 1 个分镜，也可能 20 个，成本差 20 倍。真正贴着账单走的是「视频接口被调了几次」，所以再加一层按段数计的预算，并且在**提交时预扣**——等 worker 生成到第 N 个分镜才发现预算不够，前面几段的钱已经花掉，任务还会失败，比直接拒绝更糟。
+
+预扣不是自动退还的：失败任务通常已经调用过 LLM / 生图 / 配音。只有「落库失败」这类一分钱都没花的路径才回滚额度，否则一次数据库抖动就会永久吃掉当日预算和一个并发槽位。
+
 `scripts/deploy.sh` 在 `API_KEYS` 为空时会**拒绝部署**。
+
+#### 护栏状态存在哪：`GUARD_BACKEND`
+
+上面这些计数器（限流窗口、并发闸门、日配额、段数预算）和幂等占位表都放在**进程内存**里，默认 `GUARD_BACKEND=memory`。这对单实例完全够用，但多副本部署时会失效：
+
+> 3 个 API 副本 × `DAILY_VIDEO_SEGMENTS=12` → 实际放出 36 段。护栏看着在，实际被放大 3 倍。
+
+改 `GUARD_BACKEND=redis` 后，这些状态搬到 Redis，所有副本读同一份计数：
+
+| 状态 | Redis 结构 | 原子性 |
+| --- | --- | --- |
+| 滑动窗口限流 | ZSET（score = 毫秒时间戳） | Lua：裁剪 + 计数 + 写入一次完成 |
+| 并发闸门 | ZSET（score = 成员过期时刻） | Lua：清理过期 → 判重 → 双上限校验 → 双写 |
+| 日配额 / 段数预算 | STRING 计数器 + 到期清零 | Lua：两个计数器一起校验、一起自增 |
+| 幂等占位 | STRING（`SET NX EX`） | `SET NX` 天然原子，完成/释放按指纹校验 |
+
+两个设计取舍值得说明：
+
+1. **必须用 Lua，不能用「先 GET 再 SET」**。分两步时两个并发请求会同时通过检查、同时写入，限流直接漏掉，配额会超发。
+2. **闸门成员带过期时刻**。worker 崩溃没走到 `release` 时，成员到点自动消失，不会永久占死槽位——这比内存实现多一层兜底（内存实现只能靠进程重启）。
+
+**Redis 挂了怎么办**：不会让提交入口 503，而是自动降级到进程内存，并熔断 `GUARD_REDIS_FALLBACK_SECONDS` 秒（默认 30），期间不再尝试 Redis、也不每个请求都等一次超时。降级期间保护力度变弱（回到 N 倍额度），但服务可用——护栏是防雪崩的，不是法定账本。降级次数记在 `aigc_guard_fallback_total` 指标里。
+
+启动自检会在 `QUEUE_BACKEND=celery` + `GUARD_BACKEND=memory` 时告警，因为这是最容易踩的组合。
+
+#### 提交幂等（`Idempotency-Key`）
+
+提交是会真花钱的接口，而线上最常见的事故不是「请求没到」，是「请求到了、钱花了、响应丢了」。客户端一重试就会再建一个任务、再扣一次配额。带上 `Idempotency-Key` 头后：
+
+| 情形 | 行为 |
+| --- | --- |
+| 首次 | `202`，正常创建 |
+| 同 key 同请求体，已完成 | `200`，返回同一任务，**不再扣配额、不再跑流水线** |
+| 同 key 同请求体，处理中 | `409`，让客户端稍后用同一 key 重试 |
+| 同 key 不同请求体 | `409`，客户端 bug，不做猜测 |
+| 不带该头 | 每次新建（老行为，兼容） |
+
+幂等检查放在限流**之前**——否则客户端一重试就把自己限流掉，最坏情况是第一次其实成功、后面全是 429。执行失败（审核拒绝、落库失败）会释放占位，同一个 key 能重新提交。
+
+边界：默认状态在进程内存，多副本时各副本独立判断；`GUARD_BACKEND=redis` 后改写为 `SET NX EX` 占位，跨副本共享同一份判断（见上一节的取舍说明）。
+
+#### 健康与就绪
+
+`/health` 是 liveness，只说明进程还活着，**不查依赖**——数据库抖动时若 liveness 失败，编排会不停重启容器，而重启解决不了「数据库不可用」，只会打断正在跑的任务。`/ready` 才会检查 `REPOSITORY=db` 时的数据库、`EVENT_BUS=redis` 时的 Redis、以及存储配置，不可用返回 `503`。两者都免鉴权（探针不会带 `X-API-Key`），`docker-compose.yml` 的 healthcheck 用的是 `/ready`。
 
 ### 7.4 密钥管理
 
@@ -369,6 +419,9 @@ bash scripts/deploy.sh    # 构建 + 拉起 + 迁移 + 校验版本
 | 开 AI 标识但找不到中文字体 | error | `drawtext` 失败，合成中断 |
 | `REPOSITORY=db` 但 `DATABASE_URL` 为空 | error | 仓储初始化失败 |
 | `STORAGE_BACKEND=s3` 但 `S3_BUCKET` 为空 | error | 产物无处存放 |
+| `STORAGE_BACKEND=s3` 但 `MEDIA_URL_PREFIX` 不是 http(s) | error | 产物地址指向本地静态路由，前端 404；预签名 URL 又会过期 |
+| `STORAGE_BACKEND=s3` 但未装 boto3 | error | 上传直接失败 |
+| `STORAGE_BACKEND` 非法值 | error | 存储选路失败 |
 | `VIDEO_MODE` 非法值 | error | 流水线无法选路 |
 | 未配置 `API_KEYS` | warning | 付费接口无鉴权 |
 | `AI_LABEL_ENABLED=false` | warning | 缺少法定标识 |

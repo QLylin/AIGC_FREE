@@ -52,7 +52,16 @@ def test_no_video_route_escapes_the_prefix() -> None:
             )
 
 
-def test_health_is_public_and_outside_prefix() -> None:
-    """健康检查必须留在前缀外，容器探针不该需要鉴权。"""
-    paths = {route.path for route in app.routes if isinstance(route, APIRoute)}
-    assert "/health" in paths
+def test_health_and_ready_are_public_and_outside_prefix() -> None:
+    """探针必须留在前缀外，容器探针不该需要鉴权。
+
+    用 OpenAPI 而不是反射 `app.routes`：`include_router` 注入的路由不会以
+    `APIRoute` 的形式出现在 `app.routes` 里（FastAPI 会包一层 `_IncludedRouter`），
+    反射写法会把「路由其实注册好了」误判成缺失。
+    """
+    paths = set(app.openapi()["paths"])
+
+    assert "/health" in paths, "liveness 探针缺失，容器会被判定不健康"
+    assert "/ready" in paths, "readiness 探针缺失，编排无法判断能否接流量"
+    # 不能变成 /api/v1/health：那会要求探针带 API Key
+    assert not any("health" in path for path in paths if path.startswith(EXPECTED_PREFIX))

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import hashlib
+import json
+
 from pydantic import BaseModel, Field
 
 from app.domain.models import Scene, VideoProject
@@ -19,13 +22,34 @@ ALLOWED_VOICES = frozenset(
 class CreateVideoRequest(BaseModel):
     topic: str = Field(min_length=1, max_length=1000, description="视频主题或提示词")
     style: str = Field(default="cinematic", max_length=64)
-    scene_count: int = Field(default=5, ge=1, le=20)
+    # 默认 2：分镜数 = 付费视频调用次数，默认值开大会直接放大账单。
+    # le=20 只是防离谱值的硬约束，真正的业务上限是配置里的 MAX_SCENE_COUNT。
+    scene_count: int = Field(default=2, ge=1, le=20)
     aspect_ratio: str = Field(default="16:9", max_length=16)
     voice: str = Field(default="zh-CN-XiaoxiaoNeural", max_length=64)
 
     def resolved_voice(self) -> str:
         """不在白名单时回退到默认音色，而不是把非法值发给厂商。"""
         return self.voice if self.voice in ALLOWED_VOICES else "zh-CN-XiaoxiaoNeural"
+
+    def fingerprint(self) -> str:
+        """请求体指纹，用于识别「同一个 Idempotency-Key 换了内容」。
+
+        取回退后的音色：非法音色会被统一成默认值，两者对厂商是同一个请求，
+        不该因此判成冲突。字段排序固定，避免字典序影响结果。
+        """
+        payload = json.dumps(
+            {
+                "topic": self.topic,
+                "style": self.style,
+                "scene_count": self.scene_count,
+                "aspect_ratio": self.aspect_ratio,
+                "voice": self.resolved_voice(),
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 class SceneResponse(BaseModel):

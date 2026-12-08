@@ -21,7 +21,10 @@ export const VOICE_OPTIONS = [
 
 const MAX_TOPIC_LENGTH = 1000;
 const MIN_SCENES = 1;
-const MAX_SCENES = 20;
+// 与后端 MAX_SCENE_COUNT 默认值保持一致：每个分镜就是一次付费视频调用，
+// 滑块上限开大会让用户一不小心提交 20 段视频。改后端配置时同步这里。
+const MAX_SCENES = 6;
+const DEFAULT_SCENE_COUNT = 2;
 
 export interface TaskFormProps {
   onSubmit: (payload: CreateVideoRequest) => void | Promise<void>;
@@ -33,7 +36,7 @@ export default function TaskForm({ onSubmit, submitting, disabled = false }: Tas
   const formId = useId();
   const [topic, setTopic] = useState('');
   const [style, setStyle] = useState<string>(STYLE_OPTIONS[0].value);
-  const [sceneCount, setSceneCount] = useState(5);
+  const [sceneCount, setSceneCount] = useState(DEFAULT_SCENE_COUNT);
   const [aspectRatio, setAspectRatio] = useState<string>(ASPECT_OPTIONS[0]);
   const [voice, setVoice] = useState<string>(VOICE_OPTIONS[0].value);
   const [error, setError] = useState<string | null>(null);

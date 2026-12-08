@@ -20,6 +20,8 @@ def _settings(**overrides: object) -> Settings:
         "REPOSITORY": "db",
         "EVENT_BUS": "redis",
         "QUEUE_BACKEND": "celery",
+        # 多副本 celery 部署必须让护栏走 Redis，否则每个副本各算一份额度
+        "GUARD_BACKEND": "redis",
         "DATABASE_URL": "postgresql+asyncpg://u:p@h:5432/d",
         "AI_LABEL_ENABLED": True,
         "VIDEO_MODE": "image2video",
@@ -47,6 +49,29 @@ def test_missing_api_keys_warns_about_open_paid_endpoints() -> None:
 
     assert WARNING in _levels(findings)
     assert "API_KEYS" in _messages(findings)
+
+
+def test_celery_with_memory_guards_warns_about_multiplied_quota() -> None:
+    """多副本 + 内存护栏 = N 倍额度，这不致命但必须说出来。"""
+    findings = check_config(_settings(GUARD_BACKEND="memory"), font_file="/f.ttf")
+
+    assert WARNING in _levels(findings)
+    assert "GUARD_BACKEND=redis" in _messages(findings)
+    assert not [f for f in findings if f.level == ERROR]
+
+
+def test_invalid_guard_backend_is_an_error() -> None:
+    findings = check_config(_settings(GUARD_BACKEND="sqlite"), font_file="/f.ttf")
+
+    assert ERROR in _levels(findings)
+    assert "GUARD_BACKEND" in _messages(findings)
+
+
+def test_redis_guards_without_url_is_an_error() -> None:
+    findings = check_config(_settings(GUARD_BACKEND="redis", REDIS_URL=""), font_file="/f.ttf")
+
+    assert ERROR in _levels(findings)
+    assert "REDIS_URL" in _messages(findings)
 
 
 def test_celery_with_memory_repository_is_an_error() -> None:
@@ -100,6 +125,41 @@ def test_s3_storage_without_bucket_is_an_error() -> None:
 
     assert ERROR in _levels(findings)
     assert "S3_BUCKET" in _messages(findings)
+
+
+def test_s3_storage_requires_public_url_prefix() -> None:
+    """预签名 URL 会过期，产物地址必须来自固定域名。"""
+    findings = check_config(
+        _settings(
+            STORAGE_BACKEND="s3",
+            S3_BUCKET="bucket",
+            MEDIA_URL_PREFIX="/media",
+        ),
+        font_file="/f.ttf",
+    )
+
+    assert ERROR in _levels(findings)
+    assert "MEDIA_URL_PREFIX" in _messages(findings)
+
+
+def test_s3_storage_with_cdn_prefix_is_clean() -> None:
+    findings = check_config(
+        _settings(
+            STORAGE_BACKEND="s3",
+            S3_BUCKET="bucket",
+            MEDIA_URL_PREFIX="https://cdn.example.com",
+        ),
+        font_file="/f.ttf",
+    )
+
+    assert ERROR not in _levels(findings)
+
+
+def test_unknown_storage_backend_is_an_error() -> None:
+    findings = check_config(_settings(STORAGE_BACKEND="oss"), font_file="/f.ttf")
+
+    assert ERROR in _levels(findings)
+    assert "STORAGE_BACKEND" in _messages(findings)
 
 
 def test_missing_bgm_file_warns_but_does_not_block(tmp_path: Path) -> None:

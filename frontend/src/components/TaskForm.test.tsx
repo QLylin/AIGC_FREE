@@ -29,7 +29,7 @@ describe('TaskForm', () => {
     expect(onSubmit).toHaveBeenCalledWith({
       topic: '一只猫在赛博城市里漫步',
       style: 'cinematic',
-      scene_count: 5,
+      scene_count: 2,
       aspect_ratio: '9:16',
       voice: 'zh-CN-XiaoxiaoNeural',
     });
@@ -40,5 +40,14 @@ describe('TaskForm', () => {
 
     expect(screen.getByRole('button', { name: '提交中…' })).toBeDisabled();
     expect(screen.getByLabelText('视频主题')).toBeDisabled();
+  });
+
+  it('默认分镜数是 2，不把成本默认开大', () => {
+    render(<TaskForm onSubmit={vi.fn()} submitting={false} />);
+
+    // 分镜数等于付费视频调用次数，默认值开大会让第一次试用就烧掉 5 段的钱
+    expect(screen.getByText('分镜数量：2')).toBeInTheDocument();
+    const slider = screen.getByRole('slider') as HTMLInputElement;
+    expect(slider.max).toBe('6');
   });
 });

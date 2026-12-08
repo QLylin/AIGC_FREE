@@ -30,6 +30,9 @@ _HELP: dict[str, str] = {
     "aigc_http_request_duration_seconds": "HTTP 请求耗时分布",
     "aigc_task_total": "任务终态计数（按状态）",
     "aigc_tasks_inflight": "当前正在执行的任务数",
+    "aigc_video_segments_used_today": "当日已预扣的视频生成段数（最贴近账单）",
+    "aigc_ready": "就绪探针结果（1=可接流量，0=依赖不可用）",
+    "aigc_guard_fallback_total": "护栏 Redis 不可用而降级到进程内存的次数",
 }
 
 _TYPES: dict[str, str] = {
@@ -37,6 +40,9 @@ _TYPES: dict[str, str] = {
     "aigc_http_request_duration_seconds": "histogram",
     "aigc_task_total": "counter",
     "aigc_tasks_inflight": "gauge",
+    "aigc_video_segments_used_today": "gauge",
+    "aigc_ready": "gauge",
+    "aigc_guard_fallback_total": "counter",
 }
 
 LabelSet = tuple[tuple[str, str], ...]

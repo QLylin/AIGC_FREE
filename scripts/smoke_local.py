@@ -173,6 +173,10 @@ def main() -> int:
             return 1
         check("服务启动 /health", True)
 
+        status, body = request(base, "/ready")
+        ready = isinstance(body, dict) and body.get("status") == "ready"
+        check("就绪探针 /ready", status == 200 and ready, f"实际 {status} {body}")
+
         status, _ = request(base, "/api/v1/videos")
         check("无密钥访问被拒 401", status == 401, f"实际 {status}")
 
@@ -209,7 +213,8 @@ def main() -> int:
         print(f"    project_id={project_id}，等待流水线完成…")
 
         final: dict | None = None
-        deadline = time.time() + 240
+        started_poll = time.time()
+        deadline = started_poll + 240
         while time.time() < deadline:
             status, body = request(base, f"/api/v1/videos/{project_id}", key=KEY_A)
             if status == 200 and isinstance(body, dict):
@@ -217,7 +222,9 @@ def main() -> int:
                     final = body
                     break
             time.sleep(1.0)
-        if not check("流水线在 240s 内结束", final is not None, "超过 240s 仍未到终态"):
+        elapsed = time.time() - started_poll
+        # detail 只描述事实，不要写死「超过 240s」——PASS 时那行字会自相矛盾
+        if not check("流水线在 240s 内结束", final is not None, f"用时 {elapsed:.1f}s"):
             return 1
         check(
             "任务状态 completed",

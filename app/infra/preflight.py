@@ -69,9 +69,58 @@ def check_config(settings: Settings, *, font_file: str | None = None) -> list[Fi
             Finding(ERROR, "REPOSITORY=db 但 DATABASE_URL 为空，仓储无法初始化。")
         )
 
-    if settings.STORAGE_BACKEND == "s3" and not settings.S3_BUCKET:
+    if settings.STORAGE_BACKEND not in {"local", "s3"}:
         findings.append(
-            Finding(ERROR, "STORAGE_BACKEND=s3 但 S3_BUCKET 为空，产物无处存放。")
+            Finding(
+                ERROR,
+                f"STORAGE_BACKEND={settings.STORAGE_BACKEND} 不是合法值（local | s3）。",
+            )
+        )
+
+    if settings.STORAGE_BACKEND == "s3":
+        if not settings.S3_BUCKET:
+            findings.append(
+                Finding(ERROR, "STORAGE_BACKEND=s3 但 S3_BUCKET 为空，产物无处存放。")
+            )
+        # 预签名 URL 会过期，存进数据库的产物地址第二天就 403，
+        # 所以 s3 模式必须有一个固定的 CDN / 公开桶域名。
+        if not settings.MEDIA_URL_PREFIX.startswith(("http://", "https://")):
+            findings.append(
+                Finding(
+                    ERROR,
+                    f"STORAGE_BACKEND=s3 但 MEDIA_URL_PREFIX={settings.MEDIA_URL_PREFIX!r} "
+                    "不是 http(s) 地址。请填 CDN 或公开桶域名，否则前端拿到的产物地址会失效。",
+                )
+            )
+        try:
+            import boto3  # noqa: F401
+        except ImportError:
+            findings.append(
+                Finding(ERROR, "STORAGE_BACKEND=s3 但未安装 boto3，上传会直接失败。")
+            )
+
+    if settings.GUARD_BACKEND not in {"memory", "redis"}:
+        findings.append(
+            Finding(
+                ERROR,
+                f"GUARD_BACKEND={settings.GUARD_BACKEND} 不是合法值（memory | redis），"
+                "将按 memory 处理。",
+            )
+        )
+    elif settings.GUARD_BACKEND == "memory" and settings.QUEUE_BACKEND == "celery":
+        # 这是最容易踩的一条：多副本跑着 celery，护栏却各算一份。
+        # 不报 error（单副本 celery 完全合法），但必须说清后果。
+        findings.append(
+            Finding(
+                WARNING,
+                "QUEUE_BACKEND=celery 但 GUARD_BACKEND=memory：每个副本各自计数，"
+                "限流/日配额/视频段数预算与幂等都会被放大 N 倍。多副本请改 GUARD_BACKEND=redis。",
+            )
+        )
+
+    if settings.GUARD_BACKEND == "redis" and not settings.REDIS_URL:
+        findings.append(
+            Finding(ERROR, "GUARD_BACKEND=redis 但 REDIS_URL 为空，护栏无处存放。")
         )
 
     if settings.BGM_PATH and not Path(settings.BGM_PATH).exists():
