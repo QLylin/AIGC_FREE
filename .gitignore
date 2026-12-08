@@ -25,4 +25,8 @@ frontend/dist/
 frontend/.env
 frontend/.env.local
 
+# 说明文档：本地保留供面试/查阅，不进公开仓库
+aigc_docs/
+docs/
+
 .DS_Store
