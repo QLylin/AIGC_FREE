@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>智绘工坊 · AI 视频创作台</title>
 <script async src="https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-analytics@latest/lib/analytics.global.js"></script>
-<link rel="stylesheet" href="./styles.css?v=20261213e" />
+<link rel="stylesheet" href="./styles.css?v=20261214b" />
 </head>
 <body>
 <div class="wb">
@@ -153,8 +153,8 @@
         <div class="bar"><div class="bar-fill" id="barFill"></div></div>
         <div class="bar-meta"><span id="barPct">0%</span><span id="barStage">尚未开始</span></div>
         <div class="task-stages" id="taskStages"></div>
-        <button class="btn primary block" id="btnGenerate" disabled>开始生成视频</button>
-        <p class="pnote" id="genHint">生成前请先让团队产出方案，并填入媒体模型密钥。</p>
+        <button class="btn primary block" id="btnGenerate" disabled>全部生成</button>
+        <p class="pnote" id="genHint">逐幕生成可在生产台里单独操作；这里是一键跑完全部。</p>
       </section>
 
       <section class="pblock hidden" id="videoBlock">
@@ -181,6 +181,6 @@
 </div>
 
 <div class="toast hidden" id="toast"></div>
-<script src="./app.js?v=20261213e"></script>
+<script src="./app.js?v=20261214b"></script>
 </body>
 </html>

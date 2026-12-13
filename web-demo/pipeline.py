@@ -14,6 +14,7 @@ import asyncio
 import base64
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -27,7 +28,8 @@ import httpx
 
 logger = logging.getLogger("pipeline")
 
-SF_BASE = "https://api.siliconflow.cn/v1"
+# 允许用环境变量指向兼容端点（本地假厂商做回归测试时用，生产不设置即走官方）
+SF_BASE = os.environ.get("SF_BASE", "https://api.siliconflow.cn/v1")
 LLM_MODEL = "Qwen/Qwen3-8B"
 IMAGE_MODEL = "Kwai-Kolors/Kolors"
 TTS_MODEL = "FunAudioLLM/CosyVoice2-0.5B"
