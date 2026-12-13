@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>智绘工坊 · AI 视频创作台</title>
+<script async src="https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-analytics@latest/lib/analytics.global.js"></script>
+<link rel="stylesheet" href="./styles.css?v=20261213b" />
+</head>
+<body>
+<div class="wb">
+  <!-- 左侧：创作团队与作品 -->
+  <aside class="wb-side" id="sideBar">
+    <div class="side-brand">
+      <div class="brand-mark">✦</div>
+      <div class="brand-text">
+        <b>智绘工坊</b>
+        <span>AI VIDEO STUDIO</span>
+      </div>
+      <button class="side-collapse" id="sideClose" title="收起">‹</button>
+    </div>
+
+    <button class="new-project" id="newProject">
+      <span>＋</span> 新建创作
+    </button>
+
+    <div class="side-label">创作团队 <span class="side-hint">点击启用 / 关闭</span></div>
+    <div class="role-list" id="roleList"></div>
+
+    <div class="side-label">生成环节</div>
+    <div class="stage-list" id="stageList"></div>
+
+    <div class="side-label">作品</div>
+    <button class="side-item" id="openGallery">
+      <span class="side-item-icon">▤</span> 我的作品
+      <span class="side-badge" id="galleryCount"></span>
+    </button>
+
+    <div class="side-foot">
+      <span id="modelStatus">模型未配置</span>
+      <a href="https://github.com/QLylin/AIGC_FREE" target="_blank" rel="noopener">源码 ↗</a>
+    </div>
+  </aside>
+
+  <div class="side-mask" id="sideMask"></div>
+
+  <!-- 中间：对话与生成 -->
+  <main class="wb-main">
+    <header class="main-head">
+      <button class="icon-btn menu-btn" id="sideOpen" title="展开团队">☰</button>
+      <div class="main-title">
+        <b id="projectTitle">未命名创作</b>
+        <span id="mainSub">描述创意，让导演、编剧、分镜、抽卡、音频一起把它做成视频</span>
+      </div>
+      <div class="head-actions">
+        <label class="switch" title="开启后方案完成即自动开始生成">
+          <input type="checkbox" id="oneClick" checked />
+          <span class="switch-track"><span class="switch-dot"></span></span>
+          <span class="switch-text">一键生成</span>
+        </label>
+        <button class="btn ghost" id="btnPanel">设置</button>
+      </div>
+    </header>
+
+    <div class="thread" id="thread" aria-live="polite"></div>
+
+    <div class="composer">
+      <div class="composer-box">
+        <textarea id="brief" rows="2" maxlength="600"
+          placeholder="描述你的创意，例如：一只赛博朋克风格的猫，在雨夜霓虹街道上漫步，电影感"></textarea>
+        <div class="composer-foot">
+          <span class="composer-hint" id="charCount">0 / 600 · Enter 发送，Shift + Enter 换行</span>
+          <button class="send-btn" id="sendBtn" title="生成方案">↑</button>
+        </div>
+      </div>
+      <div class="composer-tags">
+        <button class="tag-btn" data-fill="一只赛博朋克风格的猫，在雨夜霓虹街道上漫步，电影感">赛博猫</button>
+        <button class="tag-btn" data-fill="一杯手冲咖啡从清晨到夜晚的时间流转，温暖治愈">咖啡时光</button>
+        <button class="tag-btn" data-fill="新能源汽车穿越沙漠公路的科技感大片，史诗感">汽车大片</button>
+      </div>
+    </div>
+  </main>
+
+  <!-- 右侧：参数与进度 -->
+  <aside class="wb-panel" id="sidePanel">
+    <div class="panel-head">
+      <div class="panel-tabs">
+        <button class="panel-tab active" data-tab="setup">参数</button>
+        <button class="panel-tab" data-tab="progress">进度</button>
+      </div>
+      <button class="icon-btn panel-close" id="panelClose" title="收起">×</button>
+    </div>
+
+    <div class="panel-body" id="tabSetup">
+      <section class="pblock">
+        <div class="pblock-head">
+          <span>策划模型</span>
+          <span class="pill" id="llmPill">未配置</span>
+        </div>
+        <div class="chips" id="presetChips"></div>
+        <label class="field"><span>Base URL</span>
+          <input id="llmBase" type="text" placeholder="选预设自动填充，或填兼容端点（需 /v1）" autocomplete="off" />
+        </label>
+        <label class="field"><span>模型</span>
+          <input id="llmModel" type="text" placeholder="例如 deepseek-chat / gpt-4o-mini" autocomplete="off" />
+        </label>
+        <label class="field"><span>API Key</span>
+          <div class="key-row">
+            <input id="llmKey" type="password" placeholder="用于策划层，可留空复用下方媒体密钥" autocomplete="off" />
+            <button class="mini" id="llmKeyShow" type="button">显示</button>
+          </div>
+        </label>
+        <p class="pnote">兼容 OpenAI Chat Completions 协议：硅基流动、DeepSeek、OpenAI、Gemini（OpenAI 兼容端点）及自建网关。</p>
+      </section>
+
+      <section class="pblock">
+        <div class="pblock-head">
+          <span>媒体模型密钥</span>
+          <span class="pill" id="mediaPill">未配置</span>
+        </div>
+        <label class="field"><span>硅基流动 API Key（生图 / 配音 / 生视频）</span>
+          <div class="key-row">
+            <input id="mediaKey" type="password" placeholder="pk 或 sk 开头" autocomplete="off" />
+            <button class="mini" id="mediaKeyShow" type="button">显示</button>
+          </div>
+        </label>
+        <div class="field-grid">
+          <label class="field"><span>生图模型</span><input id="imageModel" type="text" /></label>
+          <label class="field"><span>生视频模型</span><input id="videoModel" type="text" /></label>
+        </div>
+        <p class="pnote">密钥随请求传入，用完即弃，不落盘、不写日志、不进返回数据。</p>
+      </section>
+
+      <section class="pblock">
+        <div class="pblock-head"><span>创作参数</span></div>
+        <div class="field"><span>视觉风格</span><div class="chips" id="styleChips"></div></div>
+        <div class="field"><span>画幅</span><div class="chips" id="ratioChips"></div></div>
+        <div class="field"><span>分镜数量 <b id="sceneValue" class="value">3</b> 幕</span>
+          <input type="range" id="sceneRange" min="1" max="6" value="3" />
+        </div>
+        <label class="field"><span>配音音色</span>
+          <select id="voiceSelect"></select>
+        </label>
+        <div class="field"><span>字幕</span><div class="chips" id="subtitleChips"></div></div>
+        <p class="pnote">参数会写进策划提示词；分镜提示词生成后还能逐幕手动改。</p>
+      </section>
+    </div>
+
+    <div class="panel-body hidden" id="tabProgress">
+      <section class="pblock">
+        <div class="pblock-head"><span>生成进度</span><span class="pill" id="taskPill">待机</span></div>
+        <div class="bar"><div class="bar-fill" id="barFill"></div></div>
+        <div class="bar-meta"><span id="barPct">0%</span><span id="barStage">尚未开始</span></div>
+        <div class="task-stages" id="taskStages"></div>
+        <button class="btn primary block" id="btnGenerate" disabled>开始生成视频</button>
+        <p class="pnote" id="genHint">生成前请先让团队产出方案，并填入媒体模型密钥。</p>
+      </section>
+
+      <section class="pblock hidden" id="videoBlock">
+        <div class="pblock-head"><span>成片</span><span class="pill ok">已就绪</span></div>
+        <video id="player" controls playsinline class="player"></video>
+        <div class="video-meta">
+          <span id="videoSpec">H.264 · 含字幕与 AI 标识</span>
+          <a id="downloadBtn" class="btn mini-btn" href="#" download>下载成片 ↓</a>
+        </div>
+        <div class="tip warn" id="wechatTip" hidden>
+          微信内请<b>长按视频 → 保存到手机</b>；或点右上角「···」→ 在浏览器中打开后下载。
+        </div>
+        <div class="tip">成片保留 <b>3 小时</b>，请及时下载；过期后可在「我的作品」查看状态。</div>
+      </section>
+
+      <section class="pblock">
+        <div class="pblock-head"><span>我的作品</span><button class="mini" id="galleryRefresh">刷新</button></div>
+        <div class="gallery" id="galleryList"><span class="empty">加载中…</span></div>
+      </section>
+    </div>
+  </aside>
+
+  <div class="panel-mask" id="panelMask"></div>
+</div>
+
+<div class="toast hidden" id="toast"></div>
+<script src="./app.js?v=20261213b"></script>
+</body>
+</html>

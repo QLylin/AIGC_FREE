@@ -1,0 +1,193 @@
+"""OpenAI 兼容的对话模型客户端。
+
+只用一种协议：POST {base_url}/chat/completions，因此可接入
+- 硅基流动托管模型（Qwen / DeepSeek）
+- DeepSeek 官方
+- OpenAI（GPT 系列）
+- Gemini 的 OpenAI 兼容端点
+- 任何自建或第三方兼容网关
+
+密钥由前端随请求传入，只存在于本次调用，不落盘、不写日志。
+"""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+
+import httpx
+
+# 前端「模型预设」直接复用这份定义，避免两边各写一份参数
+PRESETS = {
+    "siliconflow": {
+        "label": "硅基流动",
+        "base_url": "https://api.siliconflow.cn/v1",
+        "model": "Qwen/Qwen3-8B",
+        "key_hint": "pk / sk 开头",
+    },
+    "deepseek": {
+        "label": "DeepSeek",
+        "base_url": "https://api.deepseek.com/v1",
+        "model": "deepseek-chat",
+        "key_hint": "sk- 开头",
+    },
+    "openai": {
+        "label": "OpenAI",
+        "base_url": "https://api.openai.com/v1",
+        "model": "gpt-4o-mini",
+        "key_hint": "sk- 开头",
+    },
+    "gemini": {
+        "label": "Gemini（OpenAI 兼容）",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "model": "gemini-2.0-flash",
+        "key_hint": "AIza 开头",
+    },
+    "custom": {
+        "label": "自定义兼容端点",
+        "base_url": "",
+        "model": "",
+        "key_hint": "按服务商要求填写",
+    },
+}
+
+
+class LLMError(Exception):
+    """模型调用失败，message 直接面向用户展示。"""
+
+
+@dataclass
+class LLMConfig:
+    base_url: str
+    model: str
+    api_key: str
+    temperature: float = 0.6
+    max_tokens: int = 2600
+    timeout: float = 120.0
+
+    def normalized(self) -> "LLMConfig":
+        base = (self.base_url or "").strip().rstrip("/")
+        if not base:
+            raise LLMError("请填写模型 Base URL（例如 https://api.deepseek.com/v1）")
+        if not re.match(r"^https?://", base):
+            raise LLMError("Base URL 必须以 http:// 或 https:// 开头")
+        model = (self.model or "").strip()
+        if not model:
+            raise LLMError("请填写模型名称（例如 gpt-4o-mini / deepseek-chat）")
+        return LLMConfig(
+            base_url=base, model=model, api_key=(self.api_key or "").strip(),
+            temperature=self.temperature, max_tokens=self.max_tokens, timeout=self.timeout,
+        )
+
+
+def err_detail(resp: httpx.Response) -> str:
+    """尽量完整提取错误信息，兼容 error.message / msg / detail / message。"""
+    try:
+        j = resp.json()
+    except Exception:
+        return (resp.text or "")[:300]
+    if isinstance(j, dict):
+        err = j.get("error")
+        if isinstance(err, dict):
+            msg = err.get("message") or err.get("msg") or err.get("code")
+            if msg:
+                return str(msg)[:300]
+        for k in ("message", "msg", "detail"):
+            v = j.get(k)
+            if isinstance(v, str) and v:
+                return v[:300]
+            if isinstance(v, dict) and v.get("message"):
+                return str(v["message"])[:300]
+        return str(j)[:300]
+    return str(j)[:300]
+
+
+async def chat(
+    cfg: LLMConfig,
+    messages: list[dict],
+    *,
+    client: httpx.AsyncClient | None = None,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+) -> str:
+    """发一次对话请求，返回纯文本内容。"""
+    cfg = cfg.normalized()
+    if not cfg.api_key:
+        raise LLMError("未填写模型 API Key")
+    payload = {
+        "model": cfg.model,
+        "messages": messages,
+        "temperature": cfg.temperature if temperature is None else temperature,
+        "max_tokens": cfg.max_tokens if max_tokens is None else max_tokens,
+    }
+    url = cfg.base_url + "/chat/completions"
+    headers = {"Authorization": f"Bearer {cfg.api_key}", "Content-Type": "application/json"}
+
+    owns = client is None
+    client = client or httpx.AsyncClient(timeout=cfg.timeout)
+    try:
+        resp = await client.post(url, json=payload, headers=headers, timeout=cfg.timeout)
+    except httpx.TimeoutException:
+        raise LLMError(f"模型服务响应超时（>{int(cfg.timeout)}s），请稍后重试或换更快的模型")
+    except httpx.HTTPError as exc:
+        raise LLMError(f"无法连接模型服务：{exc.__class__.__name__}，请检查 Base URL 与网络")
+    finally:
+        if owns:
+            await client.aclose()
+
+    if resp.status_code == 401 or resp.status_code == 403:
+        raise LLMError("模型密钥无效或无权限（401/403）：" + (err_detail(resp) or "请检查 Key"))
+    if resp.status_code == 402:
+        raise LLMError("模型账户余额不足（402），请先充值")
+    if resp.status_code == 404:
+        raise LLMError("接口或模型不存在（404）：请检查 Base URL 是否以 /v1 结尾、模型名是否正确")
+    if resp.status_code == 429:
+        raise LLMError("模型请求过于频繁（429），请稍后再试")
+    if not resp.is_success:
+        raise LLMError(f"模型调用失败（{resp.status_code}）：{err_detail(resp)}")
+
+    try:
+        data = resp.json()
+        content = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
+    except Exception:
+        raise LLMError("模型返回不是合法 JSON，可能该端点不兼容 OpenAI Chat Completions 协议")
+    if not content:
+        raise LLMError("模型返回内容为空")
+    return str(content)
+
+
+def extract_json(text: str) -> dict:
+    """从模型输出里抽取 JSON 对象，容忍代码块包裹、前后废话、尾随逗号。"""
+    raw = (text or "").strip()
+    raw = re.sub(r"^```(?:json)?\s*", "", raw)
+    raw = re.sub(r"\s*```$", "", raw)
+    candidates = [raw]
+    m = re.search(r"\{[\s\S]*\}", raw)
+    if m:
+        candidates.append(m.group(0))
+    for cand in candidates:
+        for attempt in (cand, re.sub(r",\s*([}\]])", r"\1", cand)):
+            try:
+                obj = json.loads(attempt)
+                if isinstance(obj, dict):
+                    return obj
+            except Exception:
+                continue
+    raise LLMError("模型输出无法解析为 JSON")
+
+
+async def chat_json(
+    cfg: LLMConfig,
+    system: str,
+    user: str,
+    *,
+    client: httpx.AsyncClient | None = None,
+    temperature: float = 0.6,
+    max_tokens: int | None = None,
+) -> dict:
+    text = await chat(
+        cfg,
+        [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        client=client, temperature=temperature, max_tokens=max_tokens,
+    )
+    return extract_json(text)
