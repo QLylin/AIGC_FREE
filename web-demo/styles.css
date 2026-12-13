@@ -169,10 +169,11 @@ a { color: var(--accent); text-decoration: none; }
 /* 对话流：必须能自己滚，所以 min-height:0 不能少（否则内容会把容器撑高） */
 .thread {
   flex: 1 1 0; min-height: 0; overflow-y: auto; overflow-x: hidden;
-  padding: 22px 24px 8px; scroll-behavior: smooth;
+  /* 上留白交给 .thread-inner：否则滚动时内容会跑到 padding 里，压在吸顶条上方 */
+  padding: 0 24px 8px; scroll-behavior: smooth;
   -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
 }
-.thread-inner { width: 100%; min-width: 0; max-width: 1040px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+.thread-inner { width: 100%; min-width: 0; max-width: 1040px; margin: 0 auto; padding-top: 22px; display: flex; flex-direction: column; gap: 14px; }
 
 /* 滚动条：内容超长时给个可见提示，别让人以为页面卡死 */
 .thread, .panel-body, .wb-side { scrollbar-width: thin; scrollbar-color: #cfd3e3 transparent; }
@@ -413,7 +414,8 @@ a { color: var(--accent); text-decoration: none; }
   .head-actions { gap: 6px; }
   .head-actions .btn { padding: 6px 10px; }
   .main-title span { display: none; }
-  .thread { padding: 16px 12px 6px; }
+  .thread { padding: 0 12px 6px; }
+  .thread-inner { padding-top: 16px; }
   .composer { padding: 6px 12px 12px; }
   .composer-tags { display: none; }
   .switch-text { display: none; }
@@ -424,6 +426,13 @@ a { color: var(--accent); text-decoration: none; }
 .board {
   border: 1px solid var(--line); border-radius: var(--radius); background: #fbfbfe;
   padding: 10px; box-shadow: var(--shadow);
+}
+/* 轨道与总控吸顶：翻看任意一幕时，进度与「全部生成/暂停」始终在手边 */
+.board-top {
+  position: sticky; top: 0; z-index: 6;
+  margin: -10px -10px 0; padding: 10px 10px 4px;
+  background: #fbfbfe; border-radius: var(--radius) var(--radius) 0 0;
+  box-shadow: 0 8px 12px -10px rgba(24, 28, 48, .35);
 }
 .rail {
   display: flex; align-items: center; gap: 4px; padding: 8px 10px;
@@ -442,6 +451,19 @@ a { color: var(--accent); text-decoration: none; }
 }
 .bar-info { font-size: 11.5px; color: var(--muted); }
 .bar-info b { color: var(--text); }
+.bar-live {
+  display: inline-flex; align-items: center; gap: 6px; margin-right: auto;
+  font-size: 11px; color: var(--text-2); padding: 3px 8px; border-radius: 20px;
+  background: #f2f3fa; border: 1px solid var(--line-soft); max-width: 100%;
+}
+.bar-live .bl-t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bar-live i { width: 6px; height: 6px; border-radius: 50%; background: #b9becf; flex: 0 0 auto; }
+.bar-live.run { color: var(--warn); background: var(--warn-soft); border-color: #f0d9b5; }
+.bar-live.run i { background: var(--warn); animation: livePulse 1.1s infinite; }
+@keyframes livePulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: .35; transform: scale(.8); }
+}
 .bar-ops { display: flex; gap: 6px; }
 
 .shots { display: flex; flex-direction: column; gap: 10px; }
@@ -511,9 +533,21 @@ a { color: var(--accent); text-decoration: none; }
   background: rgba(15, 17, 23, .6); border-radius: 5px; padding: 0 4px;
 }
 
+.plog-wrap { margin-top: 10px; border-radius: 10px; overflow: hidden; border: 1px solid #1c1f2b; }
+.plog-head {
+  display: flex; align-items: center; gap: 8px; padding: 6px 10px;
+  background: #1b1e29; color: #aab2c6; font-size: 11px;
+}
+.plog-head b { color: #e6eaf5; font-weight: 600; font-size: 11px; }
+.plog-n { color: #6f7893; margin-right: auto; }
+.plog-clear {
+  border: 1px solid #2c3140; background: transparent; color: #8d95ab;
+  font-size: 10.5px; padding: 1px 8px; border-radius: 8px; cursor: pointer;
+}
+.plog-clear:hover { color: #e6eaf5; border-color: #444b60; }
 .prod-log {
-  margin-top: 10px; max-height: 170px; overflow-y: auto; padding: 8px 10px;
-  background: #12141c; border-radius: 10px; font-size: 11px; line-height: 1.7;
+  max-height: 170px; overflow-y: auto; padding: 8px 10px;
+  background: #12141c; font-size: 11px; line-height: 1.7;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #c6ccdb;
   -webkit-overflow-scrolling: touch;
 }
@@ -530,9 +564,18 @@ a { color: var(--accent); text-decoration: none; }
 }
 @media (max-width: 760px) {
   .board { padding: 8px; }
+  .board-top { margin: -8px -8px 0; padding: 8px 8px 4px; }
   .cells { grid-template-columns: minmax(0, 1fr); }
   .cell[data-kind="video"] { grid-column: auto; }
   .cand { width: 72px; }
   .prod-log { max-height: 140px; }
   .toast { bottom: 96px; max-width: 88vw; }
+  /* 窄屏：总控条只留「当前动作 + 按钮」，省出的高度给画面 */
+  .bar-info { display: none; }
+  .board-bar { gap: 6px; padding: 6px 2px; }
+  .bar-live { font-size: 10.5px; padding: 2px 7px; }
+  /* 轨道放不下时右缘淡出，提示可以横向滑，而不是硬切半个字 */
+  .rail { gap: 3px; -webkit-mask-image: linear-gradient(90deg, #000 88%, transparent); mask-image: linear-gradient(90deg, #000 88%, transparent); }
+  .rail-node { font-size: 10.5px; gap: 4px; }
+  .rail-sep { flex: 0 0 8px; min-width: 8px; }
 }

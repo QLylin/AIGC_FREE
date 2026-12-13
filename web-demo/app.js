@@ -352,8 +352,11 @@
     if (!el) return;
     el.innerHTML = S.ui.logs.map((l) =>
       '<div class="log-line ' + l.kind + '"><span class="log-t">' + clock(l.t) + '</span>' +
-      '<span class="log-x">' + esc(l.text) + '</span></div>').join('');
+      '<span class="log-x">' + esc(l.text) + '</span></div>').join('') ||
+      '<div class="log-line"><span class="log-x" style="color:#6f7893">还没有动作。每一幕的生成、抽卡、换图、合成都会记在这里。</span></div>';
     el.scrollTop = el.scrollHeight;
+    const n = $('plogN');
+    if (n) n.textContent = S.ui.logs.length ? S.ui.logs.length + ' 条' : '';
   }
 
   function setCell(idx, kind, status, note) {
@@ -443,6 +446,12 @@
     const fill = $('barFill'); if (fill) fill.style.width = pct + '%';
     const pp = $('barPct'); if (pp) pp.textContent = pct + '%';
     const bs = $('barStage'); if (bs) bs.textContent = text || '尚未开始';
+    const live = $('barLive');
+    if (live) {
+      const t = live.querySelector('.bl-t');
+      if (t) t.textContent = text || '等待开始';
+      live.classList.toggle('run', !!S.ui.running);
+    }
     const pill = $('taskPill');
     if (pill) {
       const doneAll = total > 0 && done >= total;
@@ -461,6 +470,8 @@
     bar.innerHTML =
       '<span class="bar-info">' + n + ' 幕 · 预计 <b>' + Math.round(secs) + ' 秒</b> · ' +
       esc(S.settings.ratio) + ' · 镜头 ' + vids + '/' + n + '</span>' +
+      '<span class="bar-live' + (S.ui.running ? ' run' : '') + '" id="barLive"><i></i>' +
+      '<span class="bl-t">' + esc(S.ui.stageNote || (S.shots.final ? '成片已合成' : '等待开始')) + '</span></span>' +
       '<div class="bar-ops">' +
       (S.ui.running
         ? '<button class="btn" data-act="stop">暂停</button>'
@@ -550,10 +561,16 @@
     const scenes = (S.plan && S.plan.scenes) || [];
     if (!scenes.length) return '';
     return '<div class="board" id="board">' +
+      '<div class="board-top">' +
       '<div class="rail" id="boardRail">' + railHtml() + '</div>' +
       '<div class="board-bar" id="boardBar"></div>' +
+      '</div>' +
       '<div class="shots">' + scenes.map((s, i) => shotHtml(s, i)).join('') + '</div>' +
+      '<div class="plog-wrap">' +
+      '<div class="plog-head"><b>过程日志</b><span class="plog-n" id="plogN"></span>' +
+      '<button class="plog-clear" data-act="clear-log">清空</button></div>' +
       '<div class="prod-log" id="prodLog"></div>' +
+      '</div>' +
       '</div>';
   }
 
@@ -630,6 +647,7 @@
     if (!b) return;
     const act = b.dataset.act;
     if (act === 'run-all') { runAll(); return; }
+    if (act === 'clear-log') { S.ui.logs = []; paintLog(); return; }
     if (act === 'stop') { S.ui.stop = true; logLine('已请求暂停，当前这一步完成后停下', 'warn'); return; }
     if (act === 'compose') { composeFinal(false); return; }
     const shot = b.closest('.shot');
@@ -1170,7 +1188,7 @@
   // ---------------------------------------------------------------- 初始化
   async function boot() {
     loadSettings();
-    const BUILD = '20261214b';
+    const BUILD = '20261215a';
     const bt = $('buildTag');
     if (bt) bt.textContent = 'v' + BUILD;
     const online = await backendAlive();
