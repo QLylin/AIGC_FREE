@@ -234,7 +234,8 @@ async def gen_images(client: httpx.AsyncClient, cfg: PipelineConfig, scenes: lis
             dest.write_bytes(base64.b64decode(b64))
         else:
             r = await client.get(url)
-            r.raise_for_status()
+            if not r.is_success:
+                raise PipelineError("GENERATING_IMAGES", f"分镜 {scene.index} 画面下载失败（{r.status_code}）")
             dest.write_bytes(r.content)
         scene.image_path = dest
 
@@ -312,7 +313,8 @@ async def gen_videos(client: httpx.AsyncClient, cfg: PipelineConfig, scenes: lis
         remote_url = await poll_video(client, cfg.api_key, str(request_id), scene.index, cb, i, total)
         dest = workdir / f"video-{scene.index}.mp4"
         r = await client.get(remote_url, timeout=HTTP_TIMEOUT)
-        r.raise_for_status()
+        if not r.is_success:
+            raise PipelineError("GENERATING_VIDEOS", f"第 {scene.index} 段视频下载失败（{r.status_code}）")
         dest.write_bytes(r.content)
         scene.video_path = dest
         scene.duration = await probe_duration(dest, fallback=5.0, ffmpeg=ffmpeg)
@@ -364,8 +366,8 @@ def build_ffmpeg_command(
         if s.video_path:
             lines.append(f"file '{_concat_path(s.video_path)}'")
             lines.append(f"duration {s.duration:.3f}")
-    if scenes and scenes[-1].video_path:
-        lines.append(f"file '{_concat_path(scenes[-1].video_path)}'")
+    # 不要在这里重复写最后一段：那是给「静帧序列」用的写法，
+    # 对真实视频文件会让末段被完整重播一次，成片多出一段无字幕的重复画面。
     concat_txt.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     cmd = [ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt)]

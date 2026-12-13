@@ -48,6 +48,7 @@
     plan: null, planId: null, planStatus: 'idle', steps: [], activeRole: '',
     fallback: false,
     taskId: null, taskStatus: 'idle', timer: null, planTimer: null,
+    backendOk: null,
     roles: { director: true, screenwriter: true, storyboard: true, casting: true, audio: true },
     oneClick: true,
     stepCount: -1,
@@ -93,6 +94,50 @@
     el.className = 'toast' + (isErr ? ' err' : '');
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => el.classList.add('hidden'), 3200);
+  }
+
+  // ---------------------------------------------------------------- 请求封装
+  // 纯静态环境（只打开了页面、没跑后端）里，POST 接口会返回 text/plain 的
+  // "Method Not Allowed"。直接 res.json() 就会抛 "Unexpected token 'M'"，
+  // 所以这里先看 content-type，再把状态码翻译成人能看懂的话。
+  const OFFLINE_MSG = '当前只有前端页面，没有接口服务：请运行 python start.py 启动，或打开线上地址';
+
+  async function readJson(res, fallbackMsg) {
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('json')) {
+      let data = null;
+      try { data = await res.json(); } catch (_) { data = null; }
+      if (!res.ok) {
+        const detail = (data && (data.detail || data.message)) || fallbackMsg || ('请求失败（' + res.status + '）');
+        throw new Error(detail);
+      }
+      if (data === null) throw new Error(fallbackMsg || '后端返回了空响应');
+      return data;
+    }
+    const text = (await res.text().catch(() => '')).trim();
+    if (res.status === 405) throw new Error(OFFLINE_MSG);
+    if (res.status === 404) throw new Error('接口不存在（404）：' + (text.slice(0, 40) || OFFLINE_MSG));
+    if (!res.ok) throw new Error(fallbackMsg || ('请求失败（' + res.status + '）' + (text ? '：' + text.slice(0, 60) : '')));
+    throw new Error('后端返回的不是 JSON：' + (text.slice(0, 60) || '空响应'));
+  }
+
+  // 兜底：任何残留路径抛出的 JSON 解析错误、网关回的 HTML 错误页，都翻成人话
+  function humanError(e, fallbackMsg) {
+    const raw = String((e && e.message) || e || '');
+    if (/Unexpected token|is not valid JSON|Unexpected end of JSON/i.test(raw)) return OFFLINE_MSG;
+    if (/^</.test(raw.trim()) || /<!doctype html/i.test(raw)) return OFFLINE_MSG;
+    return raw || fallbackMsg || '请求失败';
+  }
+
+  async function backendAlive() {
+    try {
+      const res = await fetch('/health', { cache: 'no-store' });
+      if (!res.ok) return false;
+      const d = await readJson(res, '健康检查失败');
+      return d && d.ok === true;
+    } catch (_) {
+      return false;
+    }
   }
 
   // ---------------------------------------------------------------- 设置读写
@@ -376,6 +421,7 @@
 
   async function startPlan() {
     if (!S.brief.trim()) { toast('先写一句创意描述', true); return; }
+    if (S.backendOk === false) { toast(OFFLINE_MSG, true); return; }
     stopTimers();
     S.topic = S.brief.trim();
     S.plan = null; S.planId = null; S.planStatus = 'running'; S.steps = [];
@@ -398,8 +444,7 @@
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(planPayload()),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || '方案提交失败');
+      const data = await readJson(res, '方案提交失败');
       S.planId = data.plan_id;
       S.fallback = Boolean(data.fallback);
       if (S.fallback) toast('未配置策划模型，使用内置模板生成方案');
@@ -408,7 +453,7 @@
       S.planStatus = 'failed';
       renderRoles();
       renderThread(false);
-      toast('方案生成失败：' + (e.message || e), true);
+      toast('方案生成失败：' + humanError(e), true);
     }
   }
 
@@ -417,8 +462,7 @@
     (async () => {
       try {
         const res = await fetch('/api/plan/' + encodeURIComponent(S.planId), { cache: 'no-store' });
-        const d = await res.json();
-        if (!res.ok) throw new Error(d.detail || '方案查询失败');
+        const d = await readJson(res, '方案查询失败');
         S.steps = d.steps || [];
         S.activeRole = d.active_role || '';
         if (d.status === 'completed') {
@@ -476,8 +520,7 @@
           llm: { preset: S.settings.preset, base_url: S.settings.base, model: S.settings.model, api_key: S.settings.llmKey },
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || '重跑失败');
+      const data = await readJson(res, '重跑失败');
       S.plan = data.plan;
       // 用最新 plan 刷新对应的 trace 条目
       const idx = S.steps.findIndex((x) => x.role === role);
@@ -485,7 +528,7 @@
       renderThread(true);
       toast((ROLE_META[role] || {}).name + ' 已更新');
     } catch (e) {
-      toast('重跑失败：' + (e.message || e), true);
+      toast('重跑失败：' + humanError(e), true);
     }
   }
 
@@ -510,6 +553,7 @@
   }
 
   async function startGenerate() {
+    if (S.backendOk === false) { toast(OFFLINE_MSG, true); return; }
     if (!S.plan || !(S.plan.scenes || []).length) { toast('请先生成方案', true); return; }
     if (!S.settings.mediaKey) { toast('请先填入媒体模型密钥', true); openTab('setup'); showPanel(true); return; }
     stopTimers();
@@ -530,14 +574,13 @@
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(generatePayload()),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || '提交失败');
+      const data = await readJson(res, '提交失败');
       S.taskId = data.task_id;
       pollTask();
     } catch (e) {
       S.taskStatus = 'failed';
       updateGenerateBtn();
-      toast('提交失败：' + (e.message || e), true);
+      toast('提交失败：' + humanError(e), true);
     }
     renderThread(false);
   }
@@ -554,8 +597,7 @@
     (async () => {
       try {
         const res = await fetch('/api/task/' + encodeURIComponent(S.taskId), { cache: 'no-store' });
-        const t = await res.json();
-        if (!res.ok) throw new Error(t.detail || '查询失败');
+        const t = await readJson(res, '查询失败');
         const idx = typeof t.stage_index === 'number' ? t.stage_index : 0;
         const pct = t.status === 'completed' ? 100 : Math.min(99, 3 + (t.progress || 0) * 0.96);
         $('barFill').style.width = pct + '%';
@@ -623,7 +665,7 @@
     if (btn) btn.disabled = true;
     try {
       const res = await fetch('/api/gallery', { cache: 'no-store' });
-      const data = await res.json();
+      const data = await readJson(res, '作品加载失败');
       const items = data.items || [];
       $('galleryCount').textContent = items.length ? String(items.length) : '';
       if (!items.length) { list.innerHTML = '<span class="empty">暂无成片，生成后会出现在这里</span>'; return; }
@@ -640,7 +682,8 @@
           '</div><div class="gallery-foot">' + (expired ? '<span>已过期</span>' : link) + '</div></div>';
       }).join('');
     } catch (e) {
-      list.innerHTML = '<span class="empty">作品加载失败</span>';
+      list.innerHTML = '<span class="empty">' +
+        (S.backendOk === false ? '后端未运行，作品库不可用' : '作品加载失败') + '</span>';
     } finally {
       if (btn) btn.disabled = false;
     }
@@ -661,9 +704,14 @@
   // ---------------------------------------------------------------- 初始化
   async function boot() {
     loadSettings();
+    const BUILD = '20261213e';
+    const bt = $('buildTag');
+    if (bt) bt.textContent = 'v' + BUILD;
+    const online = await backendAlive();
+    S.backendOk = online;
     try {
       const res = await fetch('/api/config', { cache: 'no-store' });
-      S.config = await res.json();
+      S.config = await readJson(res, '配置读取失败');
     } catch (e) {
       S.config = { presets: [], roles: [], voices: [] };
     }
@@ -686,7 +734,18 @@
     renderTaskStages(-1, '');
     updatePills();
     renderThread(true);
-    loadGallery();
+
+    // 没有后端（只打开了页面 / 静态部署）时说清楚，别让用户点了才看见报错
+    if (!online) {
+      $('mainSub').textContent = '后端未运行 · 当前只是页面，无法生成';
+      $('taskPill').textContent = '离线';
+      $('taskPill').className = 'pill low';
+      const list = $('galleryList');
+      if (list) list.innerHTML = '<span class="empty">后端未运行，作品库不可用</span>';
+      setTimeout(() => toast(OFFLINE_MSG, true), 400);
+    } else {
+      loadGallery();
+    }
 
     // 模型设置
     $('presetChips').addEventListener('click', () => updatePills());

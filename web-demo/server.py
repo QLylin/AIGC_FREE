@@ -434,6 +434,9 @@ async def health():
 # 静态资源与首页：放在最后，避免覆盖 API 路由
 app.mount("/assets", StaticFiles(directory=str(STATIC / "assets")), name="assets")
 
+# 首页必须不缓存：否则部署后浏览器还拿着旧 HTML，引用的还是旧 app.js
+NO_STORE = {"Cache-Control": "no-store, must-revalidate", "Pragma": "no-cache"}
+
 
 @app.get("/app.js")
 async def app_js():
@@ -447,7 +450,7 @@ async def styles_css():
 
 @app.get("/")
 async def index():
-    return FileResponse(STATIC / "index.html")
+    return FileResponse(STATIC / "index.html", headers=NO_STORE)
 
 
 @app.on_event("startup")
