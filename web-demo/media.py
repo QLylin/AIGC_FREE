@@ -161,6 +161,13 @@ def _srt_time(seconds: float) -> str:
     return f"{h:02d}:{m:02d}:{s:06.3f}".replace(".", ",")
 
 
+def _ass_time(seconds: float) -> str:
+    h = int(seconds // 3600)
+    m = int((seconds % 3600) // 60)
+    s = seconds % 60
+    return f"{h:d}:{m:02d}:{s:05.2f}"
+
+
 def write_srt(items: list[tuple[float, float, str]], path: Path) -> Path:
     blocks, n = [], 0
     for start, end, text in items:
@@ -173,9 +180,38 @@ def write_srt(items: list[tuple[float, float, str]], path: Path) -> Path:
     return path
 
 
+def write_ass(items: list[tuple[float, float, str]], path: Path, tw: int, th: int,
+              font_size: float, pos: str = "bottom", font_name: str = "SimHei") -> Path:
+    """烧进画面用的 ASS：显式写死 PlayRes，字号才是「像素」，不会被 libass 按 288 行再放大。"""
+    margin_v = int(th * 0.045)
+    align = 2 if pos == "bottom" else 5
+    head = (
+        "[Script Info]\nScriptType: v4.00+\n"
+        f"PlayResX: {tw}\nPlayResY: {th}\n"
+        "WrapStyle: 0\nScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour,"
+        " Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline,"
+        " Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: Default,{font_name},{font_size:.1f},&H00FFFFFF,&H00FFFFFF,&H00101010,&H64000000,"
+        f"0,0,0,0,100,100,0.6,0,1,1.6,0.6,{align},60,60,{margin_v},1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+    lines, n = [], 0
+    for start, end, text in items:
+        text = (text or "").strip()
+        if not text:
+            continue
+        n += 1
+        lines.append("Dialogue: 0," + _ass_time(start) + "," + _ass_time(max(start + 0.4, end)) +
+                     ",Default,,0,0,0,," + text.replace("\n", "\\N"))
+    path.write_text(head + "\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
 def _esc(path: Path) -> str:
     return str(path).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
-
 
 def _concat_entry(path: Path) -> str:
     return "file '" + str(path.resolve()).replace("\\", "/").replace("'", "'\\''") + "'"
@@ -263,12 +299,30 @@ def compose(clips: list[Clip], opts: ComposeOptions, workdir: Path, font: Path) 
     must_encode = (opts.subtitle != "none" or opts.label or opts.transition == "fade"
                    or padded or not codec_ok or not uniform)
     copy_mode = not must_encode and fits
-    logger.info("合成策略 %s：规格一致=%s 目标=%dx%d 改画面=%s 补时长=%s",
-                "copy" if copy_mode else "encode", uniform, tw, th, must_encode, padded)
+    # 记下「为什么要编码」，成片说明里直接告诉用户，别把画幅对齐说成烧字幕
+    reasons: list[str] = []
+    if opts.subtitle != "none":
+        reasons.append("烧字幕")
+    if opts.label:
+        reasons.append("AI 标识")
+    if opts.transition == "fade":
+        reasons.append("淡入淡出")
+    if padded:
+        reasons.append("补足时长")
+    if not uniform:
+        reasons.append("统一规格")
+    elif not fits:
+        reasons.append("对齐画幅")
+    if not codec_ok:
+        reasons.append("统一编码")
+    logger.info("合成策略 %s：规格一致=%s 目标=%dx%d 改画面=%s 补时长=%s 原因=%s",
+                "copy" if copy_mode else "encode", uniform, tw, th, must_encode, padded,
+                "/".join(reasons) or "-")
 
     # 4) 字幕与字体
-    srt = write_srt([(offsets[i], offsets[i] + clips[i].duration, clips[i].narration)
-                     for i in range(len(clips))], workdir / "subs.srt")
+    timeline = [(offsets[i], offsets[i] + clips[i].duration, clips[i].narration)
+                for i in range(len(clips))]
+    srt = write_srt(timeline, workdir / "subs.srt")
     fontdir = workdir / "fonts"
     fontdir.mkdir(parents=True, exist_ok=True)
     clean_font = fontdir / font.name
@@ -348,13 +402,8 @@ def compose(clips: list[Clip], opts: ComposeOptions, workdir: Path, font: Path) 
 
         if opts.subtitle != "none" and srt.stat().st_size > 0:
             size = max(14, int(th * 0.042 * opts.subtitle_size))
-            margin = max(16, int(th * 0.045))
-            align = 2 if opts.subtitle_pos == "bottom" else 5
-            style = (f"FontName=SimHei,FontSize={size},PrimaryColour=&H00FFFFFF,"
-                     f"OutlineColour=&H00101010,BorderStyle=1,Outline=1.6,Shadow=0.6,"
-                     f"Alignment={align},MarginV={margin}")
-            graph.append(f"[{vlabel}]subtitles=filename='{_esc(srt)}':fontsdir='{_esc(fontdir)}':"
-                         f"force_style='{style}'[vout]")
+            ass = write_ass(timeline, workdir / "subs.ass", tw, th, size, opts.subtitle_pos)
+            graph.append(f"[{vlabel}]ass=filename='{_esc(ass)}':fontsdir='{_esc(fontdir)}'[vout]")
             vlabel = "vout"
         vmap = f"[{vlabel}]"
 
@@ -412,11 +461,19 @@ def compose(clips: list[Clip], opts: ComposeOptions, workdir: Path, font: Path) 
         reason = " | ".join(tail) or f"ffmpeg 退出码 {r.returncode}，未给出原因"
         raise MediaError("COMPOSING", "合成失败：" + reason)
 
+    if copy_mode:
+        note = "流拷贝直出：画面未经二次编码，模型原片什么样，成片就什么样"
+    else:
+        why = "/".join(reasons) or "统一规格"
+        note = f"为{why}整体编码一次（crf {opts.crf}，近透明画质）"
+    # 素材分辨率低于目标时把话说清楚，用户才知道画质是被谁动的
+    sized = [c for c in clips if c.width and c.height]
+    if sized and any(c.width * c.height < tw * th for c in sized):
+        note += "；素材分辨率低于目标，已等比放大"
     result = {
         "path": out,
         "mode": "copy" if copy_mode else "encode",
-        "note": ("流拷贝直出：画面未经二次编码，模型原片什么样，成片就什么样" if copy_mode
-                 else f"为烧字幕/标识整体编码一次（crf {opts.crf}，近透明画质）"),
+        "note": note,
         "duration": total,
         "size": out.stat().st_size,
         "srt": str(srt),
