@@ -1,7 +1,12 @@
-/* 智绘工坊 · 多角色 AIGC 创作台
+/* 智绘工坊 · AI 视频创作台
  * 左侧：创作团队（导演/编剧/分镜/抽卡/音频）与生成环节
- * 中间：对话流（角色产出 + 分镜 + 抽卡选择）与创意输入
- * 右侧：模型设置（OpenAI 兼容）、创作参数、进度与成片
+ * 中间：对话流 + 生产台（逐幕可操控：首帧/尾帧/运镜/种子/旁白/镜头/延长）
+ * 右侧：模型设置、创作与成片参数、进度与成片
+ *
+ * 这一版的三个重点：
+ * 1. 可操控：每一幕的每一项参数都能改，改完只重做那一步；
+ * 2. 看得见：轨道计数、当前动作、逐格状态、过程日志、批量任务；
+ * 3. 不降质：参数原样透传，合成能流拷贝就不重编码。
  */
 (function () {
   'use strict';
@@ -24,15 +29,14 @@
     audio:        { name: '音频设计',  tag: 'AUDIO',      avatar: '音', desc: '定音色' },
   };
 
-  const STYLE_OPTIONS = [
-    { v: 'cinematic', t: '电影感' }, { v: 'anime', t: '动漫' },
-    { v: 'realistic', t: '写实' }, { v: 'pixel', t: '像素风' },
-    { v: 'watercolor', t: '水彩' },
-  ];
   const RATIO_OPTIONS = [
-    { v: '16:9', t: '16:9 横屏' }, { v: '9:16', t: '9:16 竖屏' }, { v: '1:1', t: '1:1 方形' },
+    { v: '16:9', t: '16:9' }, { v: '9:16', t: '9:16' }, { v: '1:1', t: '1:1' },
+    { v: '4:3', t: '4:3' }, { v: '3:4', t: '3:4' },
   ];
-  const SUB_OPTIONS = [{ v: 'zh', t: '中文' }, { v: 'none', t: '不要字幕' }];
+  const SUB_OPTIONS = [{ v: 'bottom', t: '底部' }, { v: 'middle', t: '居中' }, { v: 'none', t: '不烧字幕' }];
+  const RES_OPTIONS = [{ v: '720p', t: '720p' }, { v: '1080p', t: '1080p' }];
+  const TRANS_OPTIONS = [{ v: 'cut', t: '硬切' }, { v: 'fade', t: '淡化' }];
+  const DUR_STEPS = [3, 5, 8, 10];
 
   const LS = {
     preset: 'aigc.llm.preset', base: 'aigc.llm.base', model: 'aigc.llm.model',
@@ -40,6 +44,10 @@
     style: 'aigc.p.style', ratio: 'aigc.p.ratio', scenes: 'aigc.p.scenes',
     tone: 'aigc.p.tone', voice: 'aigc.p.voice', subtitle: 'aigc.p.subtitle',
     imageModel: 'aigc.m.image', videoModel: 'aigc.m.video',
+    resolution: 'aigc.p.res', subPos: 'aigc.p.subpos', subSize: 'aigc.p.subsize',
+    labelOn: 'aigc.p.label', transition: 'aigc.p.transition', fitAudio: 'aigc.p.fit',
+    bgmVolume: 'aigc.p.bgmvol', cleanExport: 'aigc.p.clean', stylePrefix: 'aigc.p.styleprefix',
+    oneClick: 'aigc.p.oneclick',
   };
 
   const S = {
@@ -52,20 +60,24 @@
     roles: { director: true, screenwriter: true, storyboard: true, casting: true, audio: true },
     oneClick: true,
     stepCount: -1,
-    // 生产台：每幕的素材与逐镜状态（session 落盘，换浏览器也能找回）
     sessionId: null,
-    shots: { images: {}, candidates: {}, audios: {}, videos: {}, final: null, picked: {} },
-    ui: { running: false, stop: false, status: {}, logs: [], lastJobMsg: '' },
+    shots: { images: {}, candidates: {}, audios: {}, videos: {}, endframes: {}, refs: {},
+             parts: {}, final: null, finalClean: null, picked: {}, srt: null, meta: {} },
+    ui: { running: false, stop: false, status: {}, logs: [], lastJobMsg: '',
+          stageNote: '', advOpen: {}, saveTimer: null },
     settings: {
       preset: 'siliconflow', base: '', model: '', llmKey: '', mediaKey: '',
       imageModel: '', videoModel: '',
-      style: 'cinematic', ratio: '16:9', scenes: 3, tone: 'warm', voice: '', subtitle: 'zh',
+      style: 'cinematic', ratio: '16:9', scenes: 3, tone: 'warm', voice: '',
+      subtitle: 'bottom', subSize: 1, resolution: '720p', labelOn: true,
+      transition: 'cut', fitAudio: true, bgmVolume: 0.22, cleanExport: true, stylePrefix: true,
     },
   };
 
   const store = {
     get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : v; } catch (_) { return d; } },
     set(k, v) { try { localStorage.setItem(k, v); } catch (_) {} },
+    bool(k, d) { const v = store.get(k, d ? '1' : '0'); return v === '1' || v === 'true'; },
   };
 
   function esc(s) {
@@ -90,6 +102,10 @@
     const m = Math.ceil((n % 3600) / 60);
     return h > 0 ? ('剩 ' + h + 'h' + (m ? ' ' + m + 'm' : '')) : ('剩 ' + m + 'm');
   }
+  function clock(ts) {
+    const d = new Date(ts || Date.now());
+    return [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, '0')).join(':');
+  }
 
   let toastTimer = null;
   function toast(msg, isErr) {
@@ -97,13 +113,10 @@
     el.textContent = msg;
     el.className = 'toast' + (isErr ? ' err' : '');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add('hidden'), 3200);
+    toastTimer = setTimeout(() => el.classList.add('hidden'), 3600);
   }
 
   // ---------------------------------------------------------------- 请求封装
-  // 纯静态环境（只打开了页面、没跑后端）里，POST 接口会返回 text/plain 的
-  // "Method Not Allowed"。直接 res.json() 就会抛 "Unexpected token 'M'"，
-  // 所以这里先看 content-type，再把状态码翻译成人能看懂的话。
   const OFFLINE_MSG = '当前只有前端页面，没有接口服务：请运行 python start.py 启动，或打开线上地址';
 
   async function readJson(res, fallbackMsg) {
@@ -125,7 +138,6 @@
     throw new Error('后端返回的不是 JSON：' + (text.slice(0, 60) || '空响应'));
   }
 
-  // 兜底：任何残留路径抛出的 JSON 解析错误、网关回的 HTML 错误页，都翻成人话
   function humanError(e, fallbackMsg) {
     const raw = String((e && e.message) || e || '');
     if (/Unexpected token|is not valid JSON|Unexpected end of JSON/i.test(raw)) return OFFLINE_MSG;
@@ -139,9 +151,7 @@
       if (!res.ok) return false;
       const d = await readJson(res, '健康检查失败');
       return d && d.ok === true;
-    } catch (_) {
-      return false;
-    }
+    } catch (_) { return false; }
   }
 
   async function postJson(path, body) {
@@ -150,6 +160,11 @@
       body: JSON.stringify(body || {}),
     });
     return readJson(res, '请求失败');
+  }
+
+  async function getJson(path) {
+    const res = await fetch(path, { cache: 'no-store' });
+    return readJson(res, '读取失败');
   }
 
   // ---------------------------------------------------------------- 设置读写
@@ -167,7 +182,16 @@
     s.scenes = Number(store.get(LS.scenes, '3')) || 3;
     s.tone = store.get(LS.tone, 'warm');
     s.voice = store.get(LS.voice, '');
-    s.subtitle = store.get(LS.subtitle, 'zh');
+    s.subtitle = store.get(LS.subtitle, 'bottom');
+    s.resolution = store.get(LS.resolution, '720p');
+    s.subSize = Number(store.get(LS.subSize, '1')) || 1;
+    s.labelOn = store.bool(LS.labelOn, true);
+    s.transition = store.get(LS.transition, 'cut');
+    s.fitAudio = store.bool(LS.fitAudio, true);
+    s.bgmVolume = Number(store.get(LS.bgmVolume, '0.22')) || 0.22;
+    s.cleanExport = store.bool(LS.cleanExport, true);
+    s.stylePrefix = store.bool(LS.stylePrefix, true);
+    S.oneClick = store.bool(LS.oneClick, true);
   }
 
   function saveSetting(key, value) {
@@ -175,9 +199,12 @@
     const map = {
       preset: LS.preset, base: LS.base, model: LS.model, llmKey: LS.llmKey,
       mediaKey: LS.mediaKey, imageModel: LS.imageModel, videoModel: LS.videoModel,
-      style: LS.style, ratio: LS.ratio, scenes: LS.scenes, voice: LS.voice, subtitle: LS.subtitle,
+      style: LS.style, ratio: LS.ratio, scenes: LS.scenes, voice: LS.voice,
+      subtitle: LS.subtitle, resolution: LS.resolution, subSize: LS.subSize,
+      labelOn: LS.labelOn, transition: LS.transition, fitAudio: LS.fitAudio,
+      bgmVolume: LS.bgmVolume, cleanExport: LS.cleanExport, stylePrefix: LS.stylePrefix,
     };
-    if (map[key]) store.set(map[key], String(value));
+    if (map[key]) store.set(map[key], typeof value === 'boolean' ? (value ? '1' : '0') : String(value));
   }
 
   function applyPreset(key) {
@@ -204,10 +231,7 @@
       el.innerHTML = '<span class="role-dot"></span><span class="role-name">' + esc(r.name) + '</span>' +
         '<span class="role-desc">' + esc(r.desc) + '</span>';
       el.title = on ? '点击暂停该角色' : '点击启用该角色';
-      el.addEventListener('click', () => {
-        S.roles[r.key] = !on;
-        renderRoles();
-      });
+      el.addEventListener('click', () => { S.roles[r.key] = !on; renderRoles(); });
       box.appendChild(el);
     });
   }
@@ -220,8 +244,7 @@
   }
 
   function markStages(idx, status) {
-    const items = document.querySelectorAll('#stageList .side-item');
-    items.forEach((el, i) => {
+    document.querySelectorAll('#stageList .side-item').forEach((el, i) => {
       el.classList.remove('done', 'active');
       el.querySelector('.side-item-icon').textContent = '○';
       if (i < idx) { el.classList.add('done'); el.querySelector('.side-item-icon').textContent = '●'; }
@@ -235,32 +258,37 @@
     box.innerHTML = (S.config.presets || []).map((p) =>
       '<button class="chip' + (S.settings.preset === p.key ? ' active' : '') + '" data-preset="' + p.key + '">' + esc(p.label) + '</button>'
     ).join('');
-    box.querySelectorAll('[data-preset]').forEach((b) => {
-      b.addEventListener('click', () => applyPreset(b.dataset.preset));
-    });
+    box.querySelectorAll('[data-preset]').forEach((b) => b.addEventListener('click', () => applyPreset(b.dataset.preset)));
   }
 
   function renderChips(el, options, current, onPick) {
+    if (!el) return;
     el.innerHTML = options.map((o) =>
       '<button class="chip' + (current === o.v ? ' active' : '') + '" data-v="' + o.v + '">' + esc(o.t) + '</button>'
     ).join('');
-    el.querySelectorAll('[data-v]').forEach((b) => {
-      b.addEventListener('click', () => onPick(b.dataset.v));
-    });
+    el.querySelectorAll('[data-v]').forEach((b) => b.addEventListener('click', () => onPick(b.dataset.v)));
   }
 
   function renderParamChips() {
-    renderChips($('styleChips'), STYLE_OPTIONS, S.settings.style, (v) => {
-      saveSetting('style', v); renderParamChips();
-    });
+    const styles = (S.config.styles || []).map((x) => ({ v: x.v, t: x.t }));
+    renderChips($('styleChips'), styles.length ? styles : [{ v: 'cinematic', t: '电影感' }],
+      S.settings.style, (v) => { saveSetting('style', v); renderParamChips(); syncSceneDefaults(); });
     renderChips($('ratioChips'), RATIO_OPTIONS, S.settings.ratio, (v) => {
-      saveSetting('ratio', v); renderParamChips();
+      saveSetting('ratio', v); renderParamChips(); toast('画幅已改为 ' + v + '，重出的镜头才会按新画幅');
     });
-    renderChips($('subtitleChips'), SUB_OPTIONS, S.settings.subtitle, (v) => {
-      saveSetting('subtitle', v); renderParamChips();
-    });
+    renderChips($('resChips'), RES_OPTIONS, S.settings.resolution, (v) => { saveSetting('resolution', v); renderParamChips(); });
+    renderChips($('subtitleChips'), SUB_OPTIONS, S.settings.subtitle, (v) => { saveSetting('subtitle', v); renderParamChips(); });
+    renderChips($('transChips'), TRANS_OPTIONS, S.settings.transition, (v) => { saveSetting('transition', v); renderParamChips(); });
     $('sceneRange').value = S.settings.scenes;
     $('sceneValue').textContent = S.settings.scenes;
+    $('labelOn').checked = !!S.settings.labelOn;
+    $('fitAudio').checked = !!S.settings.fitAudio;
+    $('cleanExport').checked = !!S.settings.cleanExport;
+    $('stylePrefix').checked = !!S.settings.stylePrefix;
+    $('bgmVolume').value = String(Math.round(S.settings.bgmVolume * 100));
+    $('bgmVolumeVal').textContent = Math.round(S.settings.bgmVolume * 100) + '%';
+    $('subSize').value = String(S.settings.subSize);
+    $('subSizeVal').textContent = S.settings.subSize.toFixed(1) + '×';
   }
 
   function renderVoices() {
@@ -274,14 +302,11 @@
   function updatePills() {
     const s = S.settings;
     const llmReady = Boolean(s.base && s.model && (s.llmKey || s.mediaKey));
-    const llmPill = $('llmPill');
-    llmPill.textContent = llmReady ? '已配置' : '内置模板';
-    llmPill.className = 'pill' + (llmReady ? ' ok' : '');
+    $('llmPill').textContent = llmReady ? '已配置' : '内置模板';
+    $('llmPill').className = 'pill' + (llmReady ? ' ok' : '');
 
-    const mediaReady = Boolean(s.mediaKey);
-    const mp = $('mediaPill');
-    mp.textContent = mediaReady ? '已配置' : '未配置';
-    mp.className = 'pill' + (mediaReady ? ' ok' : ' warn');
+    $('mediaPill').textContent = s.mediaKey ? '已配置' : '未配置';
+    $('mediaPill').className = 'pill' + (s.mediaKey ? ' ok' : ' warn');
 
     $('modelStatus').textContent = llmReady
       ? ((S.config.presets || []).find((p) => p.key === s.preset) || {}).label + ' · ' + s.model
@@ -294,27 +319,27 @@
     const btn = $('btnGenerate');
     if (!btn) return;
     btn.disabled = !ready || S.ui.running;
-    btn.textContent = S.ui.running ? '生成中…' : '全部生成';
+    btn.textContent = S.ui.running ? '生成中…' : '一键跑完';
     const hint = $('genHint');
     if (hint) {
       hint.textContent = !S.plan
         ? '先让团队产出方案，再开始生成。'
         : (!S.settings.mediaKey
           ? '请先在「参数」里填入媒体模型密钥（生图/配音/生视频）。'
-          : '也可以在生产台里逐幕生成、抽卡选图、只重做某一步。');
+          : '会并行补齐缺失的画面、旁白与镜头，已完成的不动。');
     }
   }
 
   // ---------------------------------------------------------------- 对话流
   function welcomeCard() {
     return '<div class="welcome">' +
-      '<h3>先描述你的创意，团队会接力完成</h3>' +
-      '<p>导演定方向 → 编剧写旁白 → 分镜设计拆镜头 → 抽卡给你多个画面候选 → 音频设计配音色。</p>' +
+      '<h3>先描述你的创意，团队接力把它做成片</h3>' +
+      '<p>导演定方向 → 编剧写旁白 → 分镜拆镜头 → 抽卡出多个画面候选 → 音频定音色。</p>' +
       '<ul>' +
-      '<li>方案出来后进入<b>生产台</b>：每一幕的画面、配音、镜头都单独生成、单独重做</li>' +
-      '<li>提示词、旁白、时长都能直接改；抽卡可一次出多张，你挑一张当首帧</li>' +
-      '<li>跑的过程有阶段轨道和实时日志，随时可以只补失败的那一步</li>' +
-      '<li>国外模型可用于策划层（OpenAI / Gemini / DeepSeek），生图生视频仍走硅基流动</li>' +
+      '<li>每幕可单独调：首帧/尾帧、运镜、运动幅度、时长、种子、负向词、旁白音色</li>' +
+      '<li>抽卡一次出多张，点一张定为首帧；不满意的只是那一幕重做</li>' +
+      '<li>镜头可「延长」：抽上一段末帧续写，自然接成更长的镜头</li>' +
+      '<li>成片可无损直出（流拷贝，画面零加工），也可烧字幕/标识（只编码一次）</li>' +
       '</ul></div>';
   }
 
@@ -329,21 +354,26 @@
       '</div><div class="agent-body">' + esc(entry.text) + '</div></div></div></div>';
   }
 
-  // ---------------------------------------------------------------- 生产台（逐镜可控）
-  const STEPS = ['image', 'audio', 'video'];
-
+  // ---------------------------------------------------------------- 生产台
   function sceneAt(i) { return (S.plan && S.plan.scenes ? S.plan.scenes[i] : null); }
   function asset(kind, idx) { return ((S.shots[kind] || {})[String(idx)]) || null; }
   function candsOf(idx) { return ((S.shots.candidates || {})[String(idx)]) || []; }
-
-  function clock(ts) {
-    const d = new Date(ts || Date.now());
-    return [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, '0')).join(':');
+  function order() {
+    const n = (S.plan && S.plan.scenes || []).length;
+    const saved = (S.shots.meta && S.shots.meta.order) || [];
+    const used = saved.filter((x) => x >= 1 && x <= n);
+    for (let i = 1; i <= n; i++) if (!used.includes(i)) used.push(i);
+    return used;
+  }
+  function sceneByIndex(idx) {
+    const o = order();
+    const pos = o.indexOf(idx);
+    return sceneAt(pos < 0 ? idx - 1 : pos);
   }
 
   function logLine(text, kind) {
     S.ui.logs.push({ t: Date.now(), text: String(text || ''), kind: kind || '' });
-    if (S.ui.logs.length > 80) S.ui.logs.shift();
+    if (S.ui.logs.length > 120) S.ui.logs.shift();
     paintLog();
   }
 
@@ -353,7 +383,7 @@
     el.innerHTML = S.ui.logs.map((l) =>
       '<div class="log-line ' + l.kind + '"><span class="log-t">' + clock(l.t) + '</span>' +
       '<span class="log-x">' + esc(l.text) + '</span></div>').join('') ||
-      '<div class="log-line"><span class="log-x" style="color:#6f7893">还没有动作。每一幕的生成、抽卡、换图、合成都会记在这里。</span></div>';
+      '<div class="log-line"><span class="log-x muted">还没有动作。每一幕的生成、抽卡、延长、合成都会记在这里。</span></div>';
     el.scrollTop = el.scrollHeight;
     const n = $('plogN');
     if (n) n.textContent = S.ui.logs.length ? S.ui.logs.length + ' 条' : '';
@@ -363,7 +393,7 @@
     S.ui.status[idx + ':' + kind] = status || '';
     const cell = document.querySelector('#shot-' + idx + ' [data-kind="' + kind + '"]');
     if (!cell) return;
-    cell.classList.remove('st-running', 'st-ok', 'st-err');
+    cell.classList.remove('st-running', 'st-ok', 'st-err', 'st-stale');
     if (status) cell.classList.add('st-' + status);
     const badge = cell.querySelector('.st');
     if (badge) badge.textContent = note || ({ running: '生成中…', ok: '已就绪', err: '失败' })[status] || '未生成';
@@ -374,8 +404,15 @@
     if (!th) return;
     const a = asset('images', idx);
     th.innerHTML = a
-      ? '<img src="' + a.url + '?t=' + a.t + '" alt="第 ' + idx + ' 幕画面" loading="lazy">'
+      ? '<img src="' + a.url + '?t=' + a.t + '" alt="第 ' + idx + ' 幕首帧" loading="lazy">'
       : '<div class="ph">用下面的提示词生成首帧</div>';
+    const end = asset('endframes', idx);
+    const box = document.querySelector('#shot-' + idx + ' .endthumb');
+    if (box) {
+      box.innerHTML = end
+        ? '<img src="' + end.url + '?t=' + end.t + '" alt="尾帧" loading="lazy"><span class="end-tag">尾帧</span>'
+        : '<span class="ph tiny">无尾帧</span>';
+    }
   }
 
   function paintAudio(idx) {
@@ -392,9 +429,14 @@
     const box = document.querySelector('#shot-' + idx + ' [data-kind="video"] .media');
     if (!box) return;
     const v = asset('videos', idx);
-    box.innerHTML = v
-      ? '<video controls preload="metadata" playsinline src="' + v.url + '?t=' + v.t + '"></video>'
-      : '<div class="ph">以首帧为起点生成运镜</div>';
+    if (!v) { box.innerHTML = '<div class="ph">以首帧为起点生成运镜</div>'; return; }
+    const parts = (S.shots.parts || {})[String(idx)] || [];
+    const cur = box.querySelector('video');
+    const same = cur && cur.getAttribute('data-t') === String(v.t);
+    if (!same) {
+      box.innerHTML = '<video controls preload="metadata" playsinline data-t="' + v.t + '" src="' + v.url + '"></video>' +
+        (parts.length > 1 ? '<span class="dur">' + parts.length + ' 段</span>' : '');
+    }
   }
 
   function paintCands(idx) {
@@ -405,7 +447,7 @@
     const list = candsOf(idx);
     if (!list.length) return;
     const picked = Number((S.shots.picked || {})[String(idx)] || 0);
-    const html = '<div class="cands"><span class="cands-label">抽卡候选 · 点一张设为首帧</span>' +
+    const html = '<div class="cands"><span class="cands-label">候选 · 点一张定为首帧</span>' +
       list.map((c) => '<button class="cand' + (picked === c.k ? ' on' : '') + '" data-act="pick" data-k="' + c.k + '">' +
         '<img src="' + c.url + '?t=' + c.t + '" alt="候选 ' + (c.k + 1) + '" loading="lazy">' +
         '<span class="cand-k">' + (c.k + 1) + '</span></button>').join('') + '</div>';
@@ -441,6 +483,12 @@
       esc(v.label) + '</option>').join('');
   }
 
+  function cameraOptions(current) {
+    const list = (S.config && S.config.cameras) || [];
+    return '<option value="">自动</option>' + list.map((c) =>
+      '<option value="' + c.v + '"' + (c.v === current ? ' selected' : '') + '>' + esc(c.t) + '</option>').join('');
+  }
+
   function setProgress(done, total, text) {
     const pct = total ? Math.round((done / total) * 100) : 0;
     const fill = $('barFill'); if (fill) fill.style.width = pct + '%';
@@ -466,32 +514,37 @@
     const scenes = (S.plan && S.plan.scenes) || [];
     const n = scenes.length;
     const vids = scenes.filter((_, i) => asset('videos', i + 1)).length;
-    const secs = scenes.reduce((a, s, i) => a + Number((asset('audios', i + 1) || {}).duration || s.duration_seconds || 5), 0);
+    const secs = scenes.reduce((a, s, i) => {
+      const v = asset('videos', i + 1);
+      return a + Number((v && v.duration) || (asset('audios', i + 1) || {}).duration || s.duration_seconds || 5);
+    }, 0);
+    const tail = vids === n ? '全片 <b>' : '约 <b>';
     bar.innerHTML =
-      '<span class="bar-info">' + n + ' 幕 · 预计 <b>' + Math.round(secs) + ' 秒</b> · ' +
-      esc(S.settings.ratio) + ' · 镜头 ' + vids + '/' + n + '</span>' +
+      '<span class="bar-info">' + n + ' 幕 · ' + tail + Math.round(secs) + ' 秒</b> · ' +
+      esc(S.settings.ratio) + ' · ' + esc(S.settings.resolution) + '</span>' +
       '<span class="bar-live' + (S.ui.running ? ' run' : '') + '" id="barLive"><i></i>' +
       '<span class="bl-t">' + esc(S.ui.stageNote || (S.shots.final ? '成片已合成' : '等待开始')) + '</span></span>' +
       '<div class="bar-ops">' +
       (S.ui.running
         ? '<button class="btn" data-act="stop">暂停</button>'
-        : '<button class="btn primary" data-act="run-all"' + (n ? '' : ' disabled') + '>全部生成</button>') +
+        : '<button class="btn primary" data-act="run-all"' + (n ? '' : ' disabled') + '>一键跑完</button>') +
       '<button class="btn" data-act="compose"' + (n && vids === n ? '' : ' disabled') + '>合成成片</button>' +
       '</div>';
     paintBoardProgress();
+    paintTimeline();
   }
 
   function paintBoardProgress() {
     const scenes = (S.plan && S.plan.scenes) || [];
     const n = scenes.length;
     if (!n) return;
-    const steps = ['images', 'audios', 'videos'];
     let done = 0;
-    scenes.forEach((_, i) => steps.forEach((k) => { if (asset(k, i + 1)) done += 1; }));
-    const total = n * 3;
-    const stage = S.ui.stageNote || (S.shots.final ? '成片已合成' : '等待开始');
-    setProgress(done, total, stage);
-    // 右侧「生成进度」的五个节点也跟着走，不再是死的
+    scenes.forEach((_, i) => {
+      if (asset('images', i + 1)) done += 1;
+      if (asset('audios', i + 1)) done += 1;
+      if (asset('videos', i + 1)) done += 1;
+    });
+    setProgress(done, n * 3, S.ui.stageNote || (S.shots.final ? '成片已合成' : '等待开始'));
     const full = (k) => scenes.every((_, i) => asset(k, i + 1));
     let stepIdx = 0;
     if (full('images')) stepIdx = 1;
@@ -501,16 +554,26 @@
     renderTaskStages(stepIdx, S.ui.running && stepIdx < 5 ? 'running' : '');
   }
 
-  function imageCell(idx, s, img, drawable) {
+  function imageCell(idx, s, img) {
+    const end = asset('endframes', idx);
+    const refs = (S.shots.refs || {}).main;
     return '<div class="cell" data-kind="image">' +
       '<div class="cell-head"><b>画面</b><span class="st">未生成</span></div>' +
       '<div class="thumb">' + (img
         ? '<img src="' + img.url + '?t=' + img.t + '" alt="" loading="lazy">'
         : '<div class="ph">用下面的提示词生成首帧</div>') + '</div>' +
+      '<div class="cell-row">' +
+      '<div class="endthumb" title="尾帧（可选）：镜头结束时的画面">' +
+      (end ? '<img src="' + end.url + '?t=' + end.t + '" alt="" loading="lazy"><span class="end-tag">尾帧</span>'
+           : '<span class="ph tiny">无尾帧</span>') + '</div>' +
+      '<div class="mini-col">' +
+      '<button class="mini ' + (img ? '' : 'go') + '" data-act="image">生成首帧</button>' +
+      '<button class="mini" data-act="draw">抽 3 张</button>' +
+      '</div></div>' +
       '<textarea class="fld" data-f="image_prompt" rows="3" spellcheck="false" placeholder="画面提示词（英文更稳）">' +
       esc(s.image_prompt || '') + '</textarea>' +
-      '<div class="cell-ops"><button class="mini go" data-act="image">生成画面</button>' +
-      (drawable ? '<button class="mini" data-act="draw">抽 ' + (s.variants || []).length + ' 张</button>' : '') + '</div>' +
+      '<div class="cell-ops"><button class="mini" data-act="enhance" data-kind="image">扩写提示词</button>' +
+      (refs ? '<span class="tag-soft">已带参考图</span>' : '') + '</div>' +
       '</div>';
   }
 
@@ -529,43 +592,105 @@
   }
 
   function videoCell(idx, s, vid) {
+    const parts = ((S.shots.parts || {})[String(idx)] || []).length;
     return '<div class="cell" data-kind="video">' +
-      '<div class="cell-head"><b>镜头</b><span class="st">未生成</span></div>' +
+      '<div class="cell-head"><b>镜头</b><span class="st">未生成</span>' +
+      (parts > 1 ? '<span class="tag-soft">' + parts + ' 段</span>' : '') + '</div>' +
       '<div class="media">' + (vid
-        ? '<video controls preload="metadata" playsinline src="' + vid.url + '?t=' + vid.t + '"></video>'
+        ? '<video controls preload="metadata" playsinline data-t="' + vid.t + '" src="' + vid.url + '"></video>'
         : '<div class="ph">以首帧为起点生成运镜</div>') + '</div>' +
-      '<textarea class="fld" data-f="motion_prompt" rows="3" spellcheck="false" placeholder="运镜与动作（英文）">' +
+      '<textarea class="fld" data-f="motion_prompt" rows="2" spellcheck="false" placeholder="运镜与动作（英文）">' +
       esc(s.motion_prompt || '') + '</textarea>' +
-      '<div class="cell-ops"><button class="mini go" data-act="video">生成镜头</button></div>' +
+      '<div class="cell-ops"><button class="mini go" data-act="video">生成镜头</button>' +
+      '<button class="mini" data-act="extend"' + (vid ? '' : ' disabled') + '>延长 +3s</button></div>' +
       '</div>';
   }
 
-  function shotHtml(s, i) {
-    const idx = i + 1;
+  function advRow(idx, s) {
+    const open = S.ui.advOpen[idx];
+    const body = open ? (
+      '<div class="adv-body">' +
+      '<label class="afield"><span>运镜</span><select data-f="camera">' + cameraOptions(s.camera) + '</select></label>' +
+      '<label class="afield"><span>运动幅度 <b class="mval">' + (Number(s.motion) || 0) + '</b></span>' +
+      '<input type="range" data-f="motion" min="0" max="10" step="1" value="' + (Number(s.motion) || 0) + '"></label>' +
+      '<label class="afield"><span>种子</span><input type="text" data-f="seed" placeholder="留空随机" value="' +
+      (s.seed == null ? '' : esc(s.seed)) + '"></label>' +
+      '<label class="afield wide"><span>负向提示词</span><input type="text" data-f="negative_prompt" placeholder="blurry, watermark, extra fingers" value="' +
+      esc(s.negative_prompt || '') + '"></label>' +
+      '<label class="afield wide"><span>尾帧提示词（生成结束画面）</span>' +
+      '<div class="key-row"><input type="text" data-f="end_prompt" placeholder="留空则只做首帧生成" value="' +
+      esc(s.end_prompt || '') + '"><button class="mini" data-act="endframe">出尾帧</button></div></label>' +
+      '</div>'
+    ) : '';
+    return '<div class="adv' + (open ? ' open' : '') + '">' +
+      '<button class="adv-toggle" data-act="adv" data-i="' + idx + '">' +
+      (open ? '收起高级参数 ▴' : '高级参数（运镜 / 幅度 / 种子 / 负向词 / 尾帧）▾') + '</button>' + body + '</div>';
+  }
+
+  function shotHtml(idx, s) {
     const img = asset('images', idx);
     const aud = asset('audios', idx);
     const vid = asset('videos', idx);
-    const drawable = (s.variants || []).length > 1;
-    return '<article class="shot" id="shot-' + idx + '" data-i="' + i + '">' +
+    const dur = Number(s.duration_seconds) || 5;
+    return '<article class="shot" id="shot-' + idx + '" data-i="' + (idx - 1) + '" data-idx="' + idx + '">' +
       '<header class="shot-head">' +
       '<span class="shot-no">' + String(idx).padStart(2, '0') + '</span>' +
-      '<label class="shot-dur"><input data-f="duration_seconds" type="number" min="1" max="15" step="1" value="' +
-      (Number(s.duration_seconds) || 5) + '"><span>秒</span></label>' +
-      (s.shot || s.camera ? '<span class="shot-tag">' + esc((s.shot || '') + (s.camera ? ' · ' + s.camera : '')) + '</span>' : '') +
+      '<div class="dur-chips">' + DUR_STEPS.map((d) =>
+        '<button class="dur-chip' + (Math.abs(dur - d) < 0.4 ? ' on' : '') + '" data-act="dur" data-d="' + d + '">' + d + 's</button>').join('') +
+      '</div>' +
+      (s.camera || s.motion ? '<span class="shot-tag">' + esc(((S.config.cameras || []).find((c) => c.v === s.camera) || {}).t || '') +
+        (s.motion ? ' · 幅度 ' + s.motion : '') + '</span>' : '') +
+      '<div class="shot-ops">' +
+      '<button class="mini" data-act="up" title="上移">↑</button>' +
+      '<button class="mini" data-act="down" title="下移">↓</button>' +
+      '<button class="mini" data-act="dup" title="复制这一幕">⧉</button>' +
+      '<button class="mini" data-act="del" title="删除这一幕">✕</button>' +
+      '</div>' +
       '</header>' +
-      '<div class="cells">' + imageCell(idx, s, img, drawable) + audioCell(idx, s, aud) + videoCell(idx, s, vid) + '</div>' +
+      '<div class="cells">' + imageCell(idx, s, img) + audioCell(idx, s, aud) + videoCell(idx, s, vid) + '</div>' +
+      advRow(idx, s) +
       '</article>';
+  }
+
+  function timelineHtml() {
+    const o = order();
+    if (!o.length) return '';
+    const seg = o.map((idx) => {
+      const s = sceneByIndex(idx);
+      const v = asset('videos', idx);
+      // 有片子就用片子实际总长（含延长分段），否则退回旁白/预算时长
+      const d = Number((v && v.duration) || (s && s.duration_seconds) ||
+                       (asset('audios', idx) || {}).duration || 5);
+      return { idx, d, ok: Boolean(v) };
+    });
+    const total = seg.reduce((a, x) => a + x.d, 0) || 1;
+    return '<div class="timeline" id="boardTimeline" title="成片时间轴（按幕）">' +
+      seg.map((x) =>
+        '<div class="tl-seg' + (x.ok ? ' ok' : '') + '" style="flex:' + x.d + ' 1 0" data-tl="' + x.idx + '">' +
+        '<span>' + x.idx + '幕 · ' + x.d.toFixed(1) + 's</span></div>').join('') +
+      '<span class="tl-total">' + total.toFixed(1) + 's</span></div>';
+  }
+
+  // 时间轴只在整块渲染时生成，逐幕完成后要单独刷新，否则会停在上一次的快照
+  function paintTimeline() {
+    const cur = $('boardTimeline');
+    if (!cur) return;
+    const html = timelineHtml();
+    if (!html) { cur.remove(); return; }
+    cur.outerHTML = html;
   }
 
   function productionBoard() {
     const scenes = (S.plan && S.plan.scenes) || [];
     if (!scenes.length) return '';
+    const seq = order();
     return '<div class="board" id="board">' +
       '<div class="board-top">' +
       '<div class="rail" id="boardRail">' + railHtml() + '</div>' +
       '<div class="board-bar" id="boardBar"></div>' +
       '</div>' +
-      '<div class="shots">' + scenes.map((s, i) => shotHtml(s, i)).join('') + '</div>' +
+      '<div class="shots">' + seq.map((idx) => shotHtml(idx, sceneByIndex(idx))).join('') + '</div>' +
+      timelineHtml() +
       '<div class="plog-wrap">' +
       '<div class="plog-head"><b>过程日志</b><span class="plog-n" id="plogN"></span>' +
       '<button class="plog-clear" data-act="clear-log">清空</button></div>' +
@@ -603,7 +728,7 @@
       paintBar();
       (S.plan.scenes || []).forEach((_, i) => {
         const idx = i + 1;
-        STEPS.forEach((k) => {
+        ['image', 'audio', 'video'].forEach((k) => {
           const st = S.ui.status[idx + ':' + k];
           if (st) setCell(idx, k, st);
         });
@@ -622,11 +747,16 @@
     if (scroll || atBottom) thread.scrollTop = thread.scrollHeight;
   }
 
-  // ---------------------------------------------------------------- 生产台交互
+  // ---------------------------------------------------------------- 交互
   function autoGrow(el) {
     if (!el) return;
     el.style.height = 'auto';
-    el.style.height = Math.min(180, Math.max(60, el.scrollHeight + 2)) + 'px';
+    el.style.height = Math.min(200, Math.max(56, el.scrollHeight + 2)) + 'px';
+  }
+
+  function sceneOf(el) {
+    const idx = Number(el.closest('.shot').dataset.idx);
+    return { idx, s: sceneByIndex(idx) };
   }
 
   function onBoardInput(ev) {
@@ -635,11 +765,63 @@
     if (f.tagName === 'TEXTAREA') autoGrow(f);
     const shot = f.closest('.shot');
     if (!shot) return;
-    const s = sceneAt(Number(shot.dataset.i));
+    const idx = Number(shot.dataset.idx);
+    const s = sceneByIndex(idx);
     if (!s) return;
     const key = f.dataset.f;
-    s[key] = key === 'duration_seconds' ? Number(f.value) || 5 : f.value;
+    if (key === 'duration_seconds') s[key] = Number(f.value) || 5;
+    else if (key === 'motion') {
+      s.motion = Number(f.value) || 0;
+      const b = f.parentElement.querySelector('.mval');
+      if (b) b.textContent = String(s.motion);
+    } else if (key === 'seed') {
+      const v = String(f.value || '').replace(/\D/g, '');
+      s.seed = v ? Number(v) : null;
+    } else {
+      s[key] = f.value;
+    }
     if (key === 'narration' || key === 'duration_seconds') paintBar();
+    if (key === 'camera' || key === 'motion') paintShotTag(idx, s);
+    scheduleSaveScene();
+  }
+
+  function paintShotTag(idx, s) {
+    const el = document.querySelector('#shot-' + idx + ' .shot-tag');
+    const cam = ((S.config.cameras || []).find((c) => c.v === s.camera) || {}).t || '';
+    const text = (cam ? cam : '') + (Number(s.motion) ? (cam ? ' · ' : '') + '幅度 ' + s.motion : '');
+    if (!el) {
+      if (text) {
+        const head = document.querySelector('#shot-' + idx + ' .shot-head');
+        const ops = head && head.querySelector('.shot-ops');
+        if (ops) ops.insertAdjacentHTML('beforebegin', '<span class="shot-tag">' + esc(text) + '</span>');
+      }
+      return;
+    }
+    el.textContent = text;
+  }
+
+  function scheduleSaveScene() {
+    clearTimeout(S.ui.saveTimer);
+    S.ui.saveTimer = setTimeout(saveSceneParams, 900);
+  }
+
+  async function saveSceneParams() {
+    if (!S.sessionId || !S.plan) return;
+    const scene = {};
+    (S.plan.scenes || []).forEach((s, i) => {
+      scene[i + 1] = {
+        image_prompt: s.image_prompt || '', motion_prompt: s.motion_prompt || '',
+        narration: s.narration || '', duration_seconds: Number(s.duration_seconds) || 5,
+        camera: s.camera || '', motion: Number(s.motion) || 0,
+        seed: s.seed == null ? null : Number(s.seed),
+        negative_prompt: s.negative_prompt || '', end_prompt: s.end_prompt || '',
+        voice: s.voice || '',
+      };
+    });
+    try {
+      await postJson('/api/session/' + S.sessionId + '/scene',
+        { scene, order: order(), topic: S.topic });
+    } catch (_) { /* 静默：不影响生成 */ }
   }
 
   function onBoardClick(ev) {
@@ -650,14 +832,30 @@
     if (act === 'clear-log') { S.ui.logs = []; paintLog(); return; }
     if (act === 'stop') { S.ui.stop = true; logLine('已请求暂停，当前这一步完成后停下', 'warn'); return; }
     if (act === 'compose') { composeFinal(false); return; }
-    const shot = b.closest('.shot');
-    if (!shot) return;
-    const i = Number(shot.dataset.i);
-    if (act === 'image') genImage(i, 1);
-    else if (act === 'draw') genImage(i, 0);
-    else if (act === 'audio') genAudio(i, true);
-    else if (act === 'video') genVideo(i);
-    else if (act === 'pick') pickCand(i, Number(b.dataset.k));
+    if (act === 'adv') { const i = b.dataset.i; S.ui.advOpen[i] = !S.ui.advOpen[i]; reRenderBoard(); return; }
+    const idx = Number(b.closest('.shot').dataset.idx);
+    const s = sceneByIndex(idx);
+    if (!s) return;
+    if (act === 'image') genImage(idx, 1);
+    else if (act === 'draw') genImage(idx, 3);
+    else if (act === 'audio') genAudio(idx, true);
+    else if (act === 'video') genVideo(idx);
+    else if (act === 'extend') extendShot(idx);
+    else if (act === 'pick') pickCand(idx, Number(b.dataset.k));
+    else if (act === 'enhance') enhancePrompt(idx, b.dataset.kind);
+    else if (act === 'endframe') genEndFrame(idx);
+    else if (act === 'dur') { s.duration_seconds = Number(b.dataset.d); reRenderBoard(); scheduleSaveScene(); }
+    else if (act === 'up') moveShot(idx, -1);
+    else if (act === 'down') moveShot(idx, 1);
+    else if (act === 'dup') dupShot(idx);
+    else if (act === 'del') delShot(idx);
+  }
+
+  function reRenderBoard() {
+    const thread = $('thread');
+    const top = thread.scrollTop;
+    renderThread(false);
+    thread.scrollTop = top;
   }
 
   function mediaKey() { return S.settings.mediaKey || ''; }
@@ -677,75 +875,147 @@
       topic: S.topic || '', style: S.settings.style, ratio: S.settings.ratio,
     });
     S.sessionId = d.session_id;
-    S.shots = { images: {}, candidates: {}, audios: {}, videos: {}, final: null, picked: {} };
+    S.shots = { images: {}, candidates: {}, audios: {}, videos: {}, endframes: {}, refs: {},
+                parts: {}, final: null, finalClean: null, picked: {}, srt: null, meta: {} };
     return S.sessionId;
   }
 
   async function reloadSession() {
     if (!S.sessionId) return;
     try {
-      const res = await fetch('/api/session/' + encodeURIComponent(S.sessionId), { cache: 'no-store' });
-      const d = await readJson(res, '读取素材失败');
+      const d = await getJson('/api/session/' + encodeURIComponent(S.sessionId));
       S.shots = {
         images: d.images || {}, candidates: d.candidates || {},
-        audios: d.audios || {}, videos: d.videos || {}, final: d.final || null,
-        picked: d.picked || {},
+        audios: d.audios || {}, videos: d.videos || {}, endframes: d.endframes || {},
+        refs: d.refs || {}, parts: d.parts || {}, final: d.final || null,
+        finalClean: d.final_clean || null, picked: d.picked || {},
+        srt: d.srt || null, meta: d.meta || {},
       };
+      mergeSceneParams(d.meta && d.meta.scene);
     } catch (_) { /* 保持内存状态 */ }
   }
 
-  async function genImage(i, count) {
+  function mergeSceneParams(scene) {
+    if (!scene || !S.plan) return;
+    Object.keys(scene).forEach((k) => {
+      const idx = Number(k);
+      const s = sceneByIndex(idx);
+      if (!s) return;
+      const v = scene[k] || {};
+      ['image_prompt', 'motion_prompt', 'narration', 'camera', 'negative_prompt', 'end_prompt', 'voice']
+        .forEach((f) => { if (v[f] != null) s[f] = v[f]; });
+      if (v.duration_seconds) s.duration_seconds = Number(v.duration_seconds);
+      if (v.motion != null) s.motion = Number(v.motion);
+      if (v.seed != null) s.seed = Number(v.seed);
+    });
+  }
+
+  function shotPayload(idx, extra) {
+    const s = sceneByIndex(idx);
+    return Object.assign({
+      session_id: S.sessionId, index: idx, api_key: mediaKey(),
+      ratio: S.settings.ratio, style: S.settings.style,
+      resolution: S.settings.resolution, style_prefix: !!S.settings.stylePrefix,
+      model: '', seed: s && s.seed ? Number(s.seed) : null,
+      negative_prompt: (s && s.negative_prompt) || '',
+      voice: (s && s.voice) || S.settings.voice || '',
+    }, extra || {});
+  }
+
+  async function genImage(idx, count) {
     if (!needKey()) return false;
     try { await ensureSession(); } catch (e) { toast('创建会话失败：' + humanError(e), true); return false; }
-    const idx = i + 1;
-    const s = sceneAt(i);
+    const s = sceneByIndex(idx);
     if (!s) return false;
-    if (!(s.image_prompt || '').trim()) { toast('第 ' + idx + ' 幕还没有画面提示词', true); return false; }
-    const all = (s.variants || []).map((v) => v.image_prompt).filter(Boolean);
-    const prompts = (count === 0 || count > 1) ? (count === 0 ? all : all.slice(0, count)) : null;
+    const base = (s.image_prompt || '').trim();
+    if (!base) { toast('第 ' + idx + ' 幕还没有画面提示词', true); return false; }
+    // 抽卡：同一条提示词的三个变体角度，避免三张几乎一样
+    const prompts = count > 1
+      ? [base, base + ', alternate composition, different camera angle',
+         base + ', close up detail, shallow depth of field']
+      : null;
     S.ui.stageNote = '第 ' + idx + ' 幕 · 生成画面';
-    setCell(idx, 'image', 'running', count > 1 ? '抽 ' + (prompts || []).length + ' 张…' : '生成中…');
+    setCell(idx, 'image', 'running', count > 1 ? '抽 3 张…' : '生成中…');
     paintBar();
     try {
-      const d = await postJson('/api/shot/image', {
-        session_id: S.sessionId, index: idx, api_key: mediaKey(),
-        prompt: s.image_prompt, prompts: prompts,
-        ratio: S.settings.ratio, style: S.settings.style,
-        model: S.settings.imageModel || '',
-      });
+      const d = await postJson('/api/shot/image', shotPayload(idx, { prompt: base, prompts }));
       S.shots.images[String(idx)] = d.image;
       S.shots.candidates[String(idx)] = d.candidates || [];
       S.shots.picked[String(idx)] = 0;
       paintImage(idx); paintCands(idx); paintRail(); paintBar();
       setCell(idx, 'image', 'ok', '已就绪');
-      logLine('第 ' + idx + ' 幕画面完成' + (count > 1 ? '（' + (d.candidates || []).length + ' 个候选）' : ''));
+      if (asset('videos', idx)) setCell(idx, 'video', 'stale', '首帧已换 · 建议重出');
+      logLine('第 ' + idx + ' 幕首帧完成' + (count > 1 ? '（' + (d.candidates || []).length + ' 个候选）' : ''));
       return true;
     } catch (e) {
       setCell(idx, 'image', 'err', '失败');
-      logLine('第 ' + idx + ' 幕画面失败：' + humanError(e), 'err');
+      logLine('第 ' + idx + ' 幕首帧失败：' + humanError(e), 'err');
       toast('第 ' + idx + ' 幕画面失败：' + humanError(e), true);
       return false;
     }
   }
 
-  async function pickCand(i, k) {
-    const idx = i + 1;
+  async function genEndFrame(idx) {
+    if (!needKey()) return false;
+    const s = sceneByIndex(idx);
+    if (!s) return false;
+    const prompt = (s.end_prompt || '').trim() || ((s.image_prompt || '') + ', final frame, settled composition');
+    await ensureSession();
+    setCell(idx, 'image', 'running', '出尾帧…');
     try {
-      const d = await postJson('/api/shot/pick', { session_id: S.sessionId, index: idx, k: k });
+      const d = await postJson('/api/shot/endframe', shotPayload(idx, { prompt }));
+      S.shots.endframes[String(idx)] = d.endframe;
+      paintImage(idx);
+      setCell(idx, 'image', 'ok', '已就绪');
+      logLine('第 ' + idx + ' 幕尾帧完成，再生成镜头就会用首尾帧模式', 'ok');
+      return true;
+    } catch (e) {
+      setCell(idx, 'image', 'err', '尾帧失败');
+      logLine('第 ' + idx + ' 幕尾帧失败：' + humanError(e), 'err');
+      toast('尾帧失败：' + humanError(e), true);
+      return false;
+    }
+  }
+
+  async function pickCand(idx, k) {
+    try {
+      const d = await postJson('/api/shot/pick', { session_id: S.sessionId, index: idx, k });
       S.shots.images[String(idx)] = d.image;
       S.shots.picked[String(idx)] = k;
       paintImage(idx); paintCands(idx);
+      if (asset('videos', idx)) setCell(idx, 'video', 'stale', '首帧已换 · 建议重出');
       logLine('第 ' + idx + ' 幕已选用候选 ' + (k + 1));
     } catch (e) {
       toast('选图失败：' + humanError(e), true);
     }
   }
 
-  async function genAudio(i, manual) {
+  async function enhancePrompt(idx, kind) {
+    const s = sceneByIndex(idx);
+    if (!s) return;
+    const cur = kind === 'motion' ? s.motion_prompt : s.image_prompt;
+    if (!(cur || '').trim()) { toast('先写一点提示词再扩写', true); return; }
+    toast('正在扩写…');
+    try {
+      const d = await postJson('/api/prompt/optimize', {
+        session_id: S.sessionId || '', kind: kind || 'image', prompt: cur,
+        style: S.settings.style, ratio: S.settings.ratio,
+        api_key: S.settings.llmKey || mediaKey(),
+        llm: { preset: S.settings.preset, base_url: S.settings.base, model: S.settings.model, api_key: S.settings.llmKey },
+      });
+      if (kind === 'motion') s.motion_prompt = d.prompt; else s.image_prompt = d.prompt;
+      reRenderBoard();
+      scheduleSaveScene();
+      logLine('第 ' + idx + ' 幕提示词已扩写' + (d.fallback ? '（未配策划模型，用规则扩写）' : ''));
+    } catch (e) {
+      toast('扩写失败：' + humanError(e), true);
+    }
+  }
+
+  async function genAudio(idx, manual) {
     if (!needKey()) return false;
     try { await ensureSession(); } catch (e) { toast('创建会话失败：' + humanError(e), true); return false; }
-    const idx = i + 1;
-    const s = sceneAt(i);
+    const s = sceneByIndex(idx);
     if (!s) return false;
     if (!(s.narration || '').trim()) {
       if (manual) toast('第 ' + idx + ' 幕没有旁白文案', true);
@@ -755,12 +1025,17 @@
     setCell(idx, 'audio', 'running', '合成中…');
     paintBar();
     try {
-      const d = await postJson('/api/shot/audio', {
-        session_id: S.sessionId, index: idx, api_key: mediaKey(),
-        text: s.narration, voice: s.voice || S.settings.voice || '', model: '',
-      });
+      const d = await postJson('/api/shot/audio', shotPayload(idx, {
+        text: s.narration, model: '', speed: 1.0,
+      }));
       S.shots.audios[String(idx)] = d.audio;
-      if (d.duration) s.duration_seconds = Number(d.duration);
+      // 旁白只用来「对齐」：镜头该多长还是按分镜预算（3/5/8/10s），
+      // 只有旁白实在太长时才把这一幕加长，避免几秒钟的镜头被压成 2 秒。
+      if (d.duration) {
+        s.audio_duration = Number(d.duration);
+        const budget = Number(s.duration_seconds) || 5;
+        if (Number(d.duration) > budget + 0.3) s.duration_seconds = Math.min(12, Math.ceil(Number(d.duration)));
+      }
       paintAudio(idx); paintRail(); paintBar();
       setCell(idx, 'audio', 'ok', '已就绪');
       logLine('第 ' + idx + ' 幕旁白完成（' + Number(d.duration || 0).toFixed(1) + 's）');
@@ -773,24 +1048,31 @@
     }
   }
 
-  async function genVideo(i) {
+  async function submitVideo(idx, extra) {
+    const s = sceneByIndex(idx);
+    if (!s) return null;
+    const d = await postJson('/api/shot/video', shotPayload(idx, Object.assign({
+      prompt: s.motion_prompt || '',
+      duration: Number(s.duration_seconds) || 5,
+      camera: s.camera || '', motion: Number(s.motion) || 0,
+    }, extra || {})));
+    return d.job_id;
+  }
+
+  async function genVideo(idx) {
     if (!needKey()) return false;
     try { await ensureSession(); } catch (e) { toast('创建会话失败：' + humanError(e), true); return false; }
-    const idx = i + 1;
-    const s = sceneAt(i);
+    const s = sceneByIndex(idx);
     if (!s) return false;
-    if (!asset('images', idx)) { toast('先给第 ' + idx + ' 幕生成画面，再生成镜头', true); return false; }
+    if (!asset('images', idx)) { toast('先给第 ' + idx + ' 幕生成首帧，再生成镜头', true); return false; }
     S.ui.stageNote = '第 ' + idx + ' 幕 · 生成镜头';
     setCell(idx, 'video', 'running', '提交中…');
     paintBar();
     try {
-      const d = await postJson('/api/shot/video', {
-        session_id: S.sessionId, index: idx, api_key: mediaKey(),
-        prompt: s.motion_prompt || '', ratio: S.settings.ratio, style: S.settings.style,
-        model: S.settings.videoModel || '',
-      });
+      const job = await submitVideo(idx);
       logLine('第 ' + idx + ' 幕镜头已提交，等待厂商出片…');
-      return await pollJob(d.job_id, idx);
+      const r = await pollJobs([{ job, idx, kind: 'video' }]);
+      return Boolean(r[idx]);
     } catch (e) {
       setCell(idx, 'video', 'err', '失败');
       logLine('第 ' + idx + ' 幕镜头提交失败：' + humanError(e), 'err');
@@ -799,32 +1081,100 @@
     }
   }
 
-  function pollJob(jobId, idx) {
+  async function extendShot(idx) {
+    if (!needKey()) return false;
+    const s = sceneByIndex(idx);
+    if (!s) return false;
+    try { await ensureSession(); } catch (_) { return false; }
+    setCell(idx, 'video', 'running', '延长中…');
+    paintBar();
+    logLine('第 ' + idx + ' 幕开始延长：抽上一段末帧续写 3 秒', 'warn');
+    try {
+      const d = await postJson('/api/shot/extend', shotPayload(idx, {
+        prompt: s.motion_prompt || '', duration: 3,
+        camera: s.camera || '', motion: Number(s.motion) || 0,
+      }));
+      const r = await pollJobs([{ job: d.job_id, idx, kind: 'extend' }]);
+      return Boolean(r[idx]);
+    } catch (e) {
+      setCell(idx, 'video', 'err', '延长失败');
+      logLine('第 ' + idx + ' 幕延长失败：' + humanError(e), 'err');
+      return false;
+    }
+  }
+
+  function paintParts(idx) {
+    const head = document.querySelector('#shot-' + idx + ' [data-kind="video"] .cell-head');
+    if (!head) return;
+    const n = ((S.shots.parts || {})[String(idx)] || []).length;
+    const old = head.querySelector('.tag-soft');
+    if (n > 1) {
+      if (old) old.textContent = n + ' 段';
+      else head.insertAdjacentHTML('beforeend', '<span class="tag-soft">' + n + ' 段</span>');
+    } else if (old) {
+      old.remove();
+    }
+    const btn = document.querySelector('#shot-' + idx + ' [data-act="extend"]');
+    if (btn) btn.disabled = !asset('videos', idx);
+  }
+
+  // 批量轮询：一屏多个镜头同时跑，只发一个请求
+  function pollJobs(items) {
     return new Promise((resolve) => {
+      const map = {};
+      items.forEach((it) => { map[it.job] = it; });
+      const results = {};
+      const seen = {};   // 每条任务各自记「上一次的提示」，避免多任务互相刷日志
+      const deadline = Date.now() + 20 * 60 * 1000;
       const tick = async () => {
-        try {
-          const res = await fetch('/api/job/' + encodeURIComponent(jobId), { cache: 'no-store' });
-          const j = await readJson(res, '查询失败');
-          if (j.status === 'running') {
-            const msg = j.message || '';
-            setCell(idx, 'video', 'running', msg ? msg.replace(/第 \d+\/\d+ 段/, '镜头') : '生成中…');
-            if (msg && msg !== S.ui.lastJobMsg) { S.ui.lastJobMsg = msg; logLine('第 ' + idx + ' 幕：' + msg); }
-            return setTimeout(tick, 3000);
-          }
-          if (j.status === 'completed') {
-            S.shots.videos[String(idx)] = { url: j.url, t: Date.now(), duration: j.duration };
-            paintVideo(idx); paintRail(); paintBar();
-            setCell(idx, 'video', 'ok', '已就绪');
-            logLine('第 ' + idx + ' 幕镜头完成（' + Number(j.duration || 5).toFixed(1) + 's）', 'ok');
-            return resolve(true);
-          }
-          setCell(idx, 'video', 'err', '失败');
-          logLine('第 ' + idx + ' 幕镜头失败：' + (j.error || '未知原因'), 'err');
-          toast('第 ' + idx + ' 幕镜头失败：' + (j.error || '未知原因'), true);
-          resolve(false);
-        } catch (e) {
-          setTimeout(tick, 3000);
+        const ids = Object.keys(map);
+        if (!ids.length) { resolve(results); return; }
+        if (Date.now() > deadline) {
+          ids.forEach((id) => { results[map[id].idx] = false; });
+          resolve(results);
+          return;
         }
+        try {
+          const d = await getJson('/api/jobs?ids=' + encodeURIComponent(ids.join(',')));
+          const jobs = d.jobs || {};
+          ids.forEach((id) => {
+            const job = jobs[id] || { status: 'failed', error: '任务丢失' };
+            const it = map[id];
+            if (job.status === 'queued' || job.status === 'running') {
+              const msg = job.message || '';
+              setCell(it.idx, it.kind === 'video' ? 'video' : 'video', 'running',
+                it.kind === 'extend' ? '延长中…' : (msg ? msg.replace(/第 \d+ 幕：?/, '') : '生成中…'));
+              if (msg && msg !== seen[id]) {
+                seen[id] = msg;
+                logLine('第 ' + it.idx + ' 幕：' + msg);
+              }
+              return;
+            }
+            delete map[id];
+            if (job.status === 'completed') {
+              if (it.kind === 'extend') {
+                const list = (S.shots.parts || {})[String(it.idx)] || [];
+                const n = job.parts || list.length + 1;
+                S.shots.parts[String(it.idx)] = new Array(n).fill({});
+                S.shots.videos[String(it.idx)] = { url: job.url, t: Date.now(), duration: job.duration };
+                logLine('第 ' + it.idx + ' 幕已延长到 ' + n + ' 段（全片 ' +
+                        Number(job.duration || 0).toFixed(1) + 's）', 'ok');
+              } else {
+                S.shots.videos[String(it.idx)] = { url: job.url, t: Date.now(), duration: job.duration };
+                logLine('第 ' + it.idx + ' 幕镜头完成（' + Number(job.duration || 5).toFixed(1) + 's）', 'ok');
+              }
+              paintVideo(it.idx); paintParts(it.idx); paintRail(); paintBar();
+              setCell(it.idx, 'video', 'ok', '已就绪');
+              results[it.idx] = true;
+            } else {
+              setCell(it.idx, 'video', 'err', '失败');
+              logLine('第 ' + it.idx + ' 幕失败：' + (job.error || '未知原因'), 'err');
+              results[it.idx] = false;
+            }
+          });
+          if (!Object.keys(map).length) { resolve(results); return; }
+        } catch (_) { /* 网络抖动继续 */ }
+        setTimeout(tick, 1200);
       };
       tick();
     });
@@ -838,47 +1188,97 @@
     S.ui.running = true; S.ui.stop = false; S.ui.lastJobMsg = '';
     paintBar();
     openTab('progress'); showPanel(true);
-    S.ui.stageNote = '按幕推进中';
-    logLine('开始按幕推进：画面 → 配音 → 镜头');
-    const scenes = S.plan.scenes;
-    for (let i = 0; i < scenes.length; i++) {
-      if (S.ui.stop) { logLine('已暂停；可继续或单独重做某一步', 'warn'); break; }
-      const idx = i + 1;
-      if (!asset('images', idx) && !(await genImage(i, 1))) { S.ui.stop = true; break; }
-      if (!asset('audios', idx)) await genAudio(i, false);
-      if (!asset('videos', idx) && !(await genVideo(i))) { S.ui.stop = true; break; }
+    const o = order();
+    logLine('开始并行推进：画面 → 旁白 → 镜头（已完成的不动）');
+    try {
+      // 1. 画面：并发提交，谁先好先显示
+      S.ui.stageNote = '并行生成画面';
+      paintBar();
+      const imgs = o.filter((idx) => !asset('images', idx));
+      if (imgs.length) {
+        logLine('画面：' + imgs.length + ' 幕同时开始');
+        await Promise.allSettled(imgs.map((idx) => genImage(idx, 1)));
+      }
+      if (S.ui.stop) { logLine('已暂停', 'warn'); return; }
+
+      // 2. 旁白
+      S.ui.stageNote = '并行合成旁白';
+      paintBar();
+      const auds = o.filter((idx) => !asset('audios', idx) && (sceneByIndex(idx) || {}).narration);
+      if (auds.length) {
+        logLine('旁白：' + auds.length + ' 幕同时开始');
+        await Promise.allSettled(auds.map((idx) => genAudio(idx, false)));
+      }
+      if (S.ui.stop) { logLine('已暂停', 'warn'); return; }
+
+      // 3. 镜头：一次全部提交，统一轮询
+      S.ui.stageNote = '并行生成镜头';
+      paintBar();
+      const vids = o.filter((idx) => !asset('videos', idx) && asset('images', idx));
+      if (vids.length) {
+        const items = [];
+        for (const idx of vids) {
+          setCell(idx, 'video', 'running', '提交中…');
+          try {
+            const job = await submitVideo(idx);
+            items.push({ job, idx, kind: 'video' });
+          } catch (e) {
+            setCell(idx, 'video', 'err', '失败');
+            logLine('第 ' + idx + ' 幕提交失败：' + humanError(e), 'err');
+          }
+        }
+        logLine('镜头：' + items.length + ' 幕已排队（服务端最多同时 2 路）');
+        if (items.length) await pollJobs(items);
+      }
+
+      // 4. 合成
+      const allVideos = o.every((idx) => asset('videos', idx));
+      if (!S.ui.stop && allVideos) {
+        logLine('全部镜头就绪，开始合成');
+        await composeFinal(true);
+      }
+    } finally {
+      S.ui.running = false;
+      S.ui.stageNote = S.shots.final ? '成片已合成' : '等待开始';
+      paintBar();
     }
-    const allVideos = scenes.every((_, i) => asset('videos', i + 1));
-    if (!S.ui.stop && allVideos) {
-      logLine('全部镜头就绪，开始合成');
-      await composeFinal(true);
-    }
-    S.ui.running = false;
-    paintBar();
+  }
+
+  function composePayload() {
+    const o = order();
+    return {
+      session_id: S.sessionId, ratio: S.settings.ratio, subtitle: S.settings.subtitle,
+      tone: S.settings.tone, api_key: mediaKey(), resolution: S.settings.resolution,
+      subtitle_pos: S.settings.subtitle, subtitle_size: S.settings.subSize,
+      label: !!S.settings.labelOn, transition: S.settings.transition,
+      fit_audio: !!S.settings.fitAudio, bgm_volume: Number(S.settings.bgmVolume),
+      clean_export: !!S.settings.cleanExport,
+      scenes: o.map((idx) => {
+        const s = sceneByIndex(idx) || {};
+        return {
+          index: idx, narration: s.narration || '', image_prompt: '', motion_prompt: '',
+          duration_seconds: Number(s.duration_seconds) || 5,
+        };
+      }),
+    };
   }
 
   async function composeFinal(auto) {
     if (!S.sessionId) { toast('还没有可合成的素材', true); return; }
-    const scenes = (S.plan && S.plan.scenes) || [];
-    const missing = scenes.map((_, i) => i + 1).filter((idx) => !asset('videos', idx));
+    const o = order();
+    const missing = o.filter((idx) => !asset('videos', idx));
     if (missing.length) { toast('第 ' + missing.join('、') + ' 幕还没有镜头', true); return; }
     S.ui.stageNote = '合成成片';
     paintBar();
-    logLine('合成中：对齐字幕与时长…');
+    logLine('合成中：拼接镜头、对齐旁白与字幕…');
     try {
-      const d = await postJson('/api/compose', {
-        session_id: S.sessionId, ratio: S.settings.ratio, subtitle: S.settings.subtitle,
-        tone: S.settings.tone, api_key: mediaKey(),
-        scenes: scenes.map((s, i) => ({
-          index: i + 1, narration: s.narration || '',
-          image_prompt: '', motion_prompt: '',
-          duration_seconds: Number(s.duration_seconds) || 5,
-        })),
-      });
+      const d = await postJson('/api/compose', composePayload());
       S.shots.final = { url: d.url, t: Date.now() };
-      showFinal(d.url, d.duration);
+      S.shots.finalClean = d.clean_url ? { url: d.clean_url, t: Date.now() } : null;
+      S.shots.srt = d.srt_url || null;
+      showFinal(d.url, d.duration, d);
       paintRail(); paintBar();
-      logLine('成片合成完成（' + d.duration + 's）', 'ok');
+      logLine('成片完成（' + d.duration + 's · ' + d.mode + '）：' + (d.note || ''), 'ok');
       toast(auto ? '成片已生成，可在右侧播放' : '合成完成');
       loadGallery();
     } catch (e) {
@@ -887,10 +1287,12 @@
     }
   }
 
-  function showFinal(url, duration) {
+  function showFinal(url, duration, d) {
     $('player').src = url;
     $('videoBlock').classList.remove('hidden');
-    $('videoSpec').textContent = (duration ? duration + ' 秒 · ' : '') + 'H.264 · 含字幕与 AI 标识';
+    const mode = d && d.mode ? (d.mode === 'copy' ? '无损直出（流拷贝）' : '编码一次 · crf 16') : 'H.264';
+    $('videoSpec').textContent = (duration ? duration + ' 秒 · ' : '') + mode +
+      (d && d.size_text ? ' · ' + d.size_text : '');
     const dl = $('downloadBtn');
     if (isWechat()) {
       dl.href = url; dl.removeAttribute('download'); dl.setAttribute('target', '_blank');
@@ -902,22 +1304,75 @@
       dl.textContent = '下载成片 ↓';
       $('wechatTip').hidden = true;
     }
+    const cleanBtn = $('cleanBtn');
+    if (cleanBtn) {
+      if (S.shots.finalClean) {
+        cleanBtn.hidden = false;
+        cleanBtn.classList.remove('hidden');
+        $('cleanLink').href = S.shots.finalClean.url;
+        $('cleanLink').setAttribute('download', 'aigc-clean-' + (S.sessionId || 'video') + '.mp4');
+      } else {
+        cleanBtn.hidden = true;
+        cleanBtn.classList.add('hidden');
+      }
+    }
+    const srtLink = $('srtLink');
+    if (srtLink) {
+      if (S.shots.srt) { srtLink.hidden = false; srtLink.classList.remove('hidden'); srtLink.href = S.shots.srt; }
+      else { srtLink.hidden = true; srtLink.classList.add('hidden'); }
+    }
+  }
+
+  // ---------------------------------------------------------------- 幕序操作
+  function persistOrder(next) {
+    S.shots.meta = S.shots.meta || {};
+    S.shots.meta.order = next;
+    if (S.sessionId) {
+      postJson('/api/shot/order', { session_id: S.sessionId, order: next }).catch(() => {});
+    }
+  }
+
+  function moveShot(idx, delta) {
+    const o = order().slice();
+    const pos = o.indexOf(idx);
+    const to = pos + delta;
+    if (pos < 0 || to < 0 || to >= o.length) return;
+    o.splice(to, 0, o.splice(pos, 1)[0]);
+    persistOrder(o);
+    reRenderBoard();
+    logLine('第 ' + idx + ' 幕已' + (delta < 0 ? '上移' : '下移'));
+  }
+
+  function dupShot(idx) {
+    const src = sceneByIndex(idx);
+    if (!src) return;
+    const copy = JSON.parse(JSON.stringify(src));
+    S.plan.scenes.push(copy);
+    const n = S.plan.scenes.length;
+    persistOrder(order().concat([n]));
+    reRenderBoard();
+    logLine('已复制第 ' + idx + ' 幕为新的一幕（第 ' + n + ' 幕，需重新出图出片）', 'warn');
+    $('mainSub').textContent = '已复制一幕，记得给它生成画面与镜头';
+  }
+
+  function delShot(idx) {
+    if ((S.plan.scenes || []).length <= 1) { toast('至少保留一幕', true); return; }
+    if (!confirm('删除第 ' + idx + ' 幕？该幕的素材会留在会话里，但不再参与合成。')) return;
+    const o = order().filter((x) => x !== idx);
+    S.shots.meta = S.shots.meta || {};
+    S.shots.meta.order = o;
+    persistOrder(o);
+    reRenderBoard();
+    logLine('第 ' + idx + ' 幕已从成片顺序中移除', 'warn');
   }
 
   // ---------------------------------------------------------------- 方案生成
   function planPayload() {
     const s = S.settings;
     return {
-      topic: S.brief.slice(0, 300),
-      brief: S.brief,
-      purpose: 'brand',
-      style: s.style,
-      ratio: s.ratio,
-      scenes: s.scenes,
-      tone: s.tone,
-      subtitle: s.subtitle,
-      voice: s.voice,
-      api_key: s.mediaKey,
+      topic: S.brief.slice(0, 300), brief: S.brief, purpose: 'brand',
+      style: s.style, ratio: s.ratio, scenes: s.scenes, tone: s.tone,
+      subtitle: s.subtitle, voice: s.voice, api_key: s.mediaKey,
       llm: { preset: s.preset, base_url: s.base, model: s.model, api_key: s.llmKey },
       roles: Object.keys(S.roles).filter((k) => S.roles[k]),
     };
@@ -931,12 +1386,13 @@
     S.plan = null; S.planId = null; S.planStatus = 'running'; S.steps = [];
     S.activeRole = 'director'; S.stepCount = -1;
     S.taskId = null; S.taskStatus = 'idle'; S.fallback = false;
-    // 新创意 = 新生产台：素材、日志、逐镜状态全部重置
     S.sessionId = null;
-    S.shots = { images: {}, candidates: {}, audios: {}, videos: {}, final: null, picked: {} };
-    S.ui = { running: false, stop: false, status: {}, logs: [], lastJobMsg: '' };
+    S.shots = { images: {}, candidates: {}, audios: {}, videos: {}, endframes: {}, refs: {},
+                parts: {}, final: null, finalClean: null, picked: {}, srt: null, meta: {} };
+    S.ui = { running: false, stop: false, status: {}, logs: [], lastJobMsg: '',
+             stageNote: '', advOpen: {}, saveTimer: null };
     $('player').removeAttribute('src');
-    $('player').load && $('player').load();
+    if ($('player').load) $('player').load();
     $('projectTitle').textContent = S.topic.slice(0, 22) + (S.topic.length > 22 ? '…' : '');
     $('mainSub').textContent = '团队正在接力策划…';
     $('videoBlock').classList.add('hidden');
@@ -950,11 +1406,7 @@
     renderThread(true);
 
     try {
-      const res = await fetch('/api/plan', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(planPayload()),
-      });
-      const data = await readJson(res, '方案提交失败');
+      const data = await postJson('/api/plan', planPayload());
       S.planId = data.plan_id;
       S.fallback = Boolean(data.fallback);
       if (S.fallback) toast('未配置策划模型，使用内置模板生成方案');
@@ -971,26 +1423,24 @@
     if (!S.planId) return;
     (async () => {
       try {
-        const res = await fetch('/api/plan/' + encodeURIComponent(S.planId), { cache: 'no-store' });
-        const d = await readJson(res, '方案查询失败');
+        const d = await getJson('/api/plan/' + encodeURIComponent(S.planId));
         S.steps = d.steps || [];
         S.activeRole = d.active_role || '';
         if (d.status === 'completed') {
           S.planStatus = 'completed';
           S.plan = d.plan;
           S.stepCount = S.steps.length;
-          // 新方案 = 新会话目录：素材从零开始，避免上一份方案的图混进来
-          try { await ensureSession(true); } catch (_) {}
+          try { await ensureSession(true); await reloadSession(); } catch (_) {}
           renderRoles();
           renderThread(true);
-          $('mainSub').textContent = '方案已就绪：可逐幕生成，也可一键跑完';
+          $('mainSub').textContent = '方案已就绪：可逐幕调参，也可一键跑完';
           $('taskPill').textContent = '待生成';
           $('taskPill').className = 'pill';
           updatePills();
           if (S.oneClick && S.settings.mediaKey) {
             setTimeout(() => { if (S.planStatus === 'completed' && !S.ui.running) runAll(); }, 700);
           } else if (S.oneClick && !S.settings.mediaKey) {
-            toast('方案已好，填入媒体密钥后即可逐幕出片', true);
+            toast('方案已好，填入媒体密钥后即可出片', true);
           }
           return;
         }
@@ -1001,7 +1451,6 @@
           toast('策划失败：' + (d.error || '未知错误'), true);
           return;
         }
-        // 仍在运行：只在步骤数变化时重绘，避免打断输入
         if (S.steps.length !== S.stepCount) {
           S.stepCount = S.steps.length;
           renderThread(true);
@@ -1010,9 +1459,7 @@
           $('barStage').textContent = meta ? meta.name + ' 正在工作' : '策划中';
         }
         renderRoles();
-      } catch (e) {
-        // 网络抖动继续轮询
-      }
+      } catch (_) { /* 继续 */ }
       S.planTimer = setTimeout(pollPlan, 900);
     })();
   }
@@ -1022,21 +1469,15 @@
     if (!S.settings.base || !S.settings.model) { toast('请先在右侧配置策划模型', true); return; }
     toast('正在重跑 ' + (ROLE_META[role] || {}).name + '…');
     try {
-      const res = await fetch('/api/agent', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          role, topic: S.topic, brief: S.brief, purpose: 'brand',
-          style: S.settings.style, ratio: S.settings.ratio, scenes: S.settings.scenes,
-          tone: S.settings.tone, plan: S.plan,
-          api_key: S.settings.mediaKey,
-          llm: { preset: S.settings.preset, base_url: S.settings.base, model: S.settings.model, api_key: S.settings.llmKey },
-        }),
+      const data = await postJson('/api/agent', {
+        role, topic: S.topic, brief: S.brief, purpose: 'brand',
+        style: S.settings.style, ratio: S.settings.ratio, scenes: S.settings.scenes,
+        tone: S.settings.tone, plan: S.plan, api_key: S.settings.mediaKey,
+        llm: { preset: S.settings.preset, base_url: S.settings.base, model: S.settings.model, api_key: S.settings.llmKey },
       });
-      const data = await readJson(res, '重跑失败');
       S.plan = data.plan;
-      // 用最新 plan 刷新对应的 trace 条目
-      const idx = S.steps.findIndex((x) => x.role === role);
-      if (idx >= 0) S.steps[idx] = data.entry; else S.steps.push(data.entry);
+      const i = S.steps.findIndex((x) => x.role === role);
+      if (i >= 0) S.steps[i] = data.entry; else S.steps.push(data.entry);
       renderThread(true);
       toast((ROLE_META[role] || {}).name + ' 已更新');
     } catch (e) {
@@ -1044,95 +1485,11 @@
     }
   }
 
-  // ---------------------------------------------------------------- 生成
-  function generatePayload() {
-    const s = S.settings;
-    const scenes = (S.plan.scenes || []).map((x, i) => ({
-      index: i + 1,
-      narration: x.narration || '',
-      image_prompt: x.image_prompt || '',
-      motion_prompt: x.motion_prompt || '',
-      duration_seconds: Number(x.duration_seconds) || 5,
-    }));
-    return {
-      topic: S.topic, brief: S.brief, purpose: 'brand',
-      style: s.style, ratio: s.ratio, scenes: s.scenes,
-      tone: s.tone, bgm: 'none', subtitle: s.subtitle, voice: s.voice,
-      scenes_data: scenes,
-      image_model: s.imageModel || '', video_model: s.videoModel || '',
-      api_key: s.mediaKey,
-    };
-  }
-
-  // 「开始生成」现在统一走生产台：逐幕可看、可暂停、可单独重做
-  async function startGenerate() {
-    return runAll();
-  }
-
   function renderTaskStages(idx, status) {
     $('taskStages').innerHTML = STAGES.map((s, i) =>
       '<div class="task-stage' + (i < idx ? ' done' : (i === idx && status === 'running' ? ' active' : '')) + '">' +
       '<span class="dot"></span>' + esc(s.label) + '</div>'
     ).join('');
-  }
-
-  function pollTask() {
-    if (!S.taskId) return;
-    (async () => {
-      try {
-        const res = await fetch('/api/task/' + encodeURIComponent(S.taskId), { cache: 'no-store' });
-        const t = await readJson(res, '查询失败');
-        const idx = typeof t.stage_index === 'number' ? t.stage_index : 0;
-        const pct = t.status === 'completed' ? 100 : Math.min(99, 3 + (t.progress || 0) * 0.96);
-        $('barFill').style.width = pct + '%';
-        $('barPct').textContent = Math.round(pct) + '%';
-        $('barStage').textContent = t.message || '生成中…';
-        renderTaskStages(idx, t.status === 'running' ? 'running' : '');
-        markStages(idx, t.status === 'running' ? 'running' : '');
-
-        if (t.status === 'completed') {
-          S.taskStatus = 'completed';
-          $('taskPill').textContent = '已完成';
-          $('taskPill').className = 'pill ok';
-          markStages(STAGES.length, 'done');
-          showVideo(S.taskId);
-          loadGallery();
-          updateGenerateBtn();
-          renderThread(true);
-          return;
-        }
-        if (t.status === 'failed') {
-          S.taskStatus = 'failed';
-          $('taskPill').textContent = '失败';
-          $('taskPill').className = 'pill warn';
-          $('barStage').textContent = (t.error_stage ? '[' + t.error_stage + '] ' : '') + (t.error || '生成失败');
-          toast('生成失败：' + (t.error || '请稍后重试'), true);
-          updateGenerateBtn();
-          return;
-        }
-        updateGenerateBtn();
-      } catch (e) {
-        // 继续轮询
-      }
-      S.timer = setTimeout(pollTask, 1800);
-    })();
-  }
-
-  function showVideo(taskId) {
-    const src = '/api/media/' + encodeURIComponent(taskId);
-    $('player').src = src;
-    $('videoBlock').classList.remove('hidden');
-    $('videoSpec').textContent = '真实生成 · H.264 · 含字幕与 AI 标识';
-    const dl = $('downloadBtn');
-    if (isWechat()) {
-      dl.href = src; dl.removeAttribute('download'); dl.setAttribute('target', '_blank');
-      dl.textContent = '打开视频 ↓';
-      $('wechatTip').hidden = false;
-    } else {
-      dl.href = src; dl.setAttribute('download', 'aigc-' + taskId + '.mp4'); dl.removeAttribute('target');
-      dl.textContent = '下载成片 ↓';
-      $('wechatTip').hidden = true;
-    }
   }
 
   function stopTimers() {
@@ -1148,8 +1505,7 @@
     const btn = $('galleryRefresh');
     if (btn) btn.disabled = true;
     try {
-      const res = await fetch('/api/gallery', { cache: 'no-store' });
-      const data = await readJson(res, '作品加载失败');
+      const data = await getJson('/api/gallery');
       const items = data.items || [];
       $('galleryCount').textContent = items.length ? String(items.length) : '';
       if (!items.length) { list.innerHTML = '<span class="empty">暂无成片，生成后会出现在这里</span>'; return; }
@@ -1159,21 +1515,22 @@
         const link = isWechat()
           ? '<a href="' + it.url + '" target="_blank" rel="noopener">打开</a>'
           : '<a href="' + it.url + '" download="' + name + '.mp4">下载</a>';
+        const modeTag = it.mode === 'copy' ? '<span class="tag-soft">无损</span>' : '';
         return '<div class="gallery-item' + (expired ? ' is-expired' : '') + '">' +
           '<video src="' + it.url + '" controls playsinline preload="metadata"></video>' +
+          '<div class="gallery-topic">' + esc(it.topic || '未命名创作') + ' ' + modeTag + '</div>' +
           '<div class="gallery-foot"><span>' + fmtTime(it.created_at) + ' · ' + fmtSize(it.size) + '</span>' +
           '<b class="' + (expired ? 'low' : '') + '">' + (expired ? '已过期' : fmtLeft(it.remaining_seconds)) + '</b>' +
           '</div><div class="gallery-foot">' + (expired ? '<span>已过期</span>' : link) + '</div></div>';
       }).join('');
-    } catch (e) {
-      list.innerHTML = '<span class="empty">' +
-        (S.backendOk === false ? '后端未运行，作品库不可用' : '作品加载失败') + '</span>';
+    } catch (_) {
+      list.innerHTML = '<span class="empty">' + (S.backendOk === false ? '后端未运行，作品库不可用' : '作品加载失败') + '</span>';
     } finally {
       if (btn) btn.disabled = false;
     }
   }
 
-  // ---------------------------------------------------------------- 面板/标签
+  // ---------------------------------------------------------------- 面板
   function openTab(name) {
     document.querySelectorAll('.panel-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
     $('tabSetup').classList.toggle('hidden', name !== 'setup');
@@ -1185,22 +1542,56 @@
     $('panelMask').classList.toggle('show', on);
   }
 
+  function syncSceneDefaults() {
+    if (!S.plan || !S.plan.scenes) return;
+    // 未手动选过运镜的幕，跟随右侧风格提示（不覆盖用户已选的）
+    renderParamChips();
+  }
+
+  // ---------------------------------------------------------------- 上传
+  async function uploadFile(kind, input) {
+    const f = input.files && input.files[0];
+    if (!f) return;
+    if (!S.sessionId) { try { await ensureSession(); } catch (_) {} }
+    if (!S.sessionId) { toast('请先生成方案', true); return; }
+    const fd = new FormData();
+    fd.append('file', f);
+    try {
+      const res = await fetch('/api/upload/' + S.sessionId + '?kind=' + kind, { method: 'POST', body: fd });
+      const d = await readJson(res, '上传失败');
+      if (kind === 'bgm') {
+        S.shots.meta = S.shots.meta || {};
+        S.shots.meta.bgm = d.file && d.file.name;
+        $('bgmName').textContent = f.name;
+        logLine('BGM 已上传：' + f.name);
+      } else {
+        S.shots.refs = { main: d.file };
+        logLine('参考图已上传，之后生成画面会带上它');
+        reRenderBoard();
+      }
+      toast(kind === 'bgm' ? 'BGM 已上传，合成时会自动压低闪避' : '参考图已上传');
+    } catch (e) {
+      toast('上传失败：' + humanError(e), true);
+    } finally {
+      input.value = '';
+    }
+  }
+
   // ---------------------------------------------------------------- 初始化
   async function boot() {
     loadSettings();
-    const BUILD = '20261215a';
+    const BUILD = '20261216c';
     const bt = $('buildTag');
     if (bt) bt.textContent = 'v' + BUILD;
+
     const online = await backendAlive();
     S.backendOk = online;
     try {
-      const res = await fetch('/api/config', { cache: 'no-store' });
-      S.config = await readJson(res, '配置读取失败');
-    } catch (e) {
-      S.config = { presets: [], roles: [], voices: [] };
+      S.config = await getJson('/api/config');
+    } catch (_) {
+      S.config = { presets: [], roles: [], voices: [], cascades: [] };
     }
 
-    // 面板初始值
     $('llmBase').value = S.settings.base;
     $('llmModel').value = S.settings.model;
     $('llmKey').value = S.settings.llmKey;
@@ -1219,7 +1610,6 @@
     updatePills();
     renderThread(true);
 
-    // 没有后端（只打开了页面 / 静态部署）时说清楚，别让用户点了才看见报错
     if (!online) {
       $('mainSub').textContent = '后端未运行 · 当前只是页面，无法生成';
       $('taskPill').textContent = '离线';
@@ -1231,7 +1621,6 @@
       loadGallery();
     }
 
-    // 模型设置
     $('presetChips').addEventListener('click', () => updatePills());
     $('llmBase').addEventListener('input', (e) => { saveSetting('base', e.target.value.trim()); updatePills(); });
     $('llmModel').addEventListener('input', (e) => { saveSetting('model', e.target.value.trim()); updatePills(); });
@@ -1255,37 +1644,49 @@
     toggleShow($('llmKey'), $('llmKeyShow'));
     toggleShow($('mediaKey'), $('mediaKeyShow'));
 
-    // 参数
     $('sceneRange').addEventListener('input', (e) => {
       saveSetting('scenes', Number(e.target.value));
       $('sceneValue').textContent = e.target.value;
     });
     $('voiceSelect').addEventListener('change', (e) => saveSetting('voice', e.target.value));
+    $('labelOn').addEventListener('change', (e) => saveSetting('labelOn', e.target.checked));
+    $('fitAudio').addEventListener('change', (e) => saveSetting('fitAudio', e.target.checked));
+    $('cleanExport').addEventListener('change', (e) => saveSetting('cleanExport', e.target.checked));
+    $('stylePrefix').addEventListener('change', (e) => saveSetting('stylePrefix', e.target.checked));
+    $('subSize').addEventListener('input', (e) => {
+      saveSetting('subSize', Number(e.target.value));
+      $('subSizeVal').textContent = Number(e.target.value).toFixed(1) + '×';
+    });
+    $('bgmVolume').addEventListener('input', (e) => {
+      saveSetting('bgmVolume', Number(e.target.value) / 100);
+      $('bgmVolumeVal').textContent = e.target.value + '%';
+    });
+    $('bgmFile').addEventListener('change', (e) => uploadFile('bgm', e.target));
+    $('refFile').addEventListener('change', (e) => uploadFile('ref', e.target));
 
-    // 一键生成
     $('oneClick').addEventListener('change', (e) => {
       S.oneClick = e.target.checked;
-      toast(S.oneClick ? '已开启一键生成：方案完成自动出片' : '已关闭一键生成：方案完成后需手动确认');
+      store.set(LS.oneClick, e.target.checked ? '1' : '0');
+      toast(S.oneClick ? '已开启一键生成：方案完成自动跑' : '已关闭：方案完成后手动开始');
     });
 
-    // 标签页 / 面板
-    document.querySelectorAll('.panel-tab').forEach((b) => {
-      b.addEventListener('click', () => openTab(b.dataset.tab));
-    });
+    document.querySelectorAll('.panel-tab').forEach((b) => b.addEventListener('click', () => openTab(b.dataset.tab)));
     $('btnPanel').addEventListener('click', () => showPanel(!$('sidePanel').classList.contains('open')));
     $('panelClose').addEventListener('click', () => showPanel(false));
     $('panelMask').addEventListener('click', () => showPanel(false));
 
-    // 移动端侧栏
     $('sideOpen').addEventListener('click', () => { $('sideBar').classList.add('open'); $('sideMask').classList.add('show'); });
     $('sideClose').addEventListener('click', () => { $('sideBar').classList.remove('open'); $('sideMask').classList.remove('show'); });
     $('sideMask').addEventListener('click', () => { $('sideBar').classList.remove('open'); $('sideMask').classList.remove('show'); });
 
-    // 新建
     $('newProject').addEventListener('click', () => {
       stopTimers();
       S.topic = ''; S.brief = ''; S.plan = null; S.steps = []; S.planStatus = 'idle';
-      S.taskId = null; S.taskStatus = 'idle';
+      S.sessionId = null; S.taskId = null; S.taskStatus = 'idle';
+      S.shots = { images: {}, candidates: {}, audios: {}, videos: {}, endframes: {}, refs: {},
+                  parts: {}, final: null, finalClean: null, picked: {}, srt: null, meta: {} };
+      S.ui = { running: false, stop: false, status: {}, logs: [], lastJobMsg: '',
+               stageNote: '', advOpen: {}, saveTimer: null };
       $('brief').value = '';
       $('projectTitle').textContent = '未命名创作';
       $('mainSub').textContent = '描述创意，让导演、编剧、分镜、抽卡、音频一起把它做成视频';
@@ -1297,7 +1698,6 @@
       updateGenerateBtn();
     });
 
-    // 输入
     const brief = $('brief');
     brief.addEventListener('input', () => {
       S.brief = brief.value;
@@ -1322,9 +1722,20 @@
       });
     });
 
-    $('btnGenerate').addEventListener('click', startGenerate);
+    $('btnGenerate').addEventListener('click', runAll);
     $('openGallery').addEventListener('click', () => { openTab('progress'); showPanel(true); loadGallery(); });
     $('galleryRefresh').addEventListener('click', loadGallery);
+
+    // 空格：成片播放/暂停；Esc：收起面板
+    document.addEventListener('keydown', (e) => {
+      const tag = (e.target.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+      if (e.code === 'Space') {
+        const v = $('player');
+        if (v && v.src) { e.preventDefault(); v.paused ? v.play() : v.pause(); }
+      }
+      if (e.key === 'Escape') showPanel(false);
+    });
   }
 
   document.addEventListener('DOMContentLoaded', boot);

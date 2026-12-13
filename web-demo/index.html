@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>智绘工坊 · AI 视频创作台</title>
 <script async src="https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-analytics@latest/lib/analytics.global.js"></script>
-<link rel="stylesheet" href="./styles.css?v=20261215a" />
+<link rel="stylesheet" href="./styles.css?v=20261216c" />
 </head>
 <body>
 <div class="wb">
@@ -136,14 +136,43 @@
         <div class="pblock-head"><span>创作参数</span></div>
         <div class="field"><span>视觉风格</span><div class="chips" id="styleChips"></div></div>
         <div class="field"><span>画幅</span><div class="chips" id="ratioChips"></div></div>
+        <div class="field"><span>清晰度</span><div class="chips" id="resChips"></div></div>
         <div class="field"><span>分镜数量 <b id="sceneValue" class="value">3</b> 幕</span>
-          <input type="range" id="sceneRange" min="1" max="6" value="3" />
+          <input type="range" id="sceneRange" min="1" max="8" value="3" />
         </div>
         <label class="field"><span>配音音色</span>
           <select id="voiceSelect"></select>
         </label>
-        <div class="field"><span>字幕</span><div class="chips" id="subtitleChips"></div></div>
+        <label class="field checkline"><input type="checkbox" id="stylePrefix" checked />
+          <span>提示词前自动带风格词（关掉则原样透传给模型）</span></label>
         <p class="pnote">参数会写进策划提示词；分镜提示词生成后还能逐幕手动改。</p>
+      </section>
+
+      <section class="pblock">
+        <div class="pblock-head"><span>成片设置</span></div>
+        <div class="field"><span>字幕位置</span><div class="chips" id="subtitleChips"></div></div>
+        <div class="field"><span>字幕字号 <b id="subSizeVal" class="value">1.0×</b></span>
+          <input type="range" id="subSize" min="0.7" max="1.6" step="0.1" value="1" />
+        </div>
+        <div class="field"><span>转场</span><div class="chips" id="transChips"></div></div>
+        <label class="field checkline"><input type="checkbox" id="labelOn" checked />
+          <span>烧「AI生成」标识（合规用）</span></label>
+        <label class="field checkline"><input type="checkbox" id="fitAudio" checked />
+          <span>旁白比镜头长时用末帧补足画面</span></label>
+        <label class="field checkline"><input type="checkbox" id="cleanExport" checked />
+          <span>另出一份无损版（不烧字幕/标识，流拷贝）</span></label>
+        <div class="field"><span>BGM 音量 <b id="bgmVolumeVal" class="value">22%</b></span>
+          <input type="range" id="bgmVolume" min="0" max="100" step="1" value="22" />
+        </div>
+        <div class="field-grid">
+          <label class="field"><span>背景音乐</span>
+            <div class="key-row"><input type="file" id="bgmFile" accept="audio/*" /><span class="fname" id="bgmName"></span></div>
+          </label>
+          <label class="field"><span>参考图（角色/风格一致）</span>
+            <input type="file" id="refFile" accept="image/*" />
+          </label>
+        </div>
+        <p class="pnote">字幕与 AI 标识必须改变画面，会整体编码一次（crf 16，近透明）；两者都关时走流拷贝，画面零加工。</p>
       </section>
     </div>
 
@@ -164,6 +193,10 @@
           <span id="videoSpec">H.264 · 含字幕与 AI 标识</span>
           <a id="downloadBtn" class="btn mini-btn" href="#" download>下载成片 ↓</a>
         </div>
+        <div class="video-meta" id="cleanBtn" hidden>
+          <a id="cleanLink" class="btn mini-btn ghost" href="#" download>无损版 ↓</a>
+          <a id="srtLink" class="btn mini-btn ghost hidden" href="#">字幕 .srt</a>
+        </div>
         <div class="tip warn" id="wechatTip" hidden>
           微信内请<b>长按视频 → 保存到手机</b>；或点右上角「···」→ 在浏览器中打开后下载。
         </div>
@@ -181,6 +214,6 @@
 </div>
 
 <div class="toast hidden" id="toast"></div>
-<script src="./app.js?v=20261215a"></script>
+<script src="./app.js?v=20261216c"></script>
 </body>
 </html>

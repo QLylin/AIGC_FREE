@@ -1,0 +1,457 @@
+"""ffmpeg 侧的能力：探测、抽帧、拼接、混音、字幕与导出。
+
+这里的原则只有一条：**能不重编码就不重编码**。
+模型出的片子已经是成品，再压一遍就是白丢画质，所以能在规格一致时走「流拷贝」拼接——
+视频码流原样搬过去，只重新封装音频。只有必须改变画面的操作（烧字幕、烧 AI 标识、
+淡入淡出、按旁白补时长）才会整片编码一次，且用 crf 16 的近透明档。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import imageio_ffmpeg
+
+logger = logging.getLogger("media")
+
+FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+
+# 目标画幅（1080p 时等比放大到 1920x1080 / 1080x1920）
+TARGET = {
+    "16:9": (1280, 720),
+    "9:16": (720, 1280),
+    "1:1": (720, 720),
+    "4:3": (960, 720),
+    "3:4": (720, 960),
+}
+
+
+class MediaError(Exception):
+    def __init__(self, stage: str, message: str) -> None:
+        self.stage = stage
+        super().__init__(message)
+
+
+def _run(cmd: list[str], timeout: int = 120) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                          encoding="utf-8", errors="replace")
+
+
+# ---------------------------------------------------------------- 探测
+_PROBE_CACHE: dict[str, tuple[float, int, dict]] = {}
+
+
+def probe(path: Path) -> dict:
+    """返回 {duration,width,height,fps,vcodec,acodec,has_audio}。
+
+    沙箱里不一定有 ffprobe，所以先用 ffprobe，失败就解析 `ffmpeg -i` 的 stderr。
+    """
+    p = str(path)
+    try:
+        st = path.stat()
+    except OSError:
+        raise MediaError("PROBE", f"文件不存在：{path.name}")
+    cached = _PROBE_CACHE.get(p)
+    if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
+        return dict(cached[2])
+
+    info = {"duration": 0.0, "width": 0, "height": 0, "fps": 0.0,
+            "vcodec": "", "acodec": "", "has_audio": False, "size": st.st_size}
+
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        try:
+            r = _run([ffprobe, "-v", "error", "-print_format", "json",
+                      "-show_format", "-show_streams", p], timeout=30)
+            if r.returncode == 0:
+                j = json.loads(r.stdout or "{}")
+                info["duration"] = float((j.get("format") or {}).get("duration") or 0)
+                for s in j.get("streams") or []:
+                    if s.get("codec_type") == "video" and not info["vcodec"]:
+                        info["vcodec"] = str(s.get("codec_name") or "")
+                        info["width"] = int(s.get("width") or 0)
+                        info["height"] = int(s.get("height") or 0)
+                        info["fps"] = _fps(s.get("avg_frame_rate") or s.get("r_frame_rate"))
+                    elif s.get("codec_type") == "audio":
+                        info["has_audio"] = True
+                        info["acodec"] = str(s.get("codec_name") or "")
+        except Exception:
+            pass
+
+    if info["duration"] <= 0 or not info["width"]:
+        try:
+            err = _run([FFMPEG, "-nostdin", "-hide_banner", "-i", p], timeout=30).stderr or ""
+            m = re.search(r"Duration:\s*(\d+):(\d+):(\d+\.?\d*)", err)
+            if m and info["duration"] <= 0:
+                h, mm, ss = m.groups()
+                info["duration"] = int(h) * 3600 + int(mm) * 60 + float(ss)
+            vs = re.search(r"Stream #\d+:\d+.*?: Video: (\w+)[^\n]*?(\d{2,5})x(\d{2,5})[^\n]*?([\d.]+)\s*fps", err)
+            if vs and not info["width"]:
+                info["vcodec"] = vs.group(1)
+                info["width"] = int(vs.group(2))
+                info["height"] = int(vs.group(3))
+                info["fps"] = float(vs.group(4))
+            if re.search(r"Stream #\d+:\d+.*?: Audio:", err):
+                info["has_audio"] = True
+        except Exception:
+            pass
+
+    _PROBE_CACHE[p] = (st.st_mtime, st.st_size, dict(info))
+    return info
+
+
+def _fps(raw) -> float:
+    raw = str(raw or "")
+    if "/" in raw:
+        a, b = raw.split("/", 1)
+        try:
+            return round(float(a) / float(b), 3) if float(b) else 0.0
+        except (ValueError, ZeroDivisionError):
+            return 0.0
+    try:
+        return round(float(raw), 3)
+    except ValueError:
+        return 0.0
+
+
+def duration_of(path: Path | None, fallback: float = 5.0) -> float:
+    if not path:
+        return fallback
+    try:
+        d = probe(path)["duration"]
+    except MediaError:
+        return fallback
+    return d if d > 0 else fallback
+
+
+# ---------------------------------------------------------------- 抽帧 / 缩略图
+def last_frame(video: Path, out: Path) -> Path:
+    """抽最后一帧：用于「视频延长」时接上前一段的收尾画面。"""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    r = _run([FFMPEG, "-nostdin", "-y", "-hide_banner", "-sseof", "-0.5", "-i", str(video),
+              "-frames:v", "1", "-q:v", "2", str(out)], timeout=90)
+    if r.returncode != 0 or not out.is_file():
+        r2 = _run([FFMPEG, "-nostdin", "-y", "-hide_banner", "-i", str(video),
+                   "-update", "1", "-q:v", "2", str(out)], timeout=180)
+        if r2.returncode != 0 or not out.is_file():
+            tail = [ln for ln in (r2.stderr or "").strip().splitlines() if ln.strip()][-4:]
+            raise MediaError("EXTRACT", "抽取末帧失败" + ("：" + " | ".join(tail) if tail else ""))
+    return out
+
+
+def thumbnail(image: Path, out: Path, width: int = 640) -> Path:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    r = _run([FFMPEG, "-nostdin", "-y", "-hide_banner", "-i", str(image), "-vf", f"scale={width}:-2",
+              "-q:v", "3", str(out)], timeout=60)
+    if r.returncode != 0 or not out.is_file():
+        raise MediaError("THUMB", "生成缩略图失败")
+    return out
+
+
+# ---------------------------------------------------------------- SRT
+def _srt_time(seconds: float) -> str:
+    h = int(seconds // 3600)
+    m = int((seconds % 3600) // 60)
+    s = seconds % 60
+    return f"{h:02d}:{m:02d}:{s:06.3f}".replace(".", ",")
+
+
+def write_srt(items: list[tuple[float, float, str]], path: Path) -> Path:
+    blocks, n = [], 0
+    for start, end, text in items:
+        text = (text or "").strip()
+        if not text:
+            continue
+        n += 1
+        blocks.append(f"{n}\n{_srt_time(start)} --> {_srt_time(max(start + 0.4, end))}\n{text}\n")
+    path.write_text("\n".join(blocks), encoding="utf-8")
+    return path
+
+
+def _esc(path: Path) -> str:
+    return str(path).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+
+
+def _concat_entry(path: Path) -> str:
+    return "file '" + str(path.resolve()).replace("\\", "/").replace("'", "'\\''") + "'"
+
+
+def _graph_safe(text: str) -> str:
+    return text.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'").replace("%", "\\%")
+
+
+# ---------------------------------------------------------------- 合成
+@dataclass
+class Clip:
+    video: Path
+    audio: Path | None = None
+    narration: str = ""
+    duration: float = 5.0        # 成片里这一段占多长（补过后的目标时长）
+    source_duration: float = 0.0  # 原始视频长度
+    index: int = 0
+    width: int = 0
+    height: int = 0
+    fps: float = 0.0
+    vcodec: str = ""
+
+
+@dataclass
+class ComposeOptions:
+    ratio: str = "16:9"
+    resolution: str = "720p"      # 1080p 时按目标尺寸放大（源片不够则保持源尺寸）
+    subtitle: str = "zh"          # zh / none
+    subtitle_size: float = 1.0    # 字号倍率
+    subtitle_pos: str = "bottom"  # bottom / middle
+    label: bool = True            # 烧「AI生成」标识
+    transition: str = "cut"       # cut / fade
+    fit_audio: bool = True        # 旁白比镜头长时，用末帧补足画面
+    bgm: Path | None = None
+    bgm_volume: float = 0.22
+    crf: int = 16
+    preset: str = "medium"
+    clean_export: bool = False    # 另出一份不烧字幕/标识的流拷贝无损版
+
+
+def _target_size(ratio: str, resolution: str) -> tuple[int, int]:
+    w, h = TARGET.get(ratio, (1280, 720))
+    if resolution == "1080p":
+        w, h = int(w * 1.5), int(h * 1.5)
+    return w - w % 2, h - h % 2
+
+
+def compose(clips: list[Clip], opts: ComposeOptions, workdir: Path, font: Path) -> dict:
+    """把逐幕镜头拼成片，返回 {path, mode, note, duration, size, srt, clean}。"""
+    if not clips:
+        raise MediaError("COMPOSING", "没有可合成的镜头")
+    workdir = Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    tw, th = _target_size(opts.ratio, opts.resolution)
+
+    # 1) 探规格与真实时长：音频/字幕偏移必须按「片子实际多长」算，否则旁白会一幕幕往前漂
+    for c in clips:
+        info = probe(c.video)
+        c.source_duration = info["duration"] or c.duration
+        c.width, c.height, c.fps, c.vcodec = info["width"], info["height"], info["fps"], info["vcodec"]
+        if c.source_duration <= 0:
+            raise MediaError("COMPOSING", f"第 {c.index} 幕视频无法解析")
+
+    # 2) 每一幕在成片里占多长
+    for c in clips:
+        adur = duration_of(c.audio, 0) if (c.audio and c.audio.is_file()) else 0.0
+        pad = 0.0
+        if opts.fit_audio and adur > c.source_duration + 0.12:
+            pad = adur - c.source_duration
+        c.duration = round(c.source_duration + pad, 3)
+
+    offsets, cursor = [], 0.0
+    for c in clips:
+        offsets.append(round(cursor, 3))
+        cursor += c.duration
+    total = round(cursor, 3)
+
+    # 3) 编码策略
+    spec = {(c.width, c.height, round(c.fps, 2), c.vcodec) for c in clips}
+    uniform = len(spec) == 1
+    codec_ok = all(c.vcodec in ("h264", "avc1", "") for c in clips)
+    fits = uniform and all((c.width, c.height) == (tw, th) for c in clips)
+    padded = any(abs(c.duration - c.source_duration) > 0.05 for c in clips)
+    must_encode = (opts.subtitle != "none" or opts.label or opts.transition == "fade"
+                   or padded or not codec_ok or not uniform)
+    copy_mode = not must_encode and fits
+    logger.info("合成策略 %s：规格一致=%s 目标=%dx%d 改画面=%s 补时长=%s",
+                "copy" if copy_mode else "encode", uniform, tw, th, must_encode, padded)
+
+    # 4) 字幕与字体
+    srt = write_srt([(offsets[i], offsets[i] + clips[i].duration, clips[i].narration)
+                     for i in range(len(clips))], workdir / "subs.srt")
+    fontdir = workdir / "fonts"
+    fontdir.mkdir(parents=True, exist_ok=True)
+    clean_font = fontdir / font.name
+    if font.is_file() and not clean_font.is_file():
+        shutil.copy2(font, clean_font)
+
+    # 5) 输入：编码模式逐段进 filter 便于按段补帧；拷贝模式走 concat 清单
+    concat_txt = workdir / "concat.txt"
+    concat_txt.write_text("\n".join(_concat_entry(c.video) for c in clips) + "\n", encoding="utf-8")
+
+    cmd = [FFMPEG, "-nostdin", "-y", "-hide_banner"]
+    if copy_mode:
+        cmd += ["-f", "concat", "-safe", "0", "-i", str(concat_txt)]
+        base = 1
+    else:
+        for c in clips:
+            cmd += ["-i", str(c.video)]
+        base = len(clips)
+
+    audio_in: list[tuple[int, float, float]] = []
+    pos = base
+    for i, c in enumerate(clips):
+        if c.audio and c.audio.is_file():
+            cmd += ["-i", str(c.audio)]
+            audio_in.append((pos, offsets[i], duration_of(c.audio, c.duration)))
+            pos += 1
+    bgm_pos = None
+    if opts.bgm and Path(opts.bgm).is_file():
+        cmd += ["-stream_loop", "-1", "-i", str(Path(opts.bgm))]
+        bgm_pos = pos
+        pos += 1
+
+    # 6) 视频滤镜
+    graph: list[str] = []
+    vmap = "0:v:0"
+    if not copy_mode:
+        seg = []
+        for i, c in enumerate(clips):
+            pad = max(0.0, c.duration - c.source_duration)
+            chain = [
+                f"fps=24",
+                f"scale={tw}:{th}:force_original_aspect_ratio=increase",
+                f"crop={tw}:{th}",
+                "setsar=1",
+                f"trim=0:{c.duration:.3f}",
+                "setpts=PTS-STARTPTS",
+            ]
+            if pad > 0.02:
+                chain.append(f"tpad=stop_mode=clone:stop_duration={pad:.3f}")
+                chain.append("setpts=PTS-STARTPTS")
+            chain.append("format=yuv420p")
+            graph.append(f"[{i}:v]" + ",".join(chain) + f"[v{i}]")
+            seg.append(f"[v{i}]")
+        graph.append("".join(seg) + f"concat=n={len(clips)}:v=1:a=0[vcat]")
+        vlabel = "vcat"
+
+        if opts.transition == "fade":
+            fade = 0.22
+            fx = []
+            for i, off in enumerate(offsets):
+                if i > 0:
+                    fx.append(f"fade=t=in:st={off:.3f}:d={fade}")
+                if i < len(clips) - 1:
+                    fx.append(f"fade=t=out:st={max(0.0, off + clips[i].duration - fade):.3f}:d={fade}")
+            if fx:
+                graph.append(f"[{vlabel}]" + ",".join(fx) + "[vfade]")
+                vlabel = "vfade"
+
+        if opts.label:
+            fs = max(16, int(th * 0.030))
+            m = max(12, th // 48)
+            graph.append(
+                f"[{vlabel}]drawtext=fontfile='{_esc(clean_font)}':text='{_graph_safe('AI生成')}':"
+                f"fontsize={fs}:fontcolor=white@0.8:box=1:boxcolor=black@0.38:boxborderw=8:"
+                f"x=w-tw-{m}:y=h-th-{m}[vlabel]")
+            vlabel = "vlabel"
+
+        if opts.subtitle != "none" and srt.stat().st_size > 0:
+            size = max(14, int(th * 0.042 * opts.subtitle_size))
+            margin = max(16, int(th * 0.045))
+            align = 2 if opts.subtitle_pos == "bottom" else 5
+            style = (f"FontName=SimHei,FontSize={size},PrimaryColour=&H00FFFFFF,"
+                     f"OutlineColour=&H00101010,BorderStyle=1,Outline=1.6,Shadow=0.6,"
+                     f"Alignment={align},MarginV={margin}")
+            graph.append(f"[{vlabel}]subtitles=filename='{_esc(srt)}':fontsdir='{_esc(fontdir)}':"
+                         f"force_style='{style}'[vout]")
+            vlabel = "vout"
+        vmap = f"[{vlabel}]"
+
+    # 7) 音频：旁白按幕起点铺开，BGM 压低并在有旁白时自动闪避
+    labels = []
+    for n, (ain, start, dur) in enumerate(audio_in):
+        ms = int(round(start * 1000))
+        graph.append(f"[{ain}:a]atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,aresample=48000,"
+                     f"adelay={ms}|{ms}[a{n}]")
+        labels.append(f"[a{n}]")
+    voice = None
+    if labels:
+        graph.append(f"{''.join(labels)}amix=inputs={len(labels)}:normalize=0,alimiter=limit=0.95[voice]")
+        voice = "[voice]"
+
+    amap = None
+    if bgm_pos is not None:
+        vol = max(0.0, min(1.0, float(opts.bgm_volume)))
+        graph.append(f"[{bgm_pos}:a]aresample=48000,atrim=0:{total:.3f},asetpts=PTS-STARTPTS,"
+                     f"volume={vol:.3f}[bg0]")
+        if voice:
+            graph.append("[bg0][voice]sidechaincompress=threshold=0.035:ratio=8:attack=8:release=320[bg]")
+            graph.append("[voice][bg]amix=inputs=2:normalize=0,alimiter=limit=0.95[aout]")
+        else:
+            graph.append("[bg0]alimiter=limit=0.95[aout]")
+        amap = "[aout]"
+    elif voice:
+        amap = voice
+
+    if graph:
+        cmd += ["-filter_complex", ";".join(graph)]
+
+    cmd += ["-map", vmap]
+    if amap:
+        cmd += ["-map", amap]
+    else:
+        cmd += ["-an"]
+
+    if copy_mode:
+        cmd += ["-c:v", "copy"]
+    else:
+        cmd += ["-c:v", "libx264", "-preset", opts.preset, "-crf", str(opts.crf),
+                "-pix_fmt", "yuv420p", "-r", "24"]
+    if amap:
+        cmd += ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+    cmd += ["-t", f"{total:.3f}", "-movflags", "+faststart",
+            "-metadata", "comment=AIGC/1; provider=AIGC_FREE; label=AI generated",
+            "-metadata", "description=AI生成合成内容"]
+
+    out = workdir / "final.mp4"
+    cmd += [str(out)]
+    r = _run(cmd, timeout=1800)
+    if r.returncode != 0 or not out.is_file():
+        tail = [ln for ln in (r.stderr or "").strip().splitlines() if ln.strip()][-8:]
+        reason = " | ".join(tail) or f"ffmpeg 退出码 {r.returncode}，未给出原因"
+        raise MediaError("COMPOSING", "合成失败：" + reason)
+
+    result = {
+        "path": out,
+        "mode": "copy" if copy_mode else "encode",
+        "note": ("流拷贝直出：画面未经二次编码，模型原片什么样，成片就什么样" if copy_mode
+                 else f"为烧字幕/标识整体编码一次（crf {opts.crf}，近透明画质）"),
+        "duration": total,
+        "size": out.stat().st_size,
+        "srt": str(srt),
+        "clean": None,
+        "width": tw,
+        "height": th,
+        "padded": padded,
+    }
+
+    # 8) 无损版：不烧字幕与标识，纯流拷贝，给二次剪辑用
+    if opts.clean_export and not copy_mode:
+        cc = [FFMPEG, "-nostdin", "-y", "-hide_banner", "-f", "concat", "-safe", "0", "-i", str(concat_txt)]
+        cpos, cidx = 1, []
+        for c in clips:
+            if c.audio and c.audio.is_file():
+                cc += ["-i", str(c.audio)]
+                cidx.append((cpos, offsets[clips.index(c)], duration_of(c.audio, c.duration)))
+                cpos += 1
+        cf, cl = [], []
+        for n, (ain, start, dur) in enumerate(cidx):
+            ms = int(round(start * 1000))
+            cf.append(f"[{ain}:a]atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,aresample=48000,adelay={ms}|{ms}[a{n}]")
+            cl.append(f"[a{n}]")
+        if cl:
+            cf.append(f"{''.join(cl)}amix=inputs={len(cl)}:normalize=0,alimiter=limit=0.95[aout]")
+        cc += ["-c:v", "copy"]
+        if cf:
+            cc += ["-filter_complex", ";".join(cf), "-map", "0:v:0", "-map", "[aout]",
+                   "-c:a", "aac", "-b:a", "192k"]
+        else:
+            cc += ["-an"]
+        clean_out = workdir / "final-clean.mp4"
+        cc += ["-t", f"{total:.3f}", "-movflags", "+faststart", str(clean_out)]
+        rc = _run(cc, timeout=900)
+        if rc.returncode == 0 and clean_out.is_file():
+            result["clean"] = str(clean_out)
+
+    return result

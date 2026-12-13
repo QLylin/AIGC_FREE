@@ -4,11 +4,20 @@
 - POST /api/plan           多角色 Agent 生成创作方案（导演→编剧→分镜→抽卡→音频）
 - GET  /api/plan/{id}      轮询方案生成进度（逐角色流式返回）
 - POST /api/agent          单独重跑某个角色
-- POST /api/generate       按方案生成视频
-- GET  /api/task/{id}      轮询生成进度
-- GET  /api/media/{id}     成片播放/下载
-- GET  /api/gallery        作品库
-- GET  /api/config         前端可用的模型预设、角色、音色
+- POST /api/session        新建生产会话（落盘目录）
+- GET  /api/session/{sid}  读回会话：素材、抽卡选中、逐幕参数、镜头分段
+- POST /api/shot/image     生成首帧（prompts 多条 = 抽卡）
+- POST /api/shot/endframe  生成尾帧
+- POST /api/shot/audio     合成旁白（回传实测时长）
+- POST /api/shot/video     以首帧生成镜头（异步 job）
+- POST /api/shot/extend    视频延长：抽末帧续写一段，接在同一幕后面
+- POST /api/shot/pick      从候选里定图
+- POST /api/shot/order     调整幕序
+- POST /api/prompt/optimize 提示词扩写（走策划模型）
+- POST /api/compose        合成成片（可选无损直出、BGM、转场、字幕样式）
+- GET  /api/asset/...      会话内素材
+- GET  /api/jobs?ids=      批量查任务（一屏多个镜头只发一个请求）
+- GET  /api/config         模型预设、角色、音色、运镜、画幅等
 
 密钥全部随请求传入，只在单次调用中使用；不落盘、不写日志、不进响应。
 """
@@ -26,14 +35,15 @@ import uuid
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import agents
+import media
 import pipeline
-from llm import PRESETS, LLMConfig, LLMError
+from llm import PRESETS, LLMConfig, LLMError, chat as llm_chat
 from pipeline import PipelineConfig, PipelineError, run_pipeline
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -43,13 +53,31 @@ ROOT = Path(__file__).parent
 STATIC = ROOT
 WORK_ROOT = Path(os.environ.get("WORK_DIR", str(ROOT / "work")))
 WORK_ROOT.mkdir(parents=True, exist_ok=True)
-FONT = ROOT / "assets" / "simhei.ttf"  # 字幕与 AI 标识烧录用的中文字体
+FONT = ROOT / "assets" / "simhei.ttf"
 
 STAGES = ["SCRIPTING", "GENERATING_IMAGES", "GENERATING_AUDIO", "GENERATING_VIDEOS", "COMPOSING"]
 RETENTION_SECONDS = 3 * 60 * 60
 
 API_KEY_PREFIXES = ("pk", "sk")
 _KEY_TRANSLATION = str.maketrans({"－": "-", "—": "-", "–": "-", "−": "-"})
+
+RATIOS = ["16:9", "9:16", "1:1", "4:3", "3:4"]
+RESOLUTIONS = [{"v": "720p", "t": "720p · 更快"}, {"v": "1080p", "t": "1080p · 更清晰"}]
+DURATIONS = [3, 5, 8, 10]
+SUBTITLE_STYLES = [
+    {"v": "bottom", "t": "底部"}, {"v": "middle", "t": "居中"}, {"v": "none", "t": "不烧字幕"},
+]
+TRANSITIONS = [{"v": "cut", "t": "硬切"}, {"v": "fade", "t": "淡入淡出"}]
+STYLE_PRESETS = [
+    {"v": "cinematic", "t": "电影感", "en": "cinematic film still, anamorphic, shallow depth of field"},
+    {"v": "realistic", "t": "写实", "en": "photorealistic, natural lighting, 50mm lens"},
+    {"v": "anime", "t": "动漫", "en": "anime key visual, clean line art, vibrant"},
+    {"v": "ink", "t": "水墨", "en": "chinese ink wash painting, rice paper texture"},
+    {"v": "3d", "t": "3D 渲染", "en": "stylized 3D render, soft global illumination, octane"},
+    {"v": "product", "t": "产品广告", "en": "commercial product photography, seamless studio backdrop, rim light"},
+    {"v": "pixel", "t": "像素", "en": "pixel art, 8-bit palette, crisp pixels"},
+    {"v": "watercolor", "t": "水彩", "en": "watercolor painting, wet-on-wet, paper grain"},
+]
 
 
 def normalize_api_key(key: str) -> str:
@@ -68,6 +96,8 @@ PLANS: dict[str, dict] = {}
 SESSIONS: dict[str, dict] = {}
 JOBS: dict[str, dict] = {}
 LOCK = asyncio.Lock()
+# 厂商排队有限，服务端统一闸门，避免一屏 6 个镜头同时把并发打满
+VIDEO_GATE = asyncio.Semaphore(max(1, int(os.environ.get("CC_VIDEO_SERVER", "2"))))
 
 
 def _noop(stage: str, message: str) -> None:
@@ -88,7 +118,7 @@ class PlanRequest(BaseModel):
     purpose: str = "brand"
     style: str = "cinematic"
     ratio: str = "16:9"
-    scenes: int = Field(3, ge=1, le=6)
+    scenes: int = Field(3, ge=1, le=8)
     tone: str = "warm"
     subtitle: str = "zh"
     voice: str = ""
@@ -104,7 +134,7 @@ class AgentRequest(BaseModel):
     purpose: str = "brand"
     style: str = "cinematic"
     ratio: str = "16:9"
-    scenes: int = Field(3, ge=1, le=6)
+    scenes: int = Field(3, ge=1, le=8)
     tone: str = "warm"
     plan: dict | None = None
     llm: LLMIn | None = None
@@ -117,6 +147,12 @@ class SceneIn(BaseModel):
     image_prompt: str = ""
     motion_prompt: str = ""
     duration_seconds: float = 5.0
+    negative_prompt: str = ""
+    seed: int | None = None
+    camera: str = ""
+    motion: int = 0
+    voice: str = ""
+    speed: float = 1.0
 
 
 class GenerateRequest(BaseModel):
@@ -125,7 +161,7 @@ class GenerateRequest(BaseModel):
     purpose: str = "brand"
     style: str = "cinematic"
     ratio: str = "16:9"
-    scenes: int = Field(3, ge=1, le=6)
+    scenes: int = Field(3, ge=1, le=8)
     tone: str = "warm"
     bgm: str = "none"
     subtitle: str = "zh"
@@ -147,22 +183,46 @@ class SessionIn(BaseModel):
 
 class ShotIn(BaseModel):
     session_id: str
-    index: int = Field(1, ge=1, le=16)
+    index: int = Field(1, ge=1, le=24)
     api_key: str = ""
     prompt: str = ""
     prompts: list[str] | None = None   # 抽卡：一次给多个提示词，各出一张候选
     text: str = ""
     voice: str = ""
+    speed: float = 1.0
     ratio: str = "16:9"
     style: str = "cinematic"
     model: str = ""
     duration: float = 5.0
+    resolution: str = "720p"
+    negative_prompt: str = ""
+    seed: int | None = None
+    camera: str = ""
+    motion: int = 0
+    end_image: str = ""               # 尾帧文件名（会话内）
+    ref_image: str = ""               # 参考图文件名（会话内）
+    style_prefix: bool = True
 
 
 class PickIn(BaseModel):
     session_id: str
-    index: int = Field(1, ge=1, le=16)
+    index: int = Field(1, ge=1, le=24)
     k: int = 0
+
+
+class OrderIn(BaseModel):
+    session_id: str
+    order: list[int]
+
+
+class PromptIn(BaseModel):
+    session_id: str = ""
+    kind: str = "image"               # image / motion
+    prompt: str = ""
+    style: str = "cinematic"
+    ratio: str = "16:9"
+    llm: LLMIn | None = None
+    api_key: str = ""
 
 
 class ComposeIn(BaseModel):
@@ -170,8 +230,18 @@ class ComposeIn(BaseModel):
     ratio: str = "16:9"
     subtitle: str = "zh"
     tone: str = "warm"
-    scenes: list[SceneIn]
+    scenes: list[SceneIn] = Field(default_factory=list)
     api_key: str = ""
+    resolution: str = "720p"
+    subtitle_pos: str = "bottom"
+    subtitle_size: float = 1.0
+    label: bool = True
+    transition: str = "cut"
+    fit_audio: bool = True
+    bgm: str = ""
+    bgm_volume: float = 0.22
+    crf: int = 16
+    clean_export: bool = False
 
 
 # ------------------------------------------------------------------ 通用工具
@@ -184,7 +254,7 @@ def resolve_llm(req_llm: LLMIn | None, media_key: str) -> LLMConfig | None:
     model = (req_llm.model or preset.get("model") or "").strip()
     key = normalize_api_key(req_llm.api_key)
     if not key and (req_llm.preset in ("", "siliconflow", "custom")):
-        key = media_key  # 选硅基流动时默认复用媒体密钥
+        key = media_key
     if not (base and model and key):
         return None
     try:
@@ -224,7 +294,8 @@ def _ctx(req) -> dict:
 async def _run_plan(plan_id: str, req: PlanRequest, cfg: LLMConfig | None) -> None:
     state = PLANS[plan_id]
     ctx = _ctx(req)
-    roles = [r["key"] for r in agents.ROLES] if not req.roles else [r for r in req.roles if r in {x["key"] for x in agents.ROLES}]
+    roles = ([r["key"] for r in agents.ROLES] if not req.roles
+             else [r for r in req.roles if r in {x["key"] for x in agents.ROLES}])
 
     def cb(role: str, message: str, entry: dict | None = None) -> None:
         state["message"] = message
@@ -247,7 +318,7 @@ async def _run_plan(plan_id: str, req: PlanRequest, cfg: LLMConfig | None) -> No
         state["error"] = str(exc)
         state["message"] = "策划失败"
         logger.warning("方案 %s 失败：%s", plan_id, exc)
-    except Exception as exc:  # noqa: BLE001
+    except Exception:
         state["status"] = "failed"
         state["error"] = "策划过程出现未知错误"
         state["message"] = "策划失败"
@@ -258,8 +329,7 @@ async def _run_plan(plan_id: str, req: PlanRequest, cfg: LLMConfig | None) -> No
 async def create_plan(req: PlanRequest):
     if not req.topic.strip():
         raise HTTPException(400, "请先填写创意主题")
-    media_key = normalize_api_key(req.api_key)
-    cfg = resolve_llm(req.llm, media_key)
+    cfg = resolve_llm(req.llm, normalize_api_key(req.api_key))
     plan_id = uuid.uuid4().hex[:12]
     async with LOCK:
         PLANS[plan_id] = {
@@ -304,7 +374,7 @@ async def run_agent(req: AgentRequest):
     plan.setdefault("director", {})
     plan.setdefault("screenwriter", {})
     try:
-        async with httpx.AsyncClient(timeout=150.0) as client:
+        async with httpx.AsyncClient(timeout=180.0) as client:
             out = await agents.run_role(req.role, _ctx(req), plan, cfg, client)
         entry = agents.merge_role(plan, req.role, out)
     except (LLMError, agents.AgentError) as exc:
@@ -312,7 +382,34 @@ async def run_agent(req: AgentRequest):
     return {"entry": entry, "plan": plan}
 
 
-# ------------------------------------------------------------------ 生成
+@app.post("/api/prompt/optimize")
+async def optimize_prompt(req: PromptIn):
+    """提示词扩写：把一句话变成一段能直接喂模型的英文描述。
+
+    没配策划模型时退化成规则扩写，不阻断流程。
+    """
+    raw = (req.prompt or "").strip()
+    if not raw:
+        raise HTTPException(400, "先写一点提示词再来扩写")
+    cfg = resolve_llm(req.llm, normalize_api_key(req.api_key))
+    kind = "画面首帧" if req.kind == "image" else "镜头运动"
+    if cfg is None:
+        extra = ("，补上主体、场景、光线、色调与构图" if req.kind == "image"
+                 else "，补上主体动作、运镜方式、速度与结束状态")
+        return {"prompt": raw + extra, "fallback": True}
+    sys = "你是资深分镜师，只输出扩写后的英文提示词，不要解释、不要引号。"
+    user = (f"把下面这条{kind}提示词扩写成 60-120 词的英文描述，保留原意与画幅 {req.ratio}、"
+            f"风格 {req.style}，只输出提示词本身：\n{raw}")
+    try:
+        text = await llm_chat(cfg, [{"role": "system", "content": sys},
+                                    {"role": "user", "content": user}], temperature=0.6)
+    except LLMError as exc:
+        raise HTTPException(400, str(exc))
+    text = (text or "").strip().strip('"').strip()
+    return {"prompt": text[:1200] or raw, "fallback": False}
+
+
+# ------------------------------------------------------------------ 一键生成（保留旧链路）
 async def _run_task(task_id: str, cfg: PipelineConfig) -> None:
     workdir = WORK_ROOT / task_id
     workdir.mkdir(parents=True, exist_ok=True)
@@ -323,8 +420,7 @@ async def _run_task(task_id: str, cfg: PipelineConfig) -> None:
             task["stage_index"] = STAGES.index(stage)
         task["stage"] = stage
         task["message"] = message
-        base = task["stage_index"] / len(STAGES) * 100
-        task["progress"] = min(99, base + 5)
+        task["progress"] = min(99, task["stage_index"] / len(STAGES) * 100 + 5)
 
     try:
         final = await run_pipeline(cfg, workdir, cb, FONT)
@@ -334,17 +430,12 @@ async def _run_task(task_id: str, cfg: PipelineConfig) -> None:
         task["stage_index"] = len(STAGES)
         task["message"] = "成片已就绪"
         task["progress"] = 100
-        logger.info("任务 %s 完成", task_id)
     except PipelineError as exc:
         task["status"] = "failed"
         task["error_stage"] = exc.stage
         task["error"] = str(exc)
         task["message"] = "生成失败"
         logger.warning("任务 %s 失败于 %s: %s", task_id, exc.stage, exc)
-    except asyncio.CancelledError:
-        task["status"] = "cancelled"
-        task["message"] = "已取消"
-        raise
     except Exception:
         task["status"] = "failed"
         task["error"] = "生成过程出现未知错误"
@@ -373,20 +464,18 @@ async def generate(req: GenerateRequest):
         topic=req.topic.strip() or "创意短片",
         purpose=req.purpose, style=req.style, ratio=req.ratio,
         scenes=req.scenes, tone=req.tone, bgm=req.bgm, subtitle=req.subtitle,
-        api_key=key,
-        scenes_data=scenes_data,
+        api_key=key, scenes_data=scenes_data,
         image_model=req.image_model or pipeline.IMAGE_MODEL,
         video_model=req.video_model or pipeline.VIDEO_MODEL,
         tts_model=req.tts_model or pipeline.TTS_MODEL,
         voice=req.voice or pipeline.TTS_VOICE,
     )
-    task = {
-        "status": "running", "stage": "PENDING", "stage_index": 0,
-        "message": "任务已提交，排队中…", "progress": 0, "file": None,
-        "error_stage": None, "error": None, "created_at": int(time.time()),
-    }
     async with LOCK:
-        TASKS[task_id] = task
+        TASKS[task_id] = {
+            "status": "running", "stage": "PENDING", "stage_index": 0,
+            "message": "任务已提交，排队中…", "progress": 0, "file": None,
+            "error_stage": None, "error": None, "created_at": int(time.time()),
+        }
     asyncio.create_task(_run_task(task_id, cfg))
     return {"task_id": task_id, "status": "running"}
 
@@ -408,21 +497,18 @@ def _find_media(task_id: str) -> Path | None:
     d = WORK_ROOT / task_id
     if not d.is_dir():
         return None
-    # 只认合成后的成片：生产台目录里还有逐镜的 video-N.mp4，不能被当成作品
     final = d / "final.mp4"
     return final if final.is_file() else None
 
 
 @app.get("/api/media/{task_id}")
-async def media(task_id: str):
+async def media_file(task_id: str):
     path = _find_media(task_id)
     if not path:
         raise HTTPException(404, "成片不存在或尚未就绪")
-    headers = {
-        "Cache-Control": f"public, max-age={RETENTION_SECONDS}",
-        "Accept-Ranges": "bytes",
-    }
-    return FileResponse(path, media_type="video/mp4", filename=f"aigc-{task_id}.mp4", headers=headers)
+    return FileResponse(path, media_type="video/mp4", filename=f"aigc-{task_id}.mp4",
+                        headers={"Cache-Control": f"public, max-age={RETENTION_SECONDS}",
+                                 "Accept-Ranges": "bytes"})
 
 
 @app.get("/api/gallery")
@@ -436,47 +522,55 @@ async def gallery():
             if not media_path:
                 continue
             task = TASKS.get(d.name, {})
+            meta = _load_meta(d)
             stat = media_path.stat()
-            created = task.get("created_at") or stat.st_mtime
+            created = task.get("created_at") or meta.get("created_at") or stat.st_mtime
             expires = created + RETENTION_SECONDS
             remaining = max(0, int(expires - time.time()))
             items.append({
                 "task_id": d.name, "created_at": created, "expires_at": expires,
                 "remaining_seconds": remaining, "expired": remaining <= 0,
                 "size": stat.st_size, "url": "/api/media/" + d.name,
+                "topic": meta.get("topic") or "", "scenes": len(meta.get("order") or []),
+                "mode": (meta.get("final_meta") or {}).get("mode"),
+                "duration": (meta.get("final_meta") or {}).get("duration"),
             })
     except Exception:
-        pass
+        logger.exception("读取作品库失败")
     items.sort(key=lambda x: x.get("created_at") or 0, reverse=True)
-    return {"items": items[:50], "retention_seconds": RETENTION_SECONDS, "server_time": time.time()}
+    return {"items": items[:60], "retention_seconds": RETENTION_SECONDS, "server_time": time.time()}
 
 
 @app.get("/api/config")
 async def config():
     return {
-        "presets": [
-            {"key": k, **v} for k, v in PRESETS.items()
-        ],
+        "presets": [{"key": k, **v} for k, v in PRESETS.items()],
         "roles": agents.ROLES,
         "voices": agents.VOICES,
+        "cameras": [{"v": k, "t": v[0]} for k, v in pipeline.CAMERAS.items()],
+        "styles": STYLE_PRESETS,
+        "ratios": RATIOS,
+        "resolutions": RESOLUTIONS,
+        "durations": DURATIONS,
+        "subtitle_styles": SUBTITLE_STYLES,
+        "transitions": TRANSITIONS,
         "default_models": {
             "image": pipeline.IMAGE_MODEL,
             "video": pipeline.VIDEO_MODEL,
             "tts": pipeline.TTS_MODEL,
         },
-        "limits": {"scenes_max": 6, "topic_max": 300},
+        "concurrency": pipeline.CONCURRENCY,
+        "limits": {"scenes_max": 8, "topic_max": 300, "duration_max": 10},
         "retention_seconds": RETENTION_SECONDS,
     }
 
 
 @app.get("/health")
 async def health():
-    return {"ok": True}
+    return {"ok": True, "version": 2}
 
 
-# ------------------------------------------------------------------ 生产台：会话与逐镜生成
-# 设计目的：把「一键黑盒」拆成可以看、可以改、可以单独重来的生产台。
-# 每一幕的画面 / 配音 / 镜头都是独立接口，成功后落盘，前端随时能拿地址预览。
+# ------------------------------------------------------------------ 会话与素材
 def _session_dir(sid: str) -> Path | None:
     if not sid or not re.fullmatch(r"[A-Za-z0-9_-]{4,40}", sid):
         return None
@@ -500,9 +594,25 @@ def _load_meta(d: Path) -> dict:
 
 def _save_meta(d: Path, meta: dict) -> None:
     try:
-        _meta_path(d).write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        tmp = _meta_path(d).with_suffix(".tmp")
+        tmp.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(_meta_path(d))
     except Exception:
         logger.warning("写入 %s 的 meta 失败", d.name)
+
+
+def _shot_parts(d: Path, idx: int) -> list[Path]:
+    """一幕可能有多个分段（视频延长），按 p1/p2… 顺序返回。"""
+    main = d / f"video-{idx}.mp4"
+    parts = [main] if main.is_file() else []
+    n = 2
+    while True:
+        p = d / f"video-{idx}-p{n}.mp4"
+        if not p.is_file():
+            break
+        parts.append(p)
+        n += 1
+    return parts
 
 
 def _scan_assets(d: Path) -> dict:
@@ -513,7 +623,12 @@ def _scan_assets(d: Path) -> dict:
     sid = d.name
     meta = _load_meta(d)
     out: dict = {"images": {}, "candidates": {}, "audios": {}, "videos": {}, "final": None,
-                 "picked": meta.get("picked", {})}
+                 "picked": meta.get("picked", {}), "endframes": {}, "refs": {},
+                 "parts": {}, "meta": {"order": meta.get("order") or [],
+                                       "scene": meta.get("scene") or {},
+                                       "final_meta": meta.get("final_meta"),
+                                       "bgm": meta.get("bgm"), "topic": meta.get("topic", ""),
+                                       "created_at": meta.get("created_at")}}
 
     def item(p: Path, extra: dict | None = None) -> dict:
         base = {"name": p.name, "url": f"/api/asset/{sid}/{p.name}",
@@ -523,30 +638,58 @@ def _scan_assets(d: Path) -> dict:
         return base
 
     for p in d.glob("img-*.png"):
-        m = re.fullmatch(r"img-(\d+)(?:-c(\d+))?\.png", p.name)
+        m = re.fullmatch(r"img-(\d+)(-c(\d+))?(-end)?\.png", p.name)
         if not m:
             continue
         idx = int(m.group(1))
-        if m.group(2) is None:
-            out["images"][str(idx)] = item(p)
+        if m.group(4):
+            out["endframes"][str(idx)] = item(p)
+        elif m.group(3) is not None:
+            out["candidates"].setdefault(str(idx), []).append(item(p, {"k": int(m.group(3))}))
         else:
-            out["candidates"].setdefault(str(idx), []).append(item(p, {"k": int(m.group(2))}))
+            out["images"][str(idx)] = item(p)
     for k in out["candidates"]:
         out["candidates"][k].sort(key=lambda x: x["k"])
+
+    if (d / "ref.png").is_file():
+        out["refs"]["main"] = item(d / "ref.png")
+    if (d / "bgm.mp3").is_file():
+        out["bgm"] = item(d / "bgm.mp3")
 
     for p in d.glob("audio-*.mp3"):
         m = re.fullmatch(r"audio-(\d+)\.mp3", p.name)
         if m:
             out["audios"][m.group(1)] = item(p, {"duration": meta.get("audio", {}).get(m.group(1))})
-    for p in d.glob("video-*.mp4"):
-        m = re.fullmatch(r"video-(\d+)\.mp4", p.name)
-        if m:
-            out["videos"][m.group(1)] = item(p, {"duration": meta.get("video", {}).get(m.group(1))})
+
+    for k in {*[p.stem.replace("video-", "").split("-")[0] for p in d.glob("video-*.mp4")]}:
+        try:
+            idx = int(k)
+        except ValueError:
+            continue
+        parts = _shot_parts(d, idx)
+        if not parts:
+            continue
+        out["videos"][str(idx)] = item(parts[0], {"duration": meta.get("video", {}).get(str(idx)),
+                                                  "parts": len(parts)})
+        if len(parts) > 1:
+            out["parts"][str(idx)] = [item(p) for p in parts]
 
     final = d / "final.mp4"
     if final.is_file():
         out["final"] = item(final)
+    clean = d / "final-clean.mp4"
+    if clean.is_file():
+        out["final_clean"] = item(clean)
+    srt = d / "subs.srt"
+    if srt.is_file():
+        out["srt"] = item(srt)
     return out
+
+
+def _video_url(sid: str, meta: dict, parts: list[Path]) -> str:
+    """预览地址带上分段数与版本，前端据此判断是否需要刷新播放器。"""
+    name = parts[0].name if parts else "video-1.mp4"
+    return f"/api/asset/{sid}/{name}?p={len(parts)}&v={int(meta.get('video_ts') or 0)}"
 
 
 @app.post("/api/session")
@@ -554,6 +697,10 @@ async def create_session(req: SessionIn):
     sid = uuid.uuid4().hex[:12]
     d = WORK_ROOT / sid
     d.mkdir(parents=True, exist_ok=True)
+    meta = {"topic": req.topic[:120], "style": req.style, "ratio": req.ratio,
+            "created_at": int(time.time()), "order": [], "picked": {}, "audio": {},
+            "video": {}, "scene": {}, "parts": {}}
+    _save_meta(d, meta)
     SESSIONS[sid] = {"created_at": int(time.time()), "topic": req.topic[:120], "ratio": req.ratio}
     return {"session_id": sid}
 
@@ -567,6 +714,26 @@ async def get_session(sid: str):
     return {"session_id": sid, **_scan_assets(d), "jobs": jobs}
 
 
+@app.post("/api/session/{sid}/scene")
+async def save_scene(sid: str, req: Request):
+    """把逐幕参数写进 meta：换浏览器回来时，提示词/运镜/种子都还在。"""
+    d = _session_dir(sid)
+    if not d:
+        raise HTTPException(404, "会话不存在或已过期")
+    body = await req.json()
+    meta = _load_meta(d)
+    scene = meta.get("scene") or {}
+    for k, v in (body.get("scene") or {}).items():
+        scene[str(k)] = v
+    meta["scene"] = scene
+    if body.get("order"):
+        meta["order"] = [int(x) for x in body["order"]]
+    if body.get("topic"):
+        meta["topic"] = str(body["topic"])[:120]
+    _save_meta(d, meta)
+    return {"ok": True}
+
+
 def _need_key(raw: str) -> str:
     key = normalize_api_key(raw)
     if not key:
@@ -576,9 +743,30 @@ def _need_key(raw: str) -> str:
     return key
 
 
+def _shot_cfg(key: str, req: ShotIn, **kw) -> PipelineConfig:
+    return PipelineConfig(topic="", style=req.style, ratio=req.ratio, api_key=key,
+                          image_model=kw.get("image_model", req.model or pipeline.IMAGE_MODEL),
+                          video_model=kw.get("video_model", req.model or pipeline.VIDEO_MODEL),
+                          tts_model=kw.get("tts_model", req.model or pipeline.TTS_MODEL),
+                          voice=req.voice or pipeline.TTS_VOICE,
+                          resolution=req.resolution or pipeline.VIDEO_RESOLUTION,
+                          subtitle="zh", style_prefix=req.style_prefix)
+
+
+def _remember(d: Path, idx: int, **kw) -> dict:
+    meta = _load_meta(d)
+    for k, v in kw.items():
+        if isinstance(v, dict):
+            meta.setdefault(k, {}).update(v)
+        else:
+            meta[k] = v
+    _save_meta(d, meta)
+    return meta
+
+
 @app.post("/api/shot/image")
 async def shot_image(req: ShotIn):
-    """生成一幕的画面。prompts 多于 1 条时视为抽卡，每条约一张候选。"""
+    """生成一幕的首帧。prompts 多于 1 条时视为抽卡，每条约一张候选。"""
     d = _session_dir(req.session_id)
     if not d:
         raise HTTPException(404, "会话不存在或已过期")
@@ -587,33 +775,62 @@ async def shot_image(req: ShotIn):
     if not prompts:
         raise HTTPException(400, "缺少画面提示词")
 
-    cfg = PipelineConfig(topic="", style=req.style, ratio=req.ratio, api_key=key,
-                         image_model=req.model or pipeline.IMAGE_MODEL)
+    cfg = _shot_cfg(key, req, image_model=req.model or pipeline.IMAGE_MODEL)
+    scene = pipeline.Scene(index=req.index, image_prompt=prompts[0][:1200],
+                           negative_prompt=req.negative_prompt, seed=req.seed)
     try:
         async with httpx.AsyncClient(timeout=pipeline.HTTP_TIMEOUT) as client:
-            for k, prompt in enumerate(prompts):
-                scene = pipeline.Scene(index=req.index, narration="", image_prompt=prompt[:600], motion_prompt="")
-                await pipeline.gen_images(client, cfg, [scene], d, _noop)
-                produced = d / f"img-{req.index}.png"
-                if not produced.is_file():
-                    raise HTTPException(502, "生图接口返回成功，但没有拿到图片文件")
-                produced.replace(d / f"img-{req.index}-c{k}.png")
-            shutil.copy2(d / f"img-{req.index}-c0.png", d / f"img-{req.index}.png")
-            meta = _load_meta(d)
-            meta.setdefault("picked", {})[str(req.index)] = 0
-            _save_meta(d, meta)
+            if len(prompts) == 1:
+                await pipeline._fetch_image(client, cfg, pipeline._decorate(cfg, scene),
+                                            d / f"img-{req.index}.png",
+                                            negative_prompt=req.negative_prompt, seed=req.seed)
+                meta = _load_meta(d)
+                meta.setdefault("picked", {})[str(req.index)] = 0
+                _remember(d, req.index, picked=meta.get("picked", {}))
+            else:
+                outs = await pipeline.gen_image_candidates(client, cfg, scene, prompts, d)
+                outs.sort(key=lambda p: p.name)
+                for old in d.glob(f"img-{req.index}.png"):
+                    old.unlink(missing_ok=True)
+                shutil.copy2(outs[0], d / f"img-{req.index}.png")
+                _remember(d, req.index, picked={str(req.index): 0})
     except PipelineError as exc:
         raise HTTPException(400, str(exc))
 
     info = _scan_assets(d)
     return {"ok": True, "index": req.index,
             "image": info["images"].get(str(req.index)),
-            "candidates": info["candidates"].get(str(req.index), [])}
+            "candidates": info["candidates"].get(str(req.index), []),
+            "prompts": prompts}
+
+
+@app.post("/api/shot/endframe")
+async def shot_endframe(req: ShotIn):
+    """生成尾帧：首尾帧模式能让镜头的落点可控，不再是随机漂移。"""
+    d = _session_dir(req.session_id)
+    if not d:
+        raise HTTPException(404, "会话不存在或已过期")
+    key = _need_key(req.api_key)
+    prompt = (req.prompt or "").strip()
+    if not prompt:
+        raise HTTPException(400, "缺少尾帧提示词")
+    cfg = _shot_cfg(key, req)
+    scene = pipeline.Scene(index=req.index, image_prompt=prompt[:1200],
+                           negative_prompt=req.negative_prompt, seed=req.seed)
+    try:
+        async with httpx.AsyncClient(timeout=pipeline.HTTP_TIMEOUT) as client:
+            await pipeline._fetch_image(client, cfg, pipeline._decorate(cfg, scene),
+                                        d / f"img-{req.index}-end.png",
+                                        negative_prompt=req.negative_prompt, seed=req.seed)
+    except PipelineError as exc:
+        raise HTTPException(400, str(exc))
+    info = _scan_assets(d)
+    return {"ok": True, "index": req.index, "endframe": info["endframes"].get(str(req.index))}
 
 
 @app.post("/api/shot/audio")
 async def shot_audio(req: ShotIn):
-    """合成一幕的旁白，并回传实测时长（字幕要按它对齐）。"""
+    """合成一幕的旁白，并回传实测时长（字幕与补帧都要按它对齐）。"""
     d = _session_dir(req.session_id)
     if not d:
         raise HTTPException(404, "会话不存在或已过期")
@@ -622,10 +839,9 @@ async def shot_audio(req: ShotIn):
     if not text:
         raise HTTPException(400, "这一幕还没有旁白文案")
 
-    cfg = PipelineConfig(topic="", tone="warm", api_key=key,
-                         tts_model=req.model or pipeline.TTS_MODEL,
-                         voice=req.voice or pipeline.TTS_VOICE)
-    scene = pipeline.Scene(index=req.index, narration=text[:300], image_prompt="x", motion_prompt="x")
+    cfg = _shot_cfg(key, req)
+    scene = pipeline.Scene(index=req.index, narration=text[:300], image_prompt="x",
+                           motion_prompt="x", voice=req.voice, speed=req.speed)
     try:
         async with httpx.AsyncClient(timeout=pipeline.HTTP_TIMEOUT) as client:
             await pipeline.gen_audio(client, cfg, [scene], d, _noop)
@@ -634,62 +850,123 @@ async def shot_audio(req: ShotIn):
     if not (d / f"audio-{req.index}.mp3").is_file():
         raise HTTPException(502, "配音接口返回成功，但没有拿到音频文件")
 
-    meta = _load_meta(d)
-    meta.setdefault("audio", {})[str(req.index)] = round(scene.duration, 3)
-    _save_meta(d, meta)
+    _remember(d, req.index, audio={str(req.index): round(scene.duration, 3)})
     info = _scan_assets(d)
     return {"ok": True, "index": req.index, "duration": round(scene.duration, 3),
             "audio": info["audios"].get(str(req.index))}
 
 
+def _build_scene(d: Path, req: ShotIn) -> pipeline.Scene:
+    meta = _load_meta(d)
+    img = d / f"img-{req.index}.png"
+    if not img.is_file():
+        raise HTTPException(409, "请先生成这一幕的画面，再用它当首帧")
+    end = None
+    if req.end_image:
+        cand = d / Path(req.end_image).name
+        if cand.is_file():
+            end = cand
+    elif (d / f"img-{req.index}-end.png").is_file():
+        end = d / f"img-{req.index}-end.png"
+    dur = float(req.duration or meta.get("audio", {}).get(str(req.index)) or 5)
+    return pipeline.Scene(
+        index=req.index, narration="", image_prompt="", motion_prompt=req.prompt,
+        duration=max(1.0, min(12.0, dur)), image_path=img, end_image=end,
+        negative_prompt=req.negative_prompt, seed=req.seed,
+        camera=req.camera, motion=req.motion,
+    )
+
+
 @app.post("/api/shot/video")
 async def shot_video(req: ShotIn):
-    """以本幕画面为首帧生成镜头。1~3 分钟，走异步任务 + 轮询。"""
+    """以本幕画面为首帧生成镜头。走异步任务 + 批量轮询。"""
     d = _session_dir(req.session_id)
     if not d:
         raise HTTPException(404, "会话不存在或已过期")
     key = _need_key(req.api_key)
-    img = d / f"img-{req.index}.png"
-    if not img.is_file():
-        raise HTTPException(409, "请先生成这一幕的画面，再用它当首帧")
-
-    motion = (req.prompt or "").strip()[:600] or "slow cinematic push in, subtle natural motion, consistent lighting"
-    cfg = PipelineConfig(topic="", ratio=req.ratio, style=req.style, api_key=key,
-                         video_model=req.model or pipeline.VIDEO_MODEL)
-    scene = pipeline.Scene(index=req.index, narration="", image_prompt="", motion_prompt=motion, image_path=img)
+    scene = _build_scene(d, req)
+    cfg = _shot_cfg(key, req, video_model=req.model or pipeline.VIDEO_MODEL)
     job_id = uuid.uuid4().hex[:10]
-    JOBS[job_id] = {"status": "running", "message": "已提交，等待厂商排队…", "index": req.index,
+    JOBS[job_id] = {"status": "queued", "message": "已提交，等待并发位…", "index": req.index,
                     "session_id": req.session_id, "created_at": int(time.time()),
-                    "url": None, "error": None, "duration": None}
-    asyncio.create_task(_run_video_job(job_id, d, cfg, scene))
-    return {"job_id": job_id, "status": "running", "index": req.index}
+                    "url": None, "error": None, "duration": None, "kind": "video"}
+    asyncio.create_task(_run_video_job(job_id, d, cfg, scene, "video"))
+    return {"job_id": job_id, "status": "queued", "index": req.index}
 
 
-async def _run_video_job(job_id: str, d: Path, cfg: PipelineConfig, scene: "pipeline.Scene") -> None:
-    job = JOBS[job_id]
-    ff = pipeline.resolve_ffmpeg()
-
-    def cb(stage: str, message: str) -> None:
-        job["message"] = message
-
+@app.post("/api/shot/extend")
+async def shot_extend(req: ShotIn):
+    """视频延长：抽上一段的末帧当首帧，再续一段，接在同一幕后面。"""
+    d = _session_dir(req.session_id)
+    if not d:
+        raise HTTPException(404, "会话不存在或已过期")
+    key = _need_key(req.api_key)
+    parts = _shot_parts(d, req.index)
+    if not parts:
+        raise HTTPException(409, "这一幕还没有镜头，先出片再延长")
+    tail = d / f"img-{req.index}-tail.png"
     try:
-        async with httpx.AsyncClient(timeout=pipeline.HTTP_TIMEOUT) as client:
-            await pipeline.gen_videos(client, cfg, [scene], d, cb, ff)
+        media.last_frame(parts[-1], tail)
+    except media.MediaError as exc:
+        raise HTTPException(500, str(exc))
+    scene = pipeline.Scene(index=req.index, narration="", image_prompt="", motion_prompt=req.prompt,
+                           duration=max(1.0, min(12.0, float(req.duration or 5))),
+                           image_path=tail, negative_prompt=req.negative_prompt, seed=req.seed,
+                           camera=req.camera, motion=req.motion)
+    cfg = _shot_cfg(key, req, video_model=req.model or pipeline.VIDEO_MODEL)
+    job_id = uuid.uuid4().hex[:10]
+    JOBS[job_id] = {"status": "queued", "message": "已提交，等待并发位…", "index": req.index,
+                    "session_id": req.session_id, "created_at": int(time.time()),
+                    "url": None, "error": None, "duration": None, "kind": "extend",
+                    "part": len(parts) + 1}
+    asyncio.create_task(_run_video_job(job_id, d, cfg, scene, "extend"))
+    return {"job_id": job_id, "status": "queued", "index": req.index, "part": len(parts) + 1}
+
+
+async def _run_video_job(job_id: str, d: Path, cfg: PipelineConfig, scene: pipeline.Scene,
+                         kind: str) -> None:
+    job = JOBS[job_id]
+    try:
+        async with VIDEO_GATE:
+            job.update(status="running", message="厂商排队中…")
+            async with httpx.AsyncClient(timeout=pipeline.HTTP_TIMEOUT) as client:
+                prompt = pipeline.camera_hint(scene.camera, scene.motion, scene.motion_prompt or
+                                              "slow cinematic camera move, subtle natural motion, consistent lighting")
+                rid = await pipeline.submit_video(client, cfg, scene, prompt)
+                job["message"] = "已提交，等待厂商出片…"
+                remote = await pipeline.poll_video(client, cfg.api_key, rid, scene.index,
+                                                   lambda s, m: job.update(message=m), 0, 1)
+                job["message"] = "正在下载成片…"
+                if kind == "extend":
+                    parts = _shot_parts(d, scene.index)
+                    dest = d / f"video-{scene.index}-p{len(parts) + 1}.mp4"
+                    await pipeline.download_video(client, cfg, scene, remote, dest)
+                else:
+                    dest = d / f"video-{scene.index}.mp4"
+                    for old in d.glob(f"video-{scene.index}-p*.mp4"):
+                        old.unlink(missing_ok=True)
+                    await pipeline.download_video(client, cfg, scene, remote, dest)
+
+        parts = _shot_parts(d, scene.index)
+        # 一幕可能有多段（延长），对外只报一个总长，前端时间轴与估算才对得上
+        total = round(sum(media.duration_of(p, 0) for p in parts), 3) or round(scene.duration, 3)
+        _remember(d, scene.index,
+                  video={str(scene.index): total},
+                  parts={str(scene.index): [p.name for p in parts]},
+                  video_ts=int(time.time()))
         meta = _load_meta(d)
-        meta.setdefault("video", {})[str(scene.index)] = round(scene.duration, 3)
-        _save_meta(d, meta)
-        job.update(status="completed", message="镜头已生成",
-                   url=f"/api/asset/{d.name}/video-{scene.index}.mp4",
-                   duration=round(scene.duration, 3))
-        logger.info("镜头任务 %s 完成（第 %s 幕）", job_id, scene.index)
+        job.update(status="completed", message=("镜头已延长" if kind == "extend" else "镜头已生成"),
+                   url=_video_url(d.name, meta, parts), duration=total,
+                   parts=len(parts))
+        logger.info("镜头任务 %s 完成（第 %s 幕，%s 段）", job_id, scene.index, len(parts))
     except PipelineError as exc:
         job.update(status="failed", error=str(exc), message="镜头生成失败")
         logger.warning("镜头任务 %s 失败：%s", job_id, exc)
     except asyncio.CancelledError:
         job.update(status="cancelled", message="已取消")
         raise
-    except Exception:
-        job.update(status="failed", error="镜头生成出现未知错误", message="镜头生成失败")
+    except Exception as exc:  # noqa: BLE001
+        job.update(status="failed", error=f"镜头生成出现未知错误：{exc}", message="镜头生成失败")
         logger.exception("镜头任务 %s 未预期异常", job_id)
 
 
@@ -699,6 +976,19 @@ async def job_status(job_id: str):
     if not job:
         raise HTTPException(404, "任务不存在或已过期")
     return {"job_id": job_id, **job}
+
+
+@app.get("/api/jobs")
+async def jobs_batch(ids: str = ""):
+    """批量查询：一屏三个镜头同时跑时，前端只发一个请求。"""
+    out = {}
+    for jid in [x.strip() for x in ids.split(",") if x.strip()][:12]:
+        job = JOBS.get(jid)
+        if job:
+            out[jid] = job
+        else:
+            out[jid] = {"status": "failed", "error": "任务不存在或已过期", "message": "任务不存在"}
+    return {"jobs": out}
 
 
 @app.post("/api/shot/pick")
@@ -711,11 +1001,40 @@ async def shot_pick(req: PickIn):
     if not src.is_file():
         raise HTTPException(404, "该候选不存在")
     shutil.copy2(src, d / f"img-{req.index}.png")
-    meta = _load_meta(d)
-    meta.setdefault("picked", {})[str(req.index)] = req.k
-    _save_meta(d, meta)
+    _remember(d, req.index, picked={str(req.index): req.k}, video_ts=int(time.time()))
     info = _scan_assets(d)
     return {"ok": True, "index": req.index, "image": info["images"].get(str(req.index))}
+
+
+@app.post("/api/shot/order")
+async def shot_order(req: OrderIn):
+    d = _session_dir(req.session_id)
+    if not d:
+        raise HTTPException(404, "会话不存在或已过期")
+    order = [int(x) for x in req.order][:24]
+    _remember(d, 0, order=order)
+    return {"ok": True, "order": order}
+
+
+@app.post("/api/upload/{sid}")
+async def upload(sid: str, file: UploadFile = File(...), kind: str = "ref"):
+    """上传参考图 / BGM。kind=ref|bgm。"""
+    d = _session_dir(sid)
+    if not d:
+        raise HTTPException(404, "会话不存在或已过期")
+    data = await file.read()
+    if len(data) > 12 * 1024 * 1024:
+        raise HTTPException(400, "文件太大（上限 12MB）")
+    if kind == "bgm":
+        dest = d / "bgm.mp3"
+    else:
+        dest = d / "ref.png"
+    dest.write_bytes(data)
+    if kind == "bgm":
+        _remember(d, 0, bgm=dest.name)
+    info = _scan_assets(d)
+    return {"ok": True, "kind": kind,
+            "file": info["bgm"] if kind == "bgm" else info["refs"].get("main")}
 
 
 @app.post("/api/compose")
@@ -725,35 +1044,71 @@ async def compose_session(req: ComposeIn):
     if not d:
         raise HTTPException(404, "会话不存在或已过期")
     meta = _load_meta(d)
+    order = meta.get("order") or []
+    by_idx = {int(s.index or i + 1): s for i, s in enumerate(req.scenes)}
+    seq = [i for i in order if i in by_idx] + [i for i in by_idx if i not in order]
+    if not seq:
+        seq = sorted(by_idx)
 
-    scenes: list = []
+    clips: list[media.Clip] = []
     missing: list[int] = []
-    for i, s in enumerate(req.scenes):
-        idx = s.index or i + 1
-        video = d / f"video-{idx}.mp4"
-        if not video.is_file():
+    for idx in seq:
+        parts = _shot_parts(d, idx)
+        if not parts:
             missing.append(idx)
             continue
-        dur = float(meta.get("video", {}).get(str(idx)) or meta.get("audio", {}).get(str(idx))
-                    or s.duration_seconds or 5)
+        s = by_idx.get(idx)
         audio = d / f"audio-{idx}.mp3"
-        scenes.append(pipeline.Scene(
-            index=len(scenes) + 1, narration=s.narration, image_prompt="", motion_prompt="",
-            duration=max(1.0, dur), audio_path=audio if audio.is_file() else None, video_path=video,
-        ))
+        for n, p in enumerate(parts):
+            clips.append(media.Clip(
+                video=p,
+                audio=(audio if (n == 0 and audio.is_file()) else None),
+                narration=((s.narration if s else "") if n == len(parts) - 1 else ""),
+                duration=5.0, index=idx,
+            ))
     if missing:
         raise HTTPException(409, "第 " + "、".join(str(x) for x in missing) + " 幕还没有镜头，请先生成")
-    if not scenes:
+    if not clips:
         raise HTTPException(400, "没有可合成的镜头")
 
+    bgm = None
+    if req.bgm:
+        cand = d / Path(req.bgm).name
+        if cand.is_file():
+            bgm = cand
+    elif (d / "bgm.mp3").is_file():
+        bgm = d / "bgm.mp3"
+
     cfg = PipelineConfig(topic="", ratio=req.ratio, subtitle=req.subtitle, tone=req.tone,
-                         api_key=normalize_api_key(req.api_key))
+                         api_key=normalize_api_key(req.api_key), resolution=req.resolution)
     try:
-        out = await pipeline.compose(cfg, scenes, d, _noop, pipeline.resolve_ffmpeg(), FONT)
-    except PipelineError as exc:
+        out = await asyncio.to_thread(
+            media.compose, clips,
+            media.ComposeOptions(
+                ratio=req.ratio, resolution=req.resolution, subtitle=req.subtitle,
+                subtitle_pos=req.subtitle_pos, subtitle_size=req.subtitle_size,
+                label=req.label, transition=req.transition, fit_audio=req.fit_audio,
+                bgm=bgm, bgm_volume=req.bgm_volume, crf=req.crf, clean_export=req.clean_export,
+            ), d, FONT)
+    except media.MediaError as exc:
         raise HTTPException(500, str(exc))
-    return {"ok": True, "url": f"/api/asset/{d.name}/{out.name}",
-            "duration": round(sum(x.duration for x in scenes), 2), "scenes": len(scenes)}
+
+    _remember(d, 0, final_meta={
+        "mode": out["mode"], "note": out["note"], "duration": out["duration"],
+        "size": out["size"], "width": out["width"], "height": out["height"],
+        "ts": int(time.time()), "clean": bool(out.get("clean")),
+    })
+    return {"ok": True, "url": f"/api/asset/{d.name}/{Path(out['path']).name}",
+            "clean_url": (f"/api/asset/{d.name}/{Path(out['clean']).name}" if out.get("clean") else None),
+            "srt_url": f"/api/asset/{d.name}/subs.srt",
+            "duration": out["duration"], "mode": out["mode"], "note": out["note"],
+            "size": out["size"], "size_text": _size_text(out["size"]),
+            "scenes": len(seq), "clips": len(clips)}
+
+
+def _size_text(n: int) -> str:
+    n = int(n or 0)
+    return f"{n / 1048576:.1f} MB" if n >= 1048576 else f"{max(1, round(n / 1024))} KB"
 
 
 @app.get("/api/asset/{sid}/{name}")
@@ -766,18 +1121,21 @@ async def asset(sid: str, name: str):
     p = (d / name).resolve()
     if d.resolve() not in p.parents or not p.is_file():
         raise HTTPException(404, "文件不存在")
-    mime = {".png": "image/png", ".jpg": "image/jpeg", ".mp3": "audio/mpeg", ".mp4": "video/mp4"}.get(
+    mime = {".png": "image/png", ".jpg": "image/jpeg", ".mp3": "audio/mpeg",
+            ".mp4": "video/mp4", ".srt": "text/plain; charset=utf-8"}.get(
         p.suffix.lower(), "application/octet-stream")
-    headers = {"Cache-Control": "no-store"} if p.suffix.lower() == ".png" else {
-        "Accept-Ranges": "bytes", "Cache-Control": "private, max-age=60"}
+    if p.suffix.lower() == ".png":
+        headers = {"Cache-Control": "no-store"}
+    elif p.suffix.lower() == ".srt":
+        headers = {"Cache-Control": "no-store", "Content-Disposition": f'attachment; filename="{name}"'}
+    else:
+        headers = {"Accept-Ranges": "bytes", "Cache-Control": "private, max-age=600"}
     return FileResponse(p, media_type=mime, headers=headers)
-
 
 
 # 静态资源与首页：放在最后，避免覆盖 API 路由
 app.mount("/assets", StaticFiles(directory=str(STATIC / "assets")), name="assets")
 
-# 首页必须不缓存：否则部署后浏览器还拿着旧 HTML，引用的还是旧 app.js
 NO_STORE = {"Cache-Control": "no-store, must-revalidate", "Pragma": "no-cache"}
 
 
@@ -798,4 +1156,5 @@ async def index():
 
 @app.on_event("startup")
 async def startup():
-    logger.info("服务启动，工作目录 %s，字体 %s", WORK_ROOT, FONT)
+    logger.info("服务启动，工作目录 %s，字体 %s，ffmpeg %s",
+                WORK_ROOT, FONT, media.FFMPEG)
