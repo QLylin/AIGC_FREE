@@ -96,6 +96,44 @@ PLANS: dict[str, dict] = {}
 SESSIONS: dict[str, dict] = {}
 JOBS: dict[str, dict] = {}
 LOCK = asyncio.Lock()
+
+
+# ---------------------------------------------------------------- 任务状态落盘
+# 只放内存的话，服务一重启前端就会拿到「任务不存在」；落盘后能明确告知「被重启中断」
+JOBS_FILE = WORK_ROOT / ".jobs.json"
+JOB_KEYS = ("status", "message", "index", "kind", "url", "error", "duration", "part",
+            "parts", "engine", "model", "session_id", "created_at")
+
+
+def _persist_jobs() -> None:
+    try:
+        WORK_ROOT.mkdir(parents=True, exist_ok=True)
+        items = sorted(JOBS.items(), key=lambda kv: kv[1].get("created_at") or 0)[-400:]
+        tmp = JOBS_FILE.with_name(".jobs.tmp")
+        tmp.write_text(json.dumps({k: {f: v.get(f) for f in JOB_KEYS} for k, v in items},
+                                  ensure_ascii=False), encoding="utf-8")
+        tmp.replace(JOBS_FILE)
+    except Exception:  # noqa: BLE001
+        logger.warning("任务状态落盘失败", exc_info=True)
+
+
+def _load_jobs() -> None:
+    if not JOBS_FILE.is_file():
+        return
+    try:
+        data = json.loads(JOBS_FILE.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return
+    for jid, job in (data or {}).items():
+        if not isinstance(job, dict):
+            continue
+        if job.get("status") in ("queued", "running"):
+            job.update(status="lost", message="服务已重启，任务已中断，请重跑这一幕",
+                       error="服务重启导致任务中断")
+        JOBS[jid] = job
+
+
+_load_jobs()
 # 厂商排队有限，服务端统一闸门，避免一屏 6 个镜头同时把并发打满
 VIDEO_GATE = asyncio.Semaphore(max(1, int(os.environ.get("CC_VIDEO_SERVER", "2"))))
 
@@ -379,6 +417,7 @@ async def get_plan(plan_id: str):
         "error": state["error"],
         "fallback": state.get("fallback", False),
         "degraded": state.get("degraded", False),
+        "elapsed": max(0, int(time.time()) - int(state.get("created_at") or time.time())),
     }
 
 
@@ -914,6 +953,7 @@ async def shot_video(req: ShotIn):
                     "url": None, "error": None, "duration": None, "kind": "video",
                     "engine": pipeline.engine_of(cfg, "video"), "model": cfg.video_model}
     asyncio.create_task(_run_video_job(job_id, d, cfg, scene, "video"))
+    _persist_jobs()
     return {"job_id": job_id, "status": "queued", "index": req.index,
             "engine": pipeline.engine_of(cfg, "video"), "model": cfg.video_model}
 
@@ -944,6 +984,7 @@ async def shot_extend(req: ShotIn):
                     "url": None, "error": None, "duration": None, "kind": "extend",
                     "part": len(parts) + 1}
     asyncio.create_task(_run_video_job(job_id, d, cfg, scene, "extend"))
+    _persist_jobs()
     return {"job_id": job_id, "status": "queued", "index": req.index, "part": len(parts) + 1}
 
 
@@ -998,13 +1039,17 @@ async def _run_video_job(job_id: str, d: Path, cfg: PipelineConfig, scene: pipel
     except Exception as exc:  # noqa: BLE001
         job.update(status="failed", error=f"镜头生成出现未知错误：{exc}", message="镜头生成失败")
         logger.exception("镜头任务 %s 未预期异常", job_id)
+    finally:
+        _persist_jobs()
 
 
 @app.get("/api/job/{job_id}")
 async def job_status(job_id: str):
     job = JOBS.get(job_id)
     if not job:
-        raise HTTPException(404, "任务不存在或已过期")
+        return {"job_id": job_id, "status": "lost",
+                "message": "任务已随服务重启中断，请重跑这一幕",
+                "error": "服务重启导致任务中断"}
     return {"job_id": job_id, **job}
 
 
@@ -1017,7 +1062,9 @@ async def jobs_batch(ids: str = ""):
         if job:
             out[jid] = job
         else:
-            out[jid] = {"status": "failed", "error": "任务不存在或已过期", "message": "任务不存在"}
+            out[jid] = {"status": "lost",
+                        "message": "任务已随服务重启中断，请重跑这一幕",
+                        "error": "服务重启导致任务中断"}
     return {"jobs": out}
 
 

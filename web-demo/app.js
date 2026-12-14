@@ -55,7 +55,7 @@
     topic: '', brief: '',
     plan: null, planId: null, planStatus: 'idle', steps: [], activeRole: '',
     fallback: false,
-    taskId: null, taskStatus: 'idle', timer: null, planTimer: null,
+    taskId: null, taskStatus: 'idle', timer: null, planTimer: null, planT0: 0,
     backendOk: null,
     cloudProjectId: null, cloudProjectPromise: null,  // 当前登录用户的云端项目
     roles: { director: true, screenwriter: true, storyboard: true, casting: true, audio: true },
@@ -382,10 +382,11 @@
     const meta = ROLE_META[entry.role] || { name: entry.role, tag: 'AGENT', avatar: 'A' };
     const rerun = S.planStatus !== 'running' && S.settings.base && S.settings.model
       ? '<button class="mini" data-rerun="' + entry.role + '">重跑</button>' : '';
+    const cost = entry.elapsed ? '<span class="agent-cost">' + Math.round(entry.elapsed) + 's</span>' : '';
     return '<div class="msg bot"><div class="avatar">' + meta.avatar + '</div><div class="bubble">' +
       '<div class="agent-card"><div class="agent-head">' +
       '<span class="agent-tag">' + meta.tag + '</span>' +
-      '<span class="agent-title">' + esc(entry.title) + '</span>' + rerun +
+      '<span class="agent-title">' + esc(entry.title) + '</span>' + cost + rerun +
       '</div><div class="agent-body">' + esc(entry.text) + '</div></div></div></div>';
   }
 
@@ -799,7 +800,8 @@
     if (S.planStatus === 'running') {
       const meta = ROLE_META[S.activeRole] || {};
       html += '<div class="msg bot"><div class="avatar">✦</div><div class="bubble"><div class="thinking">' +
-        '<span class="dots"><i></i><i></i><i></i></span>' + esc(meta.name || '团队') + ' 正在工作…</div></div></div>';
+        '<span class="dots"><i></i><i></i><i></i></span>' + esc(meta.name || '团队') + ' 正在工作…' +
+        '<span id="planSpin"></span></div></div></div>';
     }
     (S.steps || []).forEach((e) => { html += agentCard(e); });
     if (S.plan) html += productionBoard();
@@ -1291,8 +1293,12 @@
               setCell(it.idx, 'video', 'ok', '已就绪');
               results[it.idx] = true;
             } else {
-              setCell(it.idx, 'video', 'err', '失败');
-              logLine('第 ' + it.idx + ' 幕失败：' + (job.error || '未知原因'), 'err');
+              const lost = job.status === 'lost' || /重启/.test(job.error || '');
+              setCell(it.idx, 'video', 'err', lost ? '已中断' : '失败');
+              logLine('第 ' + it.idx + ' 幕' + (lost ? '因服务重启中断' : '失败') + '：' +
+                      (job.error || '未知原因') +
+                      (lost ? '（已出好的素材仍在会话里，重跑这一幕即可）' : ''),
+                      lost ? 'warn' : 'err');
               results[it.idx] = false;
             }
           });
@@ -1517,6 +1523,7 @@
     stopTimers();
     S.topic = S.brief.trim();
     S.plan = null; S.planId = null; S.planStatus = 'running'; S.steps = [];
+    S.planT0 = Date.now();
     S.activeRole = 'director'; S.stepCount = -1;
     S.taskId = null; S.taskStatus = 'idle'; S.fallback = false;
     S.sessionId = null; S.cloudProjectId = null; S.cloudProjectPromise = null;
@@ -1587,9 +1594,19 @@
         if (S.steps.length !== S.stepCount) {
           S.stepCount = S.steps.length;
           renderThread(true);
+        }
+        // 让「慢」看得见：显示累计耗时，避免被误判为卡死
+        const local = Math.max(0, Math.round((Date.now() - (S.planT0 || Date.now())) / 1000));
+        const sec = Number.isFinite(d.elapsed) ? Math.max(local, d.elapsed) : local;
+        const meta = ROLE_META[S.activeRole];
+        const who = meta ? meta.name : '创作团队';
+        $('barStage').textContent = who + ' 正在工作 · 已 ' + sec + ' 秒';
+        const spin = $('planSpin');
+        if (spin) spin.textContent = sec ? ' 已 ' + sec + 's' : '';
+        if (sec >= 60) {
+          $('mainSub').textContent = '模型推理较慢（已 ' + sec + ' 秒）：单个角色最长 150 秒，超时会自动降级为内置模板';
         } else {
-          const meta = ROLE_META[S.activeRole];
-          $('barStage').textContent = meta ? meta.name + ' 正在工作' : '策划中';
+          $('mainSub').textContent = '团队正在接力策划…';
         }
         renderRoles();
       } catch (_) { /* 继续 */ }

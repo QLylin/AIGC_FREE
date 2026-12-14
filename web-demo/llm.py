@@ -102,6 +102,17 @@ def err_detail(resp: httpx.Response) -> str:
     return str(j)[:300]
 
 
+def _extra_body(cfg: "LLMConfig") -> dict:
+    """Qwen3 系默认开「思考模式」，一次策划要几十秒甚至超时；支持的端点上直接关掉。"""
+    model = (cfg.model or "").lower()
+    base = (cfg.base_url or "").lower()
+    if "qwen3" not in model:
+        return {}
+    if any(h in base for h in ("siliconflow", "dashscope", "aliyuncs")):
+        return {"enable_thinking": False}
+    return {}
+
+
 async def chat(
     cfg: LLMConfig,
     messages: list[dict],
@@ -122,11 +133,18 @@ async def chat(
     }
     url = cfg.base_url + "/chat/completions"
     headers = {"Authorization": f"Bearer {cfg.api_key}", "Content-Type": "application/json"}
+    extra = _extra_body(cfg)
+    if extra:
+        payload = {**payload, **extra}
 
     owns = client is None
     client = client or httpx.AsyncClient(timeout=cfg.timeout)
     try:
         resp = await client.post(url, json=payload, headers=headers, timeout=cfg.timeout)
+        # 端点不认 enable_thinking 时退回原始 payload，不因优化参数把请求搞挂
+        if extra and resp.status_code == 400 and "enable_thinking" in (resp.text or ""):
+            payload = {k: v for k, v in payload.items() if k not in extra}
+            resp = await client.post(url, json=payload, headers=headers, timeout=cfg.timeout)
     except httpx.TimeoutException:
         raise LLMError(f"模型服务响应超时（>{int(cfg.timeout)}s），请稍后重试或换更快的模型")
     except httpx.HTTPError as exc:
@@ -186,13 +204,47 @@ def _close_json(text: str) -> str:
     return out
 
 
+LIST_KEYS = ("scenes", "shots", "items", "variants", "data")
+
+
+def _shape(obj, depth: int = 0) -> dict | None:
+    """把模型五花八门的顶层结构收敛成 {"scenes": [...]} 或对象本身。
+
+    实测 Qwen3 会给出 [ {...} ]、[ {"scenes":[...]} ]、{"data":{"scenes":[...]}}
+    这几种形态，若不拆开就会把「1 幕空镜头」当成正确结果。
+    """
+    if depth > 4:
+        return None
+    if isinstance(obj, dict):
+        if any(isinstance(obj.get(k), list) for k in LIST_KEYS):
+            return obj
+        dicts = [v for v in obj.values() if isinstance(v, dict)]
+        if len(obj) == 1 and dicts:
+            inner = _shape(dicts[0], depth + 1)
+            if inner is not None:
+                return inner
+        lists = [v for v in obj.values() if isinstance(v, list)]
+        if len(obj) == 1 and lists:
+            return _shape(lists[0], depth + 1)
+        return obj
+    if isinstance(obj, list):
+        if not obj or not all(isinstance(x, dict) for x in obj):
+            return None
+        if len(obj) == 1:
+            inner = _shape(obj[0], depth + 1)
+            if inner is not None and any(k in inner for k in LIST_KEYS):
+                return inner
+        return {"scenes": obj}
+    return None
+
+
 def extract_json(text: str) -> dict:
-    """从模型输出里抽取 JSON 对象，容忍代码块、前后废话、尾随逗号与截断。"""
+    """从模型输出里抽取 JSON 对象，容忍代码块、前后废话、尾随逗号、截断与多余包装。"""
     raw = (text or "").strip()
     raw = re.sub(r"^```(?:json)?\s*", "", raw)
     raw = re.sub(r"\s*```$", "", raw)
     candidates = [raw]
-    m = re.search(r"\{[\s\S]*", raw)  # 不再要求结尾有 }，兼容截断输出
+    m = re.search(r"[\{\[][\s\S]*", raw)  # 不再要求结尾闭合，兼容截断输出
     if m:
         candidates.append(m.group(0))
     for cand in candidates:
@@ -201,10 +253,11 @@ def extract_json(text: str) -> dict:
         for attempt in variants:
             try:
                 obj = json.loads(attempt)
-                if isinstance(obj, dict):
-                    return obj
             except Exception:
                 continue
+            shaped = _shape(obj)
+            if shaped is not None:
+                return shaped
     raise LLMError("模型输出无法解析为 JSON")
 
 
@@ -222,4 +275,24 @@ async def chat_json(
         [{"role": "system", "content": system}, {"role": "user", "content": user}],
         client=client, temperature=temperature, max_tokens=max_tokens,
     )
-    return extract_json(text)
+    try:
+        return extract_json(text)
+    except LLMError as first:
+        # 少数模型会漏掉外层对象或夹带解释，给一次修复机会，别让整条链路降级
+        try:
+            fixed = await chat(
+                cfg,
+                [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                    {"role": "assistant", "content": text[:6000]},
+                    {"role": "user", "content":
+                        "上面的输出不是合法 JSON。请只输出一个 JSON 对象："
+                        "顶层必须是 {…}，需要列表时用 {\"scenes\": [...]} 包裹；"
+                        "不要数组、不要解释、不要代码块。"},
+                ],
+                client=client, temperature=0.2, max_tokens=max_tokens,
+            )
+            return extract_json(fixed)
+        except LLMError:
+            raise first

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import Callable
 
 import httpx
@@ -204,6 +205,26 @@ def _normalize_scene(index: int, src: dict, narration: str = "") -> dict:
     }
 
 
+def _pad_scenes(plan: dict, scenes: list, want: int) -> list:
+    """模型少给分镜时，用编剧旁白 + 通用英文提示词补齐到目标幕数。"""
+    src = (plan.get("screenwriter") or {}).get("scenes") or []
+    tone = (plan.get("director") or {}).get("visual_tone") or "cinematic, warm light"
+    out = list(scenes)
+    for i in range(len(out), want):
+        narration = src[i]["narration"] if i < len(src) else ""
+        out.append(_normalize_scene(i + 1, {
+            "shot": "中景",
+            "camera": "缓慢推近",
+            "image_prompt": (
+                f"cinematic film still, {narration or plan.get('director', {}).get('logline', 'mood shot')}, "
+                f"{tone}, soft natural lighting, 35mm, shallow depth of field"
+            ),
+            "motion_prompt": "slow push in, gentle light shift, quiet ending frame",
+            "duration_seconds": 5,
+        }, narration))
+    return out
+
+
 def merge_role(plan: dict, role: str, out: dict) -> dict:
     """把角色输出合并进 plan，返回用于前端展示的 trace 条目。"""
     n = len(plan.get("scenes") or [])
@@ -251,6 +272,13 @@ def merge_role(plan: dict, role: str, out: dict) -> dict:
             scenes.append(_normalize_scene(i + 1, s, narration))
         if not scenes:
             raise AgentError(role, "分镜结果为空")
+        if not any(s.get("image_prompt") for s in scenes):
+            # 只有空壳镜头（无 prompt）时宁可用模板重来，也不要生成一堆纯色画面
+            raise AgentError(role, "分镜结果缺少 image_prompt")
+        # 模型少给幕数时，用内置模板补齐，保证幕数符合用户设定
+        want = len((plan.get("screenwriter") or {}).get("scenes") or [])
+        if want and len(scenes) < want:
+            scenes = _pad_scenes(plan, scenes, want)
         plan["scenes"] = scenes
         lines = "\n".join(
             f"{s['index']}. [{s['shot']}·{s['camera']}] {s['image_prompt'][:90]}…"
@@ -313,6 +341,18 @@ def trace_title(role: str) -> str:
     }.get(role, role)
 
 
+# 单个角色的硬上限：httpx 超时是 120s，这里再兜一层，避免「看起来卡死」
+ROLE_DEADLINE = 170.0
+
+
+async def _with_deadline(coro, role: str):
+    """给单个角色加硬超时，超时抛 AgentError 让上层降级，而不是无限等。"""
+    try:
+        return await asyncio.wait_for(coro, timeout=ROLE_DEADLINE)
+    except asyncio.TimeoutError:
+        raise AgentError(role, f"{trace_title(role)} 超过 {int(ROLE_DEADLINE)} 秒未完成，已自动跳过")
+
+
 def init_plan(ctx: dict) -> dict:
     return {
         "topic": ctx.get("topic", ""),
@@ -337,10 +377,12 @@ async def build_plan(ctx: dict, cfg: LLMConfig | None, roles: list[str],
             if role not in enabled:
                 continue
             cb(role, f"{trace_title(role)} 正在工作…")
-            out = await run_role(role, ctx, plan, cfg, client)
+            t0 = time.perf_counter()
+            out = await _with_deadline(run_role(role, ctx, plan, cfg, client), role)
             entry = merge_role(plan, role, out)
+            entry["elapsed"] = round(time.perf_counter() - t0, 1)
             plan["trace"].append(entry)
-            cb(role, f"{trace_title(role)} 完成", entry)
+            cb(role, f"{trace_title(role)} 完成（{entry['elapsed']:.0f}s）", entry)
 
         tail = [r for r in ("casting", "audio") if r in enabled]
 
@@ -358,13 +400,17 @@ async def build_plan(ctx: dict, cfg: LLMConfig | None, roles: list[str],
             cb("casting", "抽卡与音频设计并行进行…")
 
             async def one(role: str):
-                out = await run_role(role, ctx, plan, cfg, client)
-                return role, merge_role(plan, role, out)
+                t0 = time.perf_counter()
+                out = await _with_deadline(run_role(role, ctx, plan, cfg, client), role)
+                entry = merge_role(plan, role, out)
+                entry["elapsed"] = round(time.perf_counter() - t0, 1)
+                return role, entry
 
             results = await asyncio.gather(*[one(r) for r in tail])
             for role, entry in results:
                 plan["trace"].append(entry)
-                cb(role, f"{trace_title(role)} 完成", entry)
+                cb(role, f"{trace_title(role)} 完成（{entry['elapsed']:.0f}s）" if entry.get("elapsed")
+                   else f"{trace_title(role)} 完成", entry)
     return plan
 
 

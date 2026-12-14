@@ -213,7 +213,9 @@ a { color: var(--accent); text-decoration: none; }
   background: var(--accent-soft); padding: 2px 7px; border-radius: 5px;
 }
 .agent-title { font-size: 12.5px; font-weight: 600; }
+.agent-cost { margin-left: 6px; font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .agent-head .mini { margin-left: auto; }
+.agent-head .agent-cost + .mini { margin-left: auto; }
 .agent-body { padding: 12px 14px; font-size: 12.5px; color: var(--text-2); white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; }
 .agent-body .kv { display: flex; gap: 8px; margin-bottom: 5px; }
 .agent-body .kv b { color: var(--muted); font-weight: 600; flex: none; min-width: 62px; }
