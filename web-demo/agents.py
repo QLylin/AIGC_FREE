@@ -107,7 +107,7 @@ CASTING_USER = """{ctx}
 {image_lines}
 
 请为每一幕给出 2 个差异明显的候选方案（构图、光线、色调、镜头焦段至少两项不同），只输出 JSON：
-{{"scenes":[{{"index":1,"variants":[{{"label":"A · 冷调雨夜","image_prompt":"english prompt"},{{"label":"B · 暖调霓虹","image_prompt":"english prompt"}}]}}]}}
+{{"scenes":[{{"index":1,"variants":[{{"label":"A · 冷调雨夜","image_prompt":"english prompt"}},{{"label":"B · 暖调霓虹","image_prompt":"english prompt"}}]}}]}}
 每幕 2 个候选，label 用中文短语点明差异，image_prompt 为英文。"""
 
 AUDIO_SYS = "你是声音设计师，只输出 JSON，不要解释。"

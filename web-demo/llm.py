@@ -62,7 +62,7 @@ class LLMConfig:
     model: str
     api_key: str
     temperature: float = 0.6
-    max_tokens: int = 2600
+    max_tokens: int = 4096
     timeout: float = 120.0
 
     def normalized(self) -> "LLMConfig":
@@ -156,17 +156,49 @@ async def chat(
     return str(content)
 
 
+def _close_json(text: str) -> str:
+    """补全被截断的 JSON：补齐未闭合的字符串与括号。"""
+    s = text.rstrip()
+    if not s:
+        return s
+    stack: list[str] = []
+    in_str = False
+    esc = False
+    for ch in s:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+        elif ch in "}]" and stack and stack[-1] == ch:
+            stack.pop()
+    out = s + ('"' if in_str else "")
+    # 若末尾是半截 key/value，先去掉最后一个逗号再闭合
+    out = re.sub(r",\s*$", "", out)
+    out += "".join(reversed(stack))
+    return out
+
+
 def extract_json(text: str) -> dict:
-    """从模型输出里抽取 JSON 对象，容忍代码块包裹、前后废话、尾随逗号。"""
+    """从模型输出里抽取 JSON 对象，容忍代码块、前后废话、尾随逗号与截断。"""
     raw = (text or "").strip()
     raw = re.sub(r"^```(?:json)?\s*", "", raw)
     raw = re.sub(r"\s*```$", "", raw)
     candidates = [raw]
-    m = re.search(r"\{[\s\S]*\}", raw)
+    m = re.search(r"\{[\s\S]*", raw)  # 不再要求结尾有 }，兼容截断输出
     if m:
         candidates.append(m.group(0))
     for cand in candidates:
-        for attempt in (cand, re.sub(r",\s*([}\]])", r"\1", cand)):
+        variants = [cand, re.sub(r",\s*([}\]])", r"\1", cand), _close_json(cand)]
+        variants.append(_close_json(re.sub(r",\s*([}\]])", r"\1", cand)))
+        for attempt in variants:
             try:
                 obj = json.loads(attempt)
                 if isinstance(obj, dict):

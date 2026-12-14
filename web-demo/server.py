@@ -326,11 +326,18 @@ async def _run_plan(plan_id: str, req: PlanRequest, cfg: LLMConfig | None) -> No
         state["error"] = reason
         state["message"] = "模型不可用，已自动改用内置模板"
         logger.warning("方案 %s 模型失败，降级模板：%s", plan_id, reason)
-    except Exception:
-        state["status"] = "failed"
-        state["error"] = "策划过程出现未知错误"
-        state["message"] = "策划失败"
-        logger.exception("方案 %s 未预期异常", plan_id)
+    except Exception as exc:
+        # 任何未预期异常也降级，不让策划整体失败
+        reason = str(exc) or exc.__class__.__name__
+        fallback = agents.fallback_plan(ctx)
+        state["plan"] = fallback
+        state["steps"] = fallback["trace"]
+        state["status"] = "completed"
+        state["fallback"] = True
+        state["degraded"] = True
+        state["error"] = reason
+        state["message"] = "策划模型不可用，已自动改用内置模板"
+        logger.exception("方案 %s 未预期异常，降级模板", plan_id)
 
 
 @app.post("/api/plan")
