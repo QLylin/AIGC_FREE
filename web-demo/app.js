@@ -1503,6 +1503,7 @@
           S.planStatus = 'completed';
           S.plan = d.plan;
           S.stepCount = S.steps.length;
+          if (d.degraded) toast('策划模型不可用，已自动改用内置模板：' + (d.error || '请检查密钥'), true);
           try { await ensureSession(true); await reloadSession(); } catch (_) {}
           await ensureCloudProject();
           renderRoles();

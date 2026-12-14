@@ -314,10 +314,18 @@ async def _run_plan(plan_id: str, req: PlanRequest, cfg: LLMConfig | None) -> No
         state["status"] = "completed"
         state["message"] = "方案已就绪"
     except (LLMError, agents.AgentError) as exc:
-        state["status"] = "failed"
-        state["error"] = str(exc)
-        state["message"] = "策划失败"
-        logger.warning("方案 %s 失败：%s", plan_id, exc)
+        # 模型不可用（密钥失效/欠费/网络/返回格式）时自动降级到内置模板，
+        # 不让整个策划中断；原因原样回传前端提示用户。
+        reason = str(exc)
+        fallback = agents.fallback_plan(ctx)
+        state["plan"] = fallback
+        state["steps"] = fallback["trace"]
+        state["status"] = "completed"
+        state["fallback"] = True
+        state["degraded"] = True
+        state["error"] = reason
+        state["message"] = "模型不可用，已自动改用内置模板"
+        logger.warning("方案 %s 模型失败，降级模板：%s", plan_id, reason)
     except Exception:
         state["status"] = "failed"
         state["error"] = "策划过程出现未知错误"
@@ -335,7 +343,7 @@ async def create_plan(req: PlanRequest):
         PLANS[plan_id] = {
             "status": "running", "message": "正在召集创作团队…", "active_role": "director",
             "steps": [], "plan": None, "error": None, "created_at": int(time.time()),
-            "fallback": cfg is None,
+            "fallback": cfg is None, "degraded": False,
         }
         if len(PLANS) > 60:
             for k in sorted(PLANS, key=lambda x: PLANS[x]["created_at"])[:-60]:
@@ -357,6 +365,7 @@ async def get_plan(plan_id: str):
         "plan": state["plan"],
         "error": state["error"],
         "fallback": state.get("fallback", False),
+        "degraded": state.get("degraded", False),
     }
 
 
