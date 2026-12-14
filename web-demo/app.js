@@ -1729,7 +1729,7 @@
   // ---------------------------------------------------------------- 初始化
   async function boot() {
     loadSettings();
-    const BUILD = '20261217b';
+    const BUILD = '20261217c';
     const bt = $('buildTag');
     if (bt) bt.textContent = 'v' + BUILD;
 

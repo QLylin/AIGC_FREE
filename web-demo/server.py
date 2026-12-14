@@ -1118,6 +1118,7 @@ async def asset(sid: str, name: str):
 
 # 静态资源与首页：放在最后，避免覆盖 API 路由
 app.mount("/assets", StaticFiles(directory=str(STATIC / "assets")), name="assets")
+app.mount("/vendor", StaticFiles(directory=str(STATIC / "vendor")), name="vendor")
 
 NO_STORE = {"Cache-Control": "no-store, must-revalidate", "Pragma": "no-cache"}
 
@@ -1125,6 +1126,11 @@ NO_STORE = {"Cache-Control": "no-store, must-revalidate", "Pragma": "no-cache"}
 @app.get("/app.js")
 async def app_js():
     return FileResponse(STATIC / "app.js", media_type="application/javascript", headers=NO_STORE)
+
+
+@app.get("/cloud.js")
+async def cloud_js():
+    return FileResponse(STATIC / "cloud.js", media_type="application/javascript", headers=NO_STORE)
 
 
 @app.get("/styles.css")
