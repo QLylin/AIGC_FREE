@@ -1352,7 +1352,11 @@
           }
         }
         logLine('镜头：' + items.length + ' 幕已排队（服务端最多同时 2 路）');
-        if (items.length) await pollJobs(items);
+        if (items.length) {
+          const r = await pollJobs(items);
+          const bad = items.filter((it) => r[it.idx] === false);
+          if (bad.length) toast('有 ' + bad.length + ' 幕镜头失败，原因见日志', true);
+        }
       }
 
       // 4. 合成

@@ -464,7 +464,23 @@ async def probe_duration(path: Path, *, fallback: float, ffmpeg: str = "ffmpeg")
 
 
 # ---------------------------------------------------------------- 阶段 4：图生视频
+def video_params(model: str, resolution: str, duration: float) -> tuple[str, int]:
+    """把界面参数映射到厂商真实支持的取值。
+
+    MiniMax-H3：清晰度只接受 480p / 768p，单段时长必须是 4~15 秒整数。
+    其它模型原样透传（不改用户选择）。
+    """
+    low = (model or "").lower()
+    res = (resolution or "720p").strip().lower()
+    dur = int(round(max(1.0, float(duration or 5))))
+    if "minimax" in low:
+        res = "480p" if res in ("480p", "360p", "540p", "sd") else "768p"
+        dur = max(4, min(15, dur))
+    return res, dur
+
+
 def _video_payload(cfg: PipelineConfig, scene: Scene, prompt: str) -> dict:
+    res, dur = video_params(cfg.video_model, cfg.resolution, scene.duration)
     images = []
     if scene.image_path and scene.image_path.is_file():
         images.append({"url": _to_data_uri(scene.image_path), "role": "first_frame"})
@@ -473,8 +489,8 @@ def _video_payload(cfg: PipelineConfig, scene: Scene, prompt: str) -> dict:
     payload = {
         "model": cfg.video_model,
         "prompt": prompt[:1800],
-        "duration": int(round(max(1.0, float(scene.duration or 5)))),
-        "resolution": cfg.resolution,
+        "duration": dur,
+        "resolution": res,
         "ratio": cfg.ratio,
         "images": images,
     }
