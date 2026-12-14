@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>智绘工坊 · AI 视频创作台</title>
 <script async src="https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-analytics@latest/lib/analytics.global.js"></script>
-<link rel="stylesheet" href="./styles.css?v=20261217f" />
+<link rel="stylesheet" href="./styles.css?v=20261217g" />
 </head>
 <body class="auth-locked">
 <div class="auth-gate" id="authGate">
@@ -181,6 +181,7 @@
           <datalist id="ttsModelList"></datalist>
         </label>
         <p class="pnote">每类模型都有主流候选，点输入框下拉即可选；也可手填任意兼容名称。留空自动用默认。不填密钥则自动走「本地免费模型」——不接 API、不花额度，出演示级画质。</p>
+        <p class="pnote" id="vendorHint"></p>
       </section>
 
       <section class="pblock">
@@ -265,8 +266,8 @@
 </div>
 
 <div class="toast hidden" id="toast"></div>
-<script src="./vendor/workbuddy-cloud-sdk.js?v=20261217f"></script>
-<script src="./cloud.js?v=20261217f"></script>
-<script src="./app.js?v=20261217f"></script>
+<script src="./vendor/workbuddy-cloud-sdk.js?v=20261217g"></script>
+<script src="./cloud.js?v=20261217g"></script>
+<script src="./app.js?v=20261217g"></script>
 </body>
 </html>

@@ -496,9 +496,15 @@ async def generate(req: GenerateRequest):
             "status": "running", "stage": "PENDING", "stage_index": 0,
             "message": "任务已提交，排队中…", "progress": 0, "file": None,
             "error_stage": None, "error": None, "created_at": int(time.time()),
+            "engines": {"image": pipeline.engine_of(cfg, "image"),
+                        "video": pipeline.engine_of(cfg, "video"),
+                        "audio": pipeline.engine_of(cfg, "audio")},
+            "models": {"image": cfg.image_model, "video": cfg.video_model,
+                       "audio": cfg.tts_model},
         }
     asyncio.create_task(_run_task(task_id, cfg))
-    return {"task_id": task_id, "status": "running"}
+    return {"task_id": task_id, "status": "running",
+            "engines": TASKS[task_id]["engines"], "models": TASKS[task_id]["models"]}
 
 
 @app.get("/api/task/{task_id}")
@@ -565,6 +571,9 @@ async def config():
         },
         "model_options": pipeline.MODEL_OPTIONS,
         "free_model": pipeline.FREE_MODEL,
+        # 出图通道：真实厂商地址，还是本地调试用的假厂商
+        "vendor_base": pipeline.SF_BASE,
+        "vendor_is_local": ("127.0.0.1" in pipeline.SF_BASE or "localhost" in pipeline.SF_BASE),
         "concurrency": pipeline.CONCURRENCY,
         "limits": {"scenes_max": 8, "topic_max": 300, "duration_max": 10},
         "retention_seconds": RETENTION_SECONDS,
@@ -808,6 +817,7 @@ async def shot_image(req: ShotIn):
 
     info = _scan_assets(d)
     return {"ok": True, "index": req.index,
+            "engine": pipeline.engine_of(cfg, "image"), "model": cfg.image_model,
             "image": info["images"].get(str(req.index)),
             "candidates": info["candidates"].get(str(req.index), []),
             "prompts": prompts}
@@ -834,7 +844,9 @@ async def shot_endframe(req: ShotIn):
     except PipelineError as exc:
         raise HTTPException(400, str(exc))
     info = _scan_assets(d)
-    return {"ok": True, "index": req.index, "endframe": info["endframes"].get(str(req.index))}
+    return {"ok": True, "index": req.index,
+            "engine": pipeline.engine_of(cfg, "image"), "model": cfg.image_model,
+            "endframe": info["endframes"].get(str(req.index))}
 
 
 @app.post("/api/shot/audio")
@@ -862,6 +874,7 @@ async def shot_audio(req: ShotIn):
     _remember(d, req.index, audio={str(req.index): round(scene.duration, 3)})
     info = _scan_assets(d)
     return {"ok": True, "index": req.index, "duration": round(scene.duration, 3),
+            "engine": pipeline.engine_of(cfg, "audio"), "model": cfg.tts_model,
             "audio": info["audios"].get(str(req.index))}
 
 
@@ -898,9 +911,11 @@ async def shot_video(req: ShotIn):
     job_id = uuid.uuid4().hex[:10]
     JOBS[job_id] = {"status": "queued", "message": "已提交，等待并发位…", "index": req.index,
                     "session_id": req.session_id, "created_at": int(time.time()),
-                    "url": None, "error": None, "duration": None, "kind": "video"}
+                    "url": None, "error": None, "duration": None, "kind": "video",
+                    "engine": pipeline.engine_of(cfg, "video"), "model": cfg.video_model}
     asyncio.create_task(_run_video_job(job_id, d, cfg, scene, "video"))
-    return {"job_id": job_id, "status": "queued", "index": req.index}
+    return {"job_id": job_id, "status": "queued", "index": req.index,
+            "engine": pipeline.engine_of(cfg, "video"), "model": cfg.video_model}
 
 
 @app.post("/api/shot/extend")

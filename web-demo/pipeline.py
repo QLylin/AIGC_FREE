@@ -73,6 +73,13 @@ def use_free(key: str, model: str) -> bool:
     """没接 API（无 key）或显式选免费模型时，走本地免费引擎。"""
     return is_free_model(model) or not (key or "").strip()
 
+
+def engine_of(cfg: "PipelineConfig", kind: str = "image") -> str:
+    """这一路实际会走哪个引擎：free（本地免费）/ vendor（真实模型）。"""
+    model = {"image": cfg.image_model, "video": cfg.video_model,
+             "audio": cfg.tts_model}.get(kind) or cfg.image_model
+    return "free" if use_free(cfg.api_key, model) else "vendor"
+
 VIDEO_TIMEOUT = float(os.environ.get("VIDEO_TIMEOUT", "900"))
 VIDEO_POLL_INTERVAL = float(os.environ.get("VIDEO_POLL", "5"))
 HTTP_TIMEOUT = 180.0

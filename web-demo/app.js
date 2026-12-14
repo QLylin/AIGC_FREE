@@ -327,8 +327,21 @@
     $('llmPill').textContent = llmReady ? '已配置' : '内置模板';
     $('llmPill').className = 'pill' + (llmReady ? ' ok' : '');
 
-    $('mediaPill').textContent = s.mediaKey ? '已配置' : '免费模式';
-    $('mediaPill').className = 'pill' + (s.mediaKey ? ' ok' : ' warn');
+    const keyEff = mediaKey();
+    const reused = !s.mediaKey && Boolean(s.llmKey);
+    $('mediaPill').textContent = !keyEff ? '免费模式' : (reused ? '复用策划密钥' : '已配置');
+    $('mediaPill').className = 'pill' + (keyEff ? ' ok' : ' warn');
+
+    const vh = $('vendorHint');
+    if (vh) {
+      if (S.config && S.config.vendor_is_local) {
+        vh.textContent = '⚠ 当前出图通道指向本地调试假厂商（' + S.config.vendor_base + '），产出的是占位图；改回官方地址才是真实模型。';
+      } else if (S.config && S.config.vendor_base) {
+        vh.textContent = '出图通道：' + S.config.vendor_base + '（真实厂商）';
+      } else {
+        vh.textContent = '';
+      }
+    }
 
     $('modelStatus').textContent = llmReady
       ? ((S.config.presets || []).find((p) => p.key === s.preset) || {}).label + ' · ' + s.model
@@ -346,7 +359,7 @@
     if (hint) {
       hint.textContent = !S.plan
         ? '先让团队产出方案，再开始生成。'
-        : (!S.settings.mediaKey
+        : (!mediaKey()
           ? '未填密钥：将用本地免费模型出片（演示级画质，不花额度）。'
           : '会并行补齐缺失的画面、旁白与镜头，已完成的不动。');
     }
@@ -935,7 +948,25 @@
     thread.scrollTop = top;
   }
 
-  function mediaKey() { return S.settings.mediaKey || ''; }
+  // 媒体密钥留空时自动复用策划密钥，避免「填了 key 还是免费引擎」的坑
+  function mediaKey() {
+    return S.settings.mediaKey || S.settings.llmKey || '';
+  }
+
+  let freeNoticeShown = false;
+  function noteEngine(d, label) {
+    if (!d || !d.engine) return;
+    const model = d.model ? String(d.model).split('/').pop() : '';
+    if (d.engine === 'free') {
+      logLine((label || '本次生成') + '：本地免费引擎（演示级画质，未产生额度）');
+      if (!freeNoticeShown) {
+        freeNoticeShown = true;
+        toast('注意：本次走的是本地免费引擎（没读到媒体密钥）');
+      }
+    } else {
+      logLine((label || '本次生成') + '：真实模型 ' + (model || '默认') + (d.model ? '（' + d.model + '）' : ''));
+    }
+  }
 
   function needKey() {
     // 不填密钥不再拦截：服务端自动用本地免费模型出片（演示级画质、不花额度）。
@@ -1027,6 +1058,7 @@
         track('card', idx, c.url, { image_prompt: (prompts && prompts[k]) || base, k: c.k }, '抽卡 ' + (c.k + 1));
       });
       logLine('第 ' + idx + ' 幕首帧完成' + (count > 1 ? '（' + (d.candidates || []).length + ' 个候选）' : ''));
+      noteEngine(d, '第 ' + idx + ' 幕首帧');
       return true;
     } catch (e) {
       setCell(idx, 'image', 'err', '失败');
@@ -1050,6 +1082,7 @@
       setCell(idx, 'image', 'ok', '已就绪');
       track('endframe', idx, d.endframe, { end_prompt: prompt }, '分镜尾帧');
       logLine('第 ' + idx + ' 幕尾帧完成，再生成镜头就会用首尾帧模式', 'ok');
+      noteEngine(d, '第 ' + idx + ' 幕尾帧');
       return true;
     } catch (e) {
       setCell(idx, 'image', 'err', '尾帧失败');
@@ -1122,6 +1155,7 @@
       setCell(idx, 'audio', 'ok', '已就绪');
       track('audio', idx, d.audio, { text: s.narration, duration: d.duration, voice: s.voice || S.settings.voice }, '旁白');
       logLine('第 ' + idx + ' 幕旁白完成（' + Number(d.duration || 0).toFixed(1) + 's）');
+      noteEngine(d, '第 ' + idx + ' 幕旁白');
       return true;
     } catch (e) {
       setCell(idx, 'audio', 'err', '失败');
@@ -1139,6 +1173,7 @@
       duration: Number(s.duration_seconds) || 5,
       camera: s.camera || '', motion: Number(s.motion) || 0,
     }, extra || {})));
+    noteEngine(d, '第 ' + idx + ' 幕镜头');
     return d.job_id;
   }
 
