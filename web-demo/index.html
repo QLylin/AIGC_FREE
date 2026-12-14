@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>智绘工坊 · AI 视频创作台</title>
 <script async src="https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-analytics@latest/lib/analytics.global.js"></script>
-<link rel="stylesheet" href="./styles.css?v=20261217e" />
+<link rel="stylesheet" href="./styles.css?v=20261217f" />
 </head>
 <body class="auth-locked">
 <div class="auth-gate" id="authGate">
@@ -142,8 +142,9 @@
         <label class="field"><span>Base URL</span>
           <input id="llmBase" type="text" placeholder="选预设自动填充，或填兼容端点（需 /v1）" autocomplete="off" />
         </label>
-        <label class="field"><span>模型</span>
-          <input id="llmModel" type="text" placeholder="例如 deepseek-chat / gpt-4o-mini" autocomplete="off" />
+        <label class="field"><span>模型（可下拉选，也可直接填写）</span>
+          <input id="llmModel" type="text" list="llmModelList" placeholder="留空自动选择默认 · 硅基流动选 Qwen/Qwen3-8B" autocomplete="off" />
+          <datalist id="llmModelList"></datalist>
         </label>
         <label class="field"><span>API Key</span>
           <div class="key-row">
@@ -159,17 +160,27 @@
           <span>媒体模型密钥</span>
           <span class="pill" id="mediaPill">未配置</span>
         </div>
-        <label class="field"><span>硅基流动 API Key（生图 / 配音 / 生视频）</span>
+        <label class="field"><span>API Key（生图 / 配音 / 生视频，留空走免费）</span>
           <div class="key-row">
-            <input id="mediaKey" type="password" placeholder="pk 或 sk 开头" autocomplete="off" />
+            <input id="mediaKey" type="password" placeholder="pk 或 sk 开头；不填则自动用本地免费模型" autocomplete="off" />
             <button class="mini" id="mediaKeyShow" type="button">显示</button>
           </div>
         </label>
         <div class="field-grid">
-          <label class="field"><span>生图模型</span><input id="imageModel" type="text" /></label>
-          <label class="field"><span>生视频模型</span><input id="videoModel" type="text" /></label>
+          <label class="field"><span>生图模型</span>
+            <input id="imageModel" type="text" list="imageModelList" placeholder="留空默认" autocomplete="off" />
+            <datalist id="imageModelList"></datalist>
+          </label>
+          <label class="field"><span>生视频模型</span>
+            <input id="videoModel" type="text" list="videoModelList" placeholder="留空默认" autocomplete="off" />
+            <datalist id="videoModelList"></datalist>
+          </label>
         </div>
-        <p class="pnote">密钥随请求传入，用完即弃，不落盘、不写日志、不进返回数据。</p>
+        <label class="field"><span>配音模型（可下拉选，也可直接填写）</span>
+          <input id="ttsModel" type="text" list="ttsModelList" placeholder="留空默认" autocomplete="off" />
+          <datalist id="ttsModelList"></datalist>
+        </label>
+        <p class="pnote">每类模型都有主流候选，点输入框下拉即可选；也可手填任意兼容名称。留空自动用默认。不填密钥则自动走「本地免费模型」——不接 API、不花额度，出演示级画质。</p>
       </section>
 
       <section class="pblock">
@@ -254,8 +265,8 @@
 </div>
 
 <div class="toast hidden" id="toast"></div>
-<script src="./vendor/workbuddy-cloud-sdk.js?v=20261217e"></script>
-<script src="./cloud.js?v=20261217e"></script>
-<script src="./app.js?v=20261217e"></script>
+<script src="./vendor/workbuddy-cloud-sdk.js?v=20261217f"></script>
+<script src="./cloud.js?v=20261217f"></script>
+<script src="./app.js?v=20261217f"></script>
 </body>
 </html>

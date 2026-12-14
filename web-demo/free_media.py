@@ -1,0 +1,112 @@
+"""本地免费媒体引擎：不接任何厂商 API 时，用 ffmpeg 现场造出可用的图 / 音 / 视频。
+
+定位是「最低档免费模型」——画质是演示级，但时长、画幅、首尾帧、字幕对齐这些
+链路参数都是真的，便于无密钥时完整跑通流程、也便于回归测试。
+
+所有 ffmpeg 调用都带 -nostdin（后台任务里 stdin 不可读），字体用项目自带的 simhei。
+"""
+from __future__ import annotations
+
+import hashlib
+import subprocess
+from pathlib import Path
+
+import media
+
+FF = media.FFMPEG
+FONT = Path(__file__).parent / "assets" / "simhei.ttf"
+
+# 分辨率 → 画幅 → 像素，和假厂商一致，保证合成阶段比例正确
+SIZE = {
+    "720p": {"16:9": (1280, 720), "9:16": (720, 1280), "1:1": (720, 720),
+             "4:3": (960, 720), "3:4": (720, 960)},
+    "1080p": {"16:9": (1920, 1080), "9:16": (1080, 1920), "1:1": (1080, 1080),
+              "4:3": (1440, 1080), "3:4": (1080, 1440)},
+}
+
+
+def pixel_size(ratio: str, resolution: str) -> tuple[int, int]:
+    table = SIZE.get("1080p" if str(resolution).lower() == "1080p" else "720p")
+    return table.get(ratio, table["16:9"])
+
+
+def _run(cmd: list[str], timeout: int = 180) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                          encoding="utf-8", errors="replace")
+
+
+def _font() -> str:
+    return media._esc(FONT) if FONT.is_file() else "Sans"
+
+
+def _label(text: str) -> str:
+    return media._graph_safe(str(text or ""))[:120]
+
+
+def make_image(dest: Path, w: int, h: int, label: str, seed: str = "") -> Path:
+    """渐变底 + 提示词/种子文字，作为这一幕的首帧。"""
+    seed = str(seed or hashlib.md5(str(label).encode("utf-8")).hexdigest()[:8])
+    hue = int(hashlib.md5(seed.encode("utf-8")).hexdigest()[:2], 16) % 224
+    src = f"gradients=s={w}x{h}:c0=0x{hue:02x}4020:c1=0x103060:x0=0:y0=0:x1={w}:y1={h}:d=1"
+    vf = (f"drawtext=fontfile='{_font()}':text='{_label(label)}':fontsize={max(18, h // 14)}:"
+          f"fontcolor=white@0.92:x=(w-tw)/2:y=(h-th)/2,"
+          f"drawtext=fontfile='{_font()}':text='{_label(seed)}':fontsize={max(12, h // 30)}:"
+          f"fontcolor=white@0.7:x=(w-tw)/2:y=h*0.72")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    r = _run([FF, "-nostdin", "-y", "-hide_banner", "-f", "lavfi", "-i", src,
+              "-vf", vf, "-frames:v", "1", str(dest)])
+    if r.returncode != 0 or not dest.is_file():
+        raise RuntimeError((r.stderr or "")[-400:])
+    return dest
+
+
+def make_voice(dest: Path, text: str) -> Path:
+    """按字数造一段有时长的「语音」，让字幕与补末帧能按真实时长对齐。"""
+    dur = max(1.2, min(12.0, len(str(text or "")) * 0.16))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    r = _run([FF, "-nostdin", "-y", "-hide_banner", "-f", "lavfi", "-i",
+              f"sine=frequency=220:duration={dur:.2f}:sample_rate=44100",
+              "-af", f"volume=0.18,afade=t=in:d=0.2,afade=t=out:st={dur - 0.3:.2f}:d=0.3,"
+                     f"tremolo=f=4:d=0.3",
+              "-c:a", "libmp3lame", "-b:a", "96k", str(dest)])
+    if r.returncode != 0 or not dest.is_file():
+        raise RuntimeError((r.stderr or "")[-400:])
+    return dest
+
+
+def make_video(dest: Path, w: int, h: int, dur: float, tag: str,
+               first: Path | None = None, last: Path | None = None) -> Path:
+    """有首帧就推镜，有尾帧就交叉淡化——参数透传肉眼可验。"""
+    dur = max(1.0, float(dur))
+    head = [FF, "-nostdin", "-y", "-hide_banner"]
+    outopts = ["-r", "24", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast",
+               "-crf", "28", "-movflags", "+faststart", "-t", f"{dur:.2f}"]
+    draw = (f"drawtext=fontfile='{_font()}':text='{_label(tag)}':"
+            f"fontsize={max(16, h // 22)}:fontcolor=white@0.9:box=1:boxcolor=black@0.35:"
+            f"boxborderw=8:x=24:y=24")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    if first and last and first.is_file() and last.is_file():
+        frames = []
+        for i, p in enumerate((first, last)):
+            frames.append(f"[{i}:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
+                          f"crop={w}:{h},setsar=1,fps=24[f{i}]")
+        fc = ";".join(frames + [
+            f"[f0][f1]xfade=transition=fade:duration={max(0.8, dur * 0.5):.2f}:"
+            f"offset={max(0.1, dur * 0.45):.2f},{draw}[v]"])
+        cmd = head + ["-loop", "1", "-t", f"{dur:.2f}", "-i", str(first),
+                      "-loop", "1", "-t", f"{dur:.2f}", "-i", str(last),
+                      "-filter_complex", fc, "-map", "[v]"] + outopts + [str(dest)]
+    elif first and first.is_file():
+        cmd = head + ["-loop", "1", "-t", f"{dur:.2f}", "-i", str(first),
+                      "-vf", f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
+                             f"zoompan=z='min(zoom+0.0007,1.12)':d={int(dur * 24)}:s={w}x{h},"
+                             f"setsar=1,{draw}"] + outopts + [str(dest)]
+    else:
+        cmd = head + ["-f", "lavfi", "-i", f"color=c=0x14203a:s={w}x{h}:d={dur:.2f}",
+                      "-vf", f"setsar=1,{draw}"] + outopts + [str(dest)]
+
+    r = _run(cmd, timeout=300)
+    if r.returncode != 0 or not dest.is_file():
+        raise RuntimeError((r.stderr or "")[-500:])
+    return dest

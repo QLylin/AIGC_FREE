@@ -192,7 +192,10 @@ class ShotIn(BaseModel):
     speed: float = 1.0
     ratio: str = "16:9"
     style: str = "cinematic"
-    model: str = ""
+    model: str = ""                    # 兼容旧前端：单模型名
+    image_model: str = ""              # 新前端：分类型选模型
+    video_model: str = ""
+    tts_model: str = ""
     duration: float = 5.0
     resolution: str = "720p"
     negative_prompt: str = ""
@@ -252,6 +255,9 @@ def resolve_llm(req_llm: LLMIn | None, media_key: str) -> LLMConfig | None:
     preset = PRESETS.get(req_llm.preset or "custom", {})
     base = (req_llm.base_url or preset.get("base_url") or "").strip()
     model = (req_llm.model or preset.get("model") or "").strip()
+    # 选了「内置模板（免费）」等同于不配策划模型，直接走免费内置方案。
+    if model == pipeline.FREE_LLM_MODEL:
+        return None
     key = normalize_api_key(req_llm.api_key)
     if not key and (req_llm.preset in ("", "siliconflow", "custom")):
         key = media_key
@@ -462,10 +468,9 @@ async def _run_task(task_id: str, cfg: PipelineConfig) -> None:
 @app.post("/api/generate")
 async def generate(req: GenerateRequest):
     key = normalize_api_key(req.api_key)
-    if not key:
-        raise HTTPException(400, "请填写硅基流动 API Key（pk 或 sk 开头），生图/配音/生视频需要它")
-    if not is_valid_api_key(key):
+    if key and not is_valid_api_key(key):
         raise HTTPException(400, "API Key 格式不正确，应以 pk 或 sk 开头")
+    # 未填密钥时走本地免费引擎，不花额度
 
     scenes_data = None
     if req.scenes_data:
@@ -481,9 +486,9 @@ async def generate(req: GenerateRequest):
         purpose=req.purpose, style=req.style, ratio=req.ratio,
         scenes=req.scenes, tone=req.tone, bgm=req.bgm, subtitle=req.subtitle,
         api_key=key, scenes_data=scenes_data,
-        image_model=req.image_model or pipeline.IMAGE_MODEL,
-        video_model=req.video_model or pipeline.VIDEO_MODEL,
-        tts_model=req.tts_model or pipeline.TTS_MODEL,
+        image_model=(req.image_model or "").strip() or pipeline.IMAGE_MODEL,
+        video_model=(req.video_model or "").strip() or pipeline.VIDEO_MODEL,
+        tts_model=(req.tts_model or "").strip() or pipeline.TTS_MODEL,
         voice=req.voice or pipeline.TTS_VOICE,
     )
     async with LOCK:
@@ -558,6 +563,8 @@ async def config():
             "video": pipeline.VIDEO_MODEL,
             "tts": pipeline.TTS_MODEL,
         },
+        "model_options": pipeline.MODEL_OPTIONS,
+        "free_model": pipeline.FREE_MODEL,
         "concurrency": pipeline.CONCURRENCY,
         "limits": {"scenes_max": 8, "topic_max": 300, "duration_max": 10},
         "retention_seconds": RETENTION_SECONDS,
@@ -734,19 +741,22 @@ async def save_scene(sid: str, req: Request):
 
 
 def _need_key(raw: str) -> str:
+    """没填密钥不再报错：会走本地免费引擎。填了就校验格式。"""
     key = normalize_api_key(raw)
-    if not key:
-        raise HTTPException(400, "请先在「参数」里填入媒体密钥（pk 或 sk 开头）")
-    if not is_valid_api_key(key):
+    if key and not is_valid_api_key(key):
         raise HTTPException(400, "媒体密钥格式不正确，应以 pk 或 sk 开头")
     return key
 
 
 def _shot_cfg(key: str, req: ShotIn, **kw) -> PipelineConfig:
+    model = (req.model or "").strip()
+    img = (req.image_model or "").strip() or model
+    vid = (req.video_model or "").strip() or model
+    tts = (req.tts_model or "").strip() or model
     return PipelineConfig(topic="", style=req.style, ratio=req.ratio, api_key=key,
-                          image_model=kw.get("image_model", req.model or pipeline.IMAGE_MODEL),
-                          video_model=kw.get("video_model", req.model or pipeline.VIDEO_MODEL),
-                          tts_model=kw.get("tts_model", req.model or pipeline.TTS_MODEL),
+                          image_model=kw.get("image_model") or img or pipeline.IMAGE_MODEL,
+                          video_model=kw.get("video_model") or vid or pipeline.VIDEO_MODEL,
+                          tts_model=kw.get("tts_model") or tts or pipeline.TTS_MODEL,
                           voice=req.voice or pipeline.TTS_VOICE,
                           resolution=req.resolution or pipeline.VIDEO_RESOLUTION,
                           subtitle="zh", style_prefix=req.style_prefix)
@@ -774,7 +784,7 @@ async def shot_image(req: ShotIn):
     if not prompts:
         raise HTTPException(400, "缺少画面提示词")
 
-    cfg = _shot_cfg(key, req, image_model=req.model or pipeline.IMAGE_MODEL)
+    cfg = _shot_cfg(key, req)
     scene = pipeline.Scene(index=req.index, image_prompt=prompts[0][:1200],
                            negative_prompt=req.negative_prompt, seed=req.seed)
     try:
@@ -884,7 +894,7 @@ async def shot_video(req: ShotIn):
         raise HTTPException(404, "会话不存在或已过期")
     key = _need_key(req.api_key)
     scene = _build_scene(d, req)
-    cfg = _shot_cfg(key, req, video_model=req.model or pipeline.VIDEO_MODEL)
+    cfg = _shot_cfg(key, req)
     job_id = uuid.uuid4().hex[:10]
     JOBS[job_id] = {"status": "queued", "message": "已提交，等待并发位…", "index": req.index,
                     "session_id": req.session_id, "created_at": int(time.time()),
@@ -912,7 +922,7 @@ async def shot_extend(req: ShotIn):
                            duration=max(1.0, min(12.0, float(req.duration or 5))),
                            image_path=tail, negative_prompt=req.negative_prompt, seed=req.seed,
                            camera=req.camera, motion=req.motion)
-    cfg = _shot_cfg(key, req, video_model=req.model or pipeline.VIDEO_MODEL)
+    cfg = _shot_cfg(key, req)
     job_id = uuid.uuid4().hex[:10]
     JOBS[job_id] = {"status": "queued", "message": "已提交，等待并发位…", "index": req.index,
                     "session_id": req.session_id, "created_at": int(time.time()),
@@ -927,23 +937,29 @@ async def _run_video_job(job_id: str, d: Path, cfg: PipelineConfig, scene: pipel
     job = JOBS[job_id]
     try:
         async with VIDEO_GATE:
-            job.update(status="running", message="厂商排队中…")
-            async with httpx.AsyncClient(timeout=pipeline.HTTP_TIMEOUT) as client:
+            if kind == "extend":
+                parts = _shot_parts(d, scene.index)
+                dest = d / f"video-{scene.index}-p{len(parts) + 1}.mp4"
+            else:
+                dest = d / f"video-{scene.index}.mp4"
+                for old in d.glob(f"video-{scene.index}-p*.mp4"):
+                    old.unlink(missing_ok=True)
+            if pipeline.use_free(cfg.api_key, cfg.video_model):
+                job.update(status="running", message="本地免费引擎出片中…")
                 prompt = pipeline.camera_hint(scene.camera, scene.motion, scene.motion_prompt or
                                               "slow cinematic camera move, subtle natural motion, consistent lighting")
-                rid = await pipeline.submit_video(client, cfg, scene, prompt)
-                job["message"] = "已提交，等待厂商出片…"
-                remote = await pipeline.poll_video(client, cfg.api_key, rid, scene.index,
-                                                   lambda s, m: job.update(message=m), 0, 1)
-                job["message"] = "正在下载成片…"
-                if kind == "extend":
-                    parts = _shot_parts(d, scene.index)
-                    dest = d / f"video-{scene.index}-p{len(parts) + 1}.mp4"
-                    await pipeline.download_video(client, cfg, scene, remote, dest)
-                else:
-                    dest = d / f"video-{scene.index}.mp4"
-                    for old in d.glob(f"video-{scene.index}-p*.mp4"):
-                        old.unlink(missing_ok=True)
+                await pipeline.render_video_free(cfg, scene, dest, prompt,
+                                                 lambda s, m: job.update(message=m))
+            else:
+                job.update(status="running", message="厂商排队中…")
+                async with httpx.AsyncClient(timeout=pipeline.HTTP_TIMEOUT) as client:
+                    prompt = pipeline.camera_hint(scene.camera, scene.motion, scene.motion_prompt or
+                                                  "slow cinematic camera move, subtle natural motion, consistent lighting")
+                    rid = await pipeline.submit_video(client, cfg, scene, prompt)
+                    job["message"] = "已提交，等待厂商出片…"
+                    remote = await pipeline.poll_video(client, cfg.api_key, rid, scene.index,
+                                                       lambda s, m: job.update(message=m), 0, 1)
+                    job["message"] = "正在下载成片…"
                     await pipeline.download_video(client, cfg, scene, remote, dest)
 
         parts = _shot_parts(d, scene.index)

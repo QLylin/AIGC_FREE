@@ -26,6 +26,7 @@ from typing import Any, Callable
 
 import httpx
 
+import free_media
 import media
 
 logger = logging.getLogger("pipeline")
@@ -38,6 +39,39 @@ TTS_MODEL = "FunAudioLLM/CosyVoice2-0.5B"
 TTS_VOICE = "FunAudioLLM/CosyVoice2-0.5B:anna"
 VIDEO_MODEL = "MiniMaxAI/MiniMax-H3"
 VIDEO_RESOLUTION = "768p"
+
+FREE_MODEL = "本地免费模型"
+FREE_LLM_MODEL = "内置模板（免费）"
+
+# 下拉清单：每类给 3~4 个主流模型，用户仍可自由手填任意名称；留空走默认。
+# 每类最后一个是「最低档免费模型」——不接入 API 时默认用它，全程本地生成、不花额度。
+MODEL_OPTIONS = {
+    "llm": [
+        "Qwen/Qwen3-8B", "deepseek-ai/DeepSeek-V3", "Qwen/Qwen2.5-7B-Instruct",
+        "gpt-4o-mini", FREE_LLM_MODEL,
+    ],
+    "image": [
+        "Kwai-Kolors/Kolors", "Qwen/Qwen-Image", "black-forest-labs/FLUX.1-schnell",
+        "stability-ai/stable-diffusion-3.5-large", "本地免费模型",
+    ],
+    "video": [
+        "MiniMaxAI/MiniMax-H3", "Wan-AI/Wan2.2-I2V-A14B", "KlingAI/Kling-V1.6",
+        "MiniMaxAI/MiniMax-H2", "本地免费模型",
+    ],
+    "tts": [
+        "FunAudioLLM/CosyVoice2-0.5B", "FunAudioLLM/CosyVoice-300M", "本地免费模型",
+    ],
+}
+
+
+def is_free_model(model: str) -> bool:
+    """是否为免费档：显式选择免费模型，或没填模型且没接 API。"""
+    return (model or "").strip() == FREE_MODEL
+
+
+def use_free(key: str, model: str) -> bool:
+    """没接 API（无 key）或显式选免费模型时，走本地免费引擎。"""
+    return is_free_model(model) or not (key or "").strip()
 
 VIDEO_TIMEOUT = float(os.environ.get("VIDEO_TIMEOUT", "900"))
 VIDEO_POLL_INTERVAL = float(os.environ.get("VIDEO_POLL", "5"))
@@ -290,6 +324,11 @@ def image_size_for(model: str, ratio: str) -> str:
 
 async def _fetch_image(client: httpx.AsyncClient, cfg: PipelineConfig, prompt: str,
                        dest: Path, stage: str = "GENERATING_IMAGES", **extra) -> Path:
+    if use_free(cfg.api_key, cfg.image_model):
+        w, h = free_media.pixel_size(cfg.ratio, cfg.resolution)
+        seed = str(extra.get("seed") or "")
+        await asyncio.to_thread(free_media.make_image, dest, w, h, prompt, seed)
+        return dest
     payload = {"model": cfg.image_model, "prompt": prompt,
                "image_size": image_size_for(cfg.image_model, cfg.ratio)}
     for k, v in extra.items():
@@ -378,6 +417,15 @@ async def gen_audio(client: httpx.AsyncClient, cfg: PipelineConfig, scenes: list
     async def one(scene: Scene) -> None:
         nonlocal done
         async with sem:
+            dest = workdir / f"audio-{scene.index}.mp3"
+            if use_free(cfg.api_key, cfg.tts_model):
+                await asyncio.to_thread(free_media.make_voice, dest, scene.narration)
+                scene.audio_path = dest
+                scene.audio_duration = media.duration_of(dest, scene.duration)
+                scene.duration = scene.audio_duration
+                done += 1
+                cb("GENERATING_AUDIO", f"已配音 {done}/{total} 段（免费）")
+                return
             payload = {
                 "model": cfg.tts_model,
                 "input": scene.narration,
@@ -432,6 +480,23 @@ def _video_payload(cfg: PipelineConfig, scene: Scene, prompt: str) -> dict:
     return payload
 
 
+async def render_video_free(cfg: PipelineConfig, scene: Scene, dest: Path,
+                            prompt: str = "", cb: ProgressCB | None = None) -> Path:
+    """免费档出片：本地合成，参数（时长/画幅/首尾帧）全部照常透传。"""
+    if cb:
+        cb("GENERATING_VIDEOS", "本地免费引擎出片中…")
+    w, h = free_media.pixel_size(cfg.ratio, cfg.resolution)
+    first = scene.image_path if (scene.image_path and scene.image_path.is_file()) else None
+    last = scene.end_image if (scene.end_image and scene.end_image.is_file()) else None
+    tag = (prompt or scene.motion_prompt or "local free")[:48]
+    await asyncio.to_thread(free_media.make_video, dest, w, h, scene.duration, tag, first, last)
+    scene.video_path = dest
+    info = media.probe(dest)
+    if info["duration"] > 0:
+        scene.duration = info["duration"]
+    return dest
+
+
 async def submit_video(client: httpx.AsyncClient, cfg: PipelineConfig, scene: Scene, prompt: str) -> str:
     submit = await _post_json(client, "/video/submit", cfg.api_key,
                               _video_payload(cfg, scene, prompt), "GENERATING_VIDEOS")
@@ -465,9 +530,14 @@ async def gen_videos(client: httpx.AsyncClient, cfg: PipelineConfig, scenes: lis
         if scene.image_path is None or not scene.image_path.is_file():
             raise PipelineError("GENERATING_VIDEOS", f"分镜 {scene.index} 缺少首帧图")
         async with sem:
-            cb("GENERATING_VIDEOS", f"第 {scene.index} 幕已提交，等待厂商出片…")
             prompt = camera_hint(scene.camera, scene.motion, scene.motion_prompt or
                                  "slow cinematic camera move, subtle natural motion, consistent lighting")
+            if use_free(cfg.api_key, cfg.video_model):
+                await render_video_free(cfg, scene, workdir / f"video-{scene.index}.mp4", prompt, cb)
+                done += 1
+                cb("GENERATING_VIDEOS", f"已出片 {done}/{total} 段（免费）")
+                return
+            cb("GENERATING_VIDEOS", f"第 {scene.index} 幕已提交，等待厂商出片…")
             rid = await submit_video(client, cfg, scene, prompt)
             remote = await poll_video(client, cfg.api_key, rid, scene.index, cb, i, total)
             await download_video(client, cfg, scene, remote, workdir / f"video-{scene.index}.mp4")

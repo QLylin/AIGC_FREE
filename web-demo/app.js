@@ -43,7 +43,7 @@
     llmKey: 'aigc.llm.key', mediaKey: 'aigc.media.key',
     style: 'aigc.p.style', ratio: 'aigc.p.ratio', scenes: 'aigc.p.scenes',
     tone: 'aigc.p.tone', voice: 'aigc.p.voice', subtitle: 'aigc.p.subtitle',
-    imageModel: 'aigc.m.image', videoModel: 'aigc.m.video',
+    imageModel: 'aigc.m.image', videoModel: 'aigc.m.video', ttsModel: 'aigc.m.tts',
     resolution: 'aigc.p.res', subPos: 'aigc.p.subpos', subSize: 'aigc.p.subsize',
     labelOn: 'aigc.p.label', transition: 'aigc.p.transition', fitAudio: 'aigc.p.fit',
     bgmVolume: 'aigc.p.bgmvol', cleanExport: 'aigc.p.clean', stylePrefix: 'aigc.p.styleprefix',
@@ -68,7 +68,7 @@
           stageNote: '', advOpen: {}, saveTimer: null },
     settings: {
       preset: 'siliconflow', base: '', model: '', llmKey: '', mediaKey: '',
-      imageModel: '', videoModel: '',
+      imageModel: '', videoModel: '', ttsModel: '',
       style: 'cinematic', ratio: '16:9', scenes: 3, tone: 'warm', voice: '',
       subtitle: 'bottom', subSize: 1, resolution: '720p', labelOn: true,
       transition: 'cut', fitAudio: true, bgmVolume: 0.22, cleanExport: true, stylePrefix: true,
@@ -178,6 +178,7 @@
     s.mediaKey = store.get(LS.mediaKey, '');
     s.imageModel = store.get(LS.imageModel, '');
     s.videoModel = store.get(LS.videoModel, '');
+    s.ttsModel = store.get(LS.ttsModel, '');
     s.style = store.get(LS.style, 'cinematic');
     s.ratio = store.get(LS.ratio, '16:9');
     s.scenes = Number(store.get(LS.scenes, '3')) || 3;
@@ -200,6 +201,7 @@
     const map = {
       preset: LS.preset, base: LS.base, model: LS.model, llmKey: LS.llmKey,
       mediaKey: LS.mediaKey, imageModel: LS.imageModel, videoModel: LS.videoModel,
+      ttsModel: LS.ttsModel,
       style: LS.style, ratio: LS.ratio, scenes: LS.scenes, voice: LS.voice,
       subtitle: LS.subtitle, resolution: LS.resolution, subSize: LS.subSize,
       labelOn: LS.labelOn, transition: LS.transition, fitAudio: LS.fitAudio,
@@ -262,6 +264,25 @@
     box.querySelectorAll('[data-preset]').forEach((b) => b.addEventListener('click', () => applyPreset(b.dataset.preset)));
   }
 
+  // 每类模型的可选清单：后端下发，输入框用 datalist 兼顾「下拉选」与「自己填」。
+  // 留空交给后端默认；不填密钥时后端自动用免费档。
+  function renderModelLists() {
+    const opts = (S.config && S.config.model_options) || {};
+    const FALLBACK = {
+      llmModelList: ['Qwen/Qwen3-8B', 'deepseek-ai/DeepSeek-V3', 'Qwen/Qwen2.5-7B-Instruct', 'gpt-4o-mini', '内置模板（免费）'],
+      imageModelList: ['Kwai-Kolors/Kolors', 'Qwen/Qwen-Image', 'black-forest-labs/FLUX.1-schnell', 'stability-ai/stable-diffusion-3.5-large', '本地免费模型'],
+      videoModelList: ['MiniMaxAI/MiniMax-H3', 'Wan-AI/Wan2.2-I2V-A14B', 'KlingAI/Kling-V1.6', 'MiniMaxAI/MiniMax-H2', '本地免费模型'],
+      ttsModelList: ['FunAudioLLM/CosyVoice2-0.5B', 'FunAudioLLM/CosyVoice-300M', '本地免费模型'],
+    };
+    const map = { llmModelList: 'llm', imageModelList: 'image', videoModelList: 'video', ttsModelList: 'tts' };
+    Object.keys(map).forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      const list = opts[map[id]] || FALLBACK[id] || [];
+      el.innerHTML = list.map((m) => '<option value="' + esc(String(m)) + '"></option>').join('');
+    });
+  }
+
   function renderChips(el, options, current, onPick) {
     if (!el) return;
     el.innerHTML = options.map((o) =>
@@ -306,7 +327,7 @@
     $('llmPill').textContent = llmReady ? '已配置' : '内置模板';
     $('llmPill').className = 'pill' + (llmReady ? ' ok' : '');
 
-    $('mediaPill').textContent = s.mediaKey ? '已配置' : '未配置';
+    $('mediaPill').textContent = s.mediaKey ? '已配置' : '免费模式';
     $('mediaPill').className = 'pill' + (s.mediaKey ? ' ok' : ' warn');
 
     $('modelStatus').textContent = llmReady
@@ -316,7 +337,7 @@
   }
 
   function updateGenerateBtn() {
-    const ready = Boolean(S.plan && (S.plan.scenes || []).length) && Boolean(S.settings.mediaKey);
+    const ready = Boolean(S.plan && (S.plan.scenes || []).length);
     const btn = $('btnGenerate');
     if (!btn) return;
     btn.disabled = !ready || S.ui.running;
@@ -326,7 +347,7 @@
       hint.textContent = !S.plan
         ? '先让团队产出方案，再开始生成。'
         : (!S.settings.mediaKey
-          ? '请先在「参数」里填入媒体模型密钥（生图/配音/生视频）。'
+          ? '未填密钥：将用本地免费模型出片（演示级画质，不花额度）。'
           : '会并行补齐缺失的画面、旁白与镜头，已完成的不动。');
     }
   }
@@ -917,11 +938,7 @@
   function mediaKey() { return S.settings.mediaKey || ''; }
 
   function needKey() {
-    if (!mediaKey()) {
-      toast('请先在「参数」里填入媒体密钥（pk 或 sk 开头）', true);
-      openTab('setup'); showPanel(true);
-      return false;
-    }
+    // 不填密钥不再拦截：服务端自动用本地免费模型出片（演示级画质、不花额度）。
     return true;
   }
 
@@ -972,7 +989,11 @@
       session_id: S.sessionId, index: idx, api_key: mediaKey(),
       ratio: S.settings.ratio, style: S.settings.style,
       resolution: S.settings.resolution, style_prefix: !!S.settings.stylePrefix,
-      model: '', seed: s && s.seed ? Number(s.seed) : null,
+      model: '',
+      image_model: S.settings.imageModel || '',
+      video_model: S.settings.videoModel || '',
+      tts_model: S.settings.ttsModel || '',
+      seed: s && s.seed ? Number(s.seed) : null,
       negative_prompt: (s && s.negative_prompt) || '',
       voice: (s && s.voice) || S.settings.voice || '',
     }, extra || {});
@@ -1512,10 +1533,8 @@
           $('taskPill').textContent = '待生成';
           $('taskPill').className = 'pill';
           updatePills();
-          if (S.oneClick && S.settings.mediaKey) {
+          if (S.oneClick) {
             setTimeout(() => { if (S.planStatus === 'completed' && !S.ui.running) runAll(); }, 700);
-          } else if (S.oneClick && !S.settings.mediaKey) {
-            toast('方案已好，填入媒体密钥后即可出片', true);
           }
           return;
         }
@@ -1760,10 +1779,12 @@
     $('llmKey').value = S.settings.llmKey;
     $('mediaKey').value = S.settings.mediaKey;
     const dm = (S.config.default_models || {});
-    $('imageModel').value = S.settings.imageModel || dm.image || '';
-    $('videoModel').value = S.settings.videoModel || dm.video || '';
+    $('imageModel').value = S.settings.imageModel || '';
+    $('videoModel').value = S.settings.videoModel || '';
+    $('ttsModel').value = S.settings.ttsModel || '';
     $('oneClick').checked = S.oneClick;
 
+    renderModelLists();
     renderPresets();
     renderRoles();
     renderStageList();
@@ -1796,6 +1817,15 @@
     });
     $('imageModel').addEventListener('input', (e) => saveSetting('imageModel', e.target.value.trim()));
     $('videoModel').addEventListener('input', (e) => saveSetting('videoModel', e.target.value.trim()));
+    $('ttsModel').addEventListener('input', (e) => saveSetting('ttsModel', e.target.value.trim()));
+    // datalist 选中后 input 事件不一定触发，change 事件补一刀
+    ['llmModel', 'imageModel', 'videoModel', 'ttsModel'].forEach((id) => {
+      $(id).addEventListener('change', (e) => {
+        const key = { llmModel: 'model', imageModel: 'imageModel', videoModel: 'videoModel', ttsModel: 'ttsModel' }[id];
+        saveSetting(key, e.target.value.trim());
+        updatePills();
+      });
+    });
 
     const toggleShow = (input, btn) => {
       btn.addEventListener('click', () => {
