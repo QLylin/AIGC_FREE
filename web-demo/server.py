@@ -513,32 +513,15 @@ async def media_file(task_id: str):
 
 @app.get("/api/gallery")
 async def gallery():
-    items = []
-    try:
-        for d in WORK_ROOT.iterdir():
-            if not d.is_dir() or not re.fullmatch(r"[A-Za-z0-9_-]+", d.name):
-                continue
-            media_path = _find_media(d.name)
-            if not media_path:
-                continue
-            task = TASKS.get(d.name, {})
-            meta = _load_meta(d)
-            stat = media_path.stat()
-            created = task.get("created_at") or meta.get("created_at") or stat.st_mtime
-            expires = created + RETENTION_SECONDS
-            remaining = max(0, int(expires - time.time()))
-            items.append({
-                "task_id": d.name, "created_at": created, "expires_at": expires,
-                "remaining_seconds": remaining, "expired": remaining <= 0,
-                "size": stat.st_size, "url": "/api/media/" + d.name,
-                "topic": meta.get("topic") or "", "scenes": len(meta.get("order") or []),
-                "mode": (meta.get("final_meta") or {}).get("mode"),
-                "duration": (meta.get("final_meta") or {}).get("duration"),
-            })
-    except Exception:
-        logger.exception("读取作品库失败")
-    items.sort(key=lambda x: x.get("created_at") or 0, reverse=True)
-    return {"items": items[:60], "retention_seconds": RETENTION_SECONDS, "server_time": time.time()}
+    # 多用户版本：作品归属改由云端 Database 的 owner_id + RLS 判定。
+    # 这个本地接口会枚举磁盘上的全部会话（等于把别人的视频列出来），因此不再返回任何条目；
+    # 页面「我的作品」只读当前登录用户的云端记录。
+    return {
+        "items": [],
+        "retention_seconds": RETENTION_SECONDS,
+        "server_time": time.time(),
+        "note": "作品列表已迁移到按账号隔离的云端创作库",
+    }
 
 
 @app.get("/api/config")

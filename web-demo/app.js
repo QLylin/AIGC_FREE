@@ -57,6 +57,7 @@
     fallback: false,
     taskId: null, taskStatus: 'idle', timer: null, planTimer: null,
     backendOk: null,
+    cloudProjectId: null, cloudProjectPromise: null,  // 当前登录用户的云端项目
     roles: { director: true, screenwriter: true, storyboard: true, casting: true, audio: true },
     oneClick: true,
     stepCount: -1,
@@ -358,6 +359,60 @@
   function sceneAt(i) { return (S.plan && S.plan.scenes ? S.plan.scenes[i] : null); }
   function asset(kind, idx) { return ((S.shots[kind] || {})[String(idx)]) || null; }
   function candsOf(idx) { return ((S.shots.candidates || {})[String(idx)]) || []; }
+
+  // ---------------------------------------------------------------- 云端留痕（只写自己的空间）
+  function cloudOn() { return !!(window.Cloud && Cloud.isSignedIn && Cloud.isSignedIn()); }
+
+  async function ensureCloudProject() {
+    if (!cloudOn()) return null;
+    if (S.cloudProjectId) return S.cloudProjectId;
+    if (S.cloudProjectPromise) return S.cloudProjectPromise;
+    S.cloudProjectPromise = (async () => {
+      try {
+        const p = await Cloud.saveProject({
+          topic: S.topic || (S.brief || '').slice(0, 80) || '未命名创作',
+          brief: S.brief, settings: S.settings, plan: S.plan,
+        });
+        S.cloudProjectId = p && p.id || null;
+        return S.cloudProjectId;
+      } catch (e) {
+        logLine('云端项目保存失败：' + humanError(e), 'err');
+        return null;
+      } finally {
+        S.cloudProjectPromise = null;
+      }
+    })();
+    return S.cloudProjectPromise;
+  }
+
+  function cloudSyncProject() {
+    if (!cloudOn() || !S.cloudProjectId) return;
+    Cloud.saveProject({
+      id: S.cloudProjectId, topic: S.topic, brief: S.brief,
+      settings: S.settings, plan: S.plan,
+    }).catch(() => {});
+  }
+
+  // 生成完成后异步留存，不阻塞界面；上传失败也不影响本地出片。
+  function track(kind, idx, url, payload, label) {
+    if (!cloudOn()) return;
+    (async () => {
+      const pid = await ensureCloudProject();
+      if (!pid) return;
+      let path = null;
+      if (url) {
+        const absolute = new URL(url, location.href).href;
+        path = await Cloud.uploadUrl(absolute, pid, kind + '-' + (idx == null ? 'all' : idx));
+      }
+      await Cloud.saveRecord({
+        project_id: pid, kind: kind,
+        scene_idx: idx == null ? null : Number(idx),
+        label: label || kind, payload: payload || null, storage_path: path,
+      });
+      if (kind === 'final') loadGallery();
+    })().catch((e) => console.warn('[cloud] 记录失败', kind, e));
+  }
+
   function order() {
     const n = (S.plan && S.plan.scenes || []).length;
     const saved = (S.shots.meta && S.shots.meta.order) || [];
@@ -822,6 +877,7 @@
       await postJson('/api/session/' + S.sessionId + '/scene',
         { scene, order: order(), topic: S.topic });
     } catch (_) { /* 静默：不影响生成 */ }
+    cloudSyncProject();
   }
 
   function onBoardClick(ev) {
@@ -945,6 +1001,10 @@
       paintImage(idx); paintCands(idx); paintRail(); paintBar();
       setCell(idx, 'image', 'ok', '已就绪');
       if (asset('videos', idx)) setCell(idx, 'video', 'stale', '首帧已换 · 建议重出');
+      track('image', idx, d.image, { image_prompt: base, camera: s.camera || '', seed: s.seed || null }, '分镜首帧');
+      (d.candidates || []).forEach((c, k) => {
+        track('card', idx, c.url, { image_prompt: (prompts && prompts[k]) || base, k: c.k }, '抽卡 ' + (c.k + 1));
+      });
       logLine('第 ' + idx + ' 幕首帧完成' + (count > 1 ? '（' + (d.candidates || []).length + ' 个候选）' : ''));
       return true;
     } catch (e) {
@@ -967,6 +1027,7 @@
       S.shots.endframes[String(idx)] = d.endframe;
       paintImage(idx);
       setCell(idx, 'image', 'ok', '已就绪');
+      track('endframe', idx, d.endframe, { end_prompt: prompt }, '分镜尾帧');
       logLine('第 ' + idx + ' 幕尾帧完成，再生成镜头就会用首尾帧模式', 'ok');
       return true;
     } catch (e) {
@@ -1038,6 +1099,7 @@
       }
       paintAudio(idx); paintRail(); paintBar();
       setCell(idx, 'audio', 'ok', '已就绪');
+      track('audio', idx, d.audio, { text: s.narration, duration: d.duration, voice: s.voice || S.settings.voice }, '旁白');
       logLine('第 ' + idx + ' 幕旁白完成（' + Number(d.duration || 0).toFixed(1) + 's）');
       return true;
     } catch (e) {
@@ -1163,6 +1225,12 @@
                 S.shots.videos[String(it.idx)] = { url: job.url, t: Date.now(), duration: job.duration };
                 logLine('第 ' + it.idx + ' 幕镜头完成（' + Number(job.duration || 5).toFixed(1) + 's）', 'ok');
               }
+              const sc = sceneByIndex(it.idx) || {};
+              track(it.kind === 'extend' ? 'extend' : 'video', it.idx, job.url, {
+                motion_prompt: sc.motion_prompt || '', camera: sc.camera || '',
+                motion: sc.motion || 0, duration: job.duration,
+                narration: sc.narration || '', segments: job.parts || 1,
+              }, it.kind === 'extend' ? '镜头延长' : '分镜镜头');
               paintVideo(it.idx); paintParts(it.idx); paintRail(); paintBar();
               setCell(it.idx, 'video', 'ok', '已就绪');
               results[it.idx] = true;
@@ -1277,6 +1345,11 @@
       S.shots.finalClean = d.clean_url ? { url: d.clean_url, t: Date.now() } : null;
       S.shots.srt = d.srt_url || null;
       showFinal(d.url, d.duration, d);
+      track('final', null, d.url, {
+        duration: d.duration, mode: d.mode, note: d.note, size_text: d.size_text,
+        topic: S.topic, clean_url: d.clean_url || null, srt_url: d.srt_url || null,
+        scenes: o.map((idx) => { const sc = sceneByIndex(idx) || {}; return { idx, narration: sc.narration || '', image_prompt: sc.image_prompt || '' }; }),
+      }, '成片');
       paintRail(); paintBar();
       logLine('成片完成（' + d.duration + 's · ' + d.mode + '）：' + (d.note || ''), 'ok');
       toast(auto ? '成片已生成，可在右侧播放' : '合成完成');
@@ -1386,7 +1459,7 @@
     S.plan = null; S.planId = null; S.planStatus = 'running'; S.steps = [];
     S.activeRole = 'director'; S.stepCount = -1;
     S.taskId = null; S.taskStatus = 'idle'; S.fallback = false;
-    S.sessionId = null;
+    S.sessionId = null; S.cloudProjectId = null; S.cloudProjectPromise = null;
     S.shots = { images: {}, candidates: {}, audios: {}, videos: {}, endframes: {}, refs: {},
                 parts: {}, final: null, finalClean: null, picked: {}, srt: null, meta: {} };
     S.ui = { running: false, stop: false, status: {}, logs: [], lastJobMsg: '',
@@ -1431,6 +1504,7 @@
           S.plan = d.plan;
           S.stepCount = S.steps.length;
           try { await ensureSession(true); await reloadSession(); } catch (_) {}
+          await ensureCloudProject();
           renderRoles();
           renderThread(true);
           $('mainSub').textContent = '方案已就绪：可逐幕调参，也可一键跑完';
@@ -1478,6 +1552,7 @@
       S.plan = data.plan;
       const i = S.steps.findIndex((x) => x.role === role);
       if (i >= 0) S.steps[i] = data.entry; else S.steps.push(data.entry);
+      cloudSyncProject();
       renderThread(true);
       toast((ROLE_META[role] || {}).name + ' 已更新');
     } catch (e) {
@@ -1498,37 +1573,87 @@
     S.planStatus = S.planStatus === 'running' ? 'idle' : S.planStatus;
   }
 
-  // ---------------------------------------------------------------- 作品库
+  // ---------------------------------------------------------------- 我的创作库（云端 · 按账号隔离）
+  const LIB_LABEL = {
+    image: '分镜首帧', endframe: '分镜尾帧', card: '抽卡候选', audio: '旁白',
+    video: '分镜镜头', extend: '镜头延长', final: '成片', pick: '选用候选',
+  };
+
+  function libRecordHtml(r, url) {
+    const p = r.payload || {};
+    const text = [p.image_prompt, p.end_prompt, p.narration, p.motion_prompt]
+      .filter(Boolean).join(' · ').slice(0, 200);
+    let media = '';
+    if (url && /^(image|endframe|card|pick)$/.test(r.kind)) {
+      media = '<img src="' + esc(url) + '" alt="' + esc(r.label || '素材') + '" loading="lazy">';
+    } else if (url && r.kind === 'audio') {
+      media = '<audio controls preload="none" src="' + esc(url) + '"></audio>';
+    } else if (url) {
+      media = '<video controls playsinline preload="none" src="' + esc(url) + '"></video>';
+    }
+    const meta = r.scene_idx != null ? '第 ' + r.scene_idx + ' 幕' : '';
+    return '<div class="lib-rec">' +
+      '<div class="lib-rec-head"><b>' + esc(r.label || LIB_LABEL[r.kind] || r.kind) + '</b>' +
+      '<span>' + esc(meta) + ' · ' + fmtTime(r.created_at) + '</span></div>' +
+      (text ? '<p>' + esc(text) + '</p>' : '') + media + '</div>';
+  }
+
   async function loadGallery() {
     const list = $('galleryList');
     if (!list) return;
     const btn = $('galleryRefresh');
     if (btn) btn.disabled = true;
     try {
-      const data = await getJson('/api/gallery');
-      const items = data.items || [];
-      $('galleryCount').textContent = items.length ? String(items.length) : '';
-      if (!items.length) { list.innerHTML = '<span class="empty">暂无成片，生成后会出现在这里</span>'; return; }
-      list.innerHTML = items.map((it) => {
-        const expired = !!it.expired;
-        const name = 'aigc-' + it.task_id;
-        const link = isWechat()
-          ? '<a href="' + it.url + '" target="_blank" rel="noopener">打开</a>'
-          : '<a href="' + it.url + '" download="' + name + '.mp4">下载</a>';
-        const modeTag = it.mode === 'copy' ? '<span class="tag-soft">无损</span>' : '';
-        return '<div class="gallery-item' + (expired ? ' is-expired' : '') + '">' +
-          '<video src="' + it.url + '" controls playsinline preload="metadata"></video>' +
-          '<div class="gallery-topic">' + esc(it.topic || '未命名创作') + ' ' + modeTag + '</div>' +
-          '<div class="gallery-foot"><span>' + fmtTime(it.created_at) + ' · ' + fmtSize(it.size) + '</span>' +
-          '<b class="' + (expired ? 'low' : '') + '">' + (expired ? '已过期' : fmtLeft(it.remaining_seconds)) + '</b>' +
-          '</div><div class="gallery-foot">' + (expired ? '<span>已过期</span>' : link) + '</div></div>';
+      if (!cloudOn()) {
+        $('galleryCount').textContent = '';
+        list.innerHTML = '<span class="empty">登录后才能看到你自己的创作记录</span>';
+        return;
+      }
+      const projects = await Cloud.listProjects(50);
+      const records = await Cloud.listRecords();
+      const grouped = {};
+      records.forEach((r) => { (grouped[r.project_id] = grouped[r.project_id] || []).push(r); });
+      const paths = records.filter((r) => r.storage_path).map((r) => r.storage_path);
+      const urls = paths.length ? await Cloud.signedUrls(paths, 3600) : [];
+      const urlOf = (r) => r.storage_path ? (urls[paths.indexOf(r.storage_path)] || '') : '';
+
+      $('galleryCount').textContent = projects.length ? String(projects.length) : '';
+      if (!projects.length) {
+        list.innerHTML = '<span class="empty">还没有创作记录。出片后这里只显示你自己的项目。</span>';
+        return;
+      }
+      list.innerHTML = projects.map((p) => {
+        const rs = grouped[p.id] || [];
+        const finals = rs.filter((r) => r.kind === 'final');
+        const fin = finals[finals.length - 1];
+        const others = rs.filter((r) => r !== fin);
+        const furl = fin ? urlOf(fin) : '';
+        const brief = String(p.topic || (p.brief || '').slice(0, 60) || '未命名创作');
+        return '<div class="gallery-item cloud-item">' +
+          (furl ? '<video src="' + esc(furl) + '" controls playsinline preload="metadata"></video>'
+                : '<div class="gallery-ph">尚未合成成片 · 可展开查看分镜与素材</div>') +
+          '<div class="gallery-topic">' + esc(brief) +
+          (fin && fin.payload && fin.payload.mode === 'copy' ? ' <span class="tag-soft">无损</span>' : '') + '</div>' +
+          '<div class="gallery-foot"><span>' + fmtTime(p.created_at) + ' · ' + rs.length + ' 条记录</span>' +
+          (fin && fin.payload && fin.payload.duration ? '<b>' + Number(fin.payload.duration).toFixed(1) + 's</b>' : '') + '</div>' +
+          '<details class="lib-details"><summary>分镜 / 抽卡 / 旁白 / 镜头（' + others.length + '）</summary>' +
+          '<div class="lib-records">' + (others.length
+            ? others.map((r) => libRecordHtml(r, urlOf(r))).join('')
+            : '<span class="empty">暂无过程记录</span>') + '</div></details></div>';
       }).join('');
-    } catch (_) {
-      list.innerHTML = '<span class="empty">' + (S.backendOk === false ? '后端未运行，作品库不可用' : '作品加载失败') + '</span>';
+    } catch (e) {
+      list.innerHTML = '<span class="empty">创作库加载失败：' + esc(humanError(e)) + '</span>';
     } finally {
       if (btn) btn.disabled = false;
     }
   }
+
+  function loadLibrary() { return loadGallery(); }
+  window.onCloudSignOut = function () {
+    S.cloudProjectId = null;
+    S.plan = null; S.sessionId = null;
+    location.reload();
+  };
 
   // ---------------------------------------------------------------- 面板
   function openTab(name) {
@@ -1577,12 +1702,49 @@
     }
   }
 
+  // ---------------------------------------------------------------- 账号门禁
+  function bindAuthUI() {
+    document.querySelectorAll('.auth-tab').forEach((tab) => {
+      tab.addEventListener('click', () => {
+        document.querySelectorAll('.auth-tab').forEach((x) => x.classList.toggle('active', x === tab));
+        const wechat = tab.dataset.authtab === 'wechat';
+        const p1 = $('authPanePhone'), p2 = $('authPaneWechat');
+        if (p1) p1.classList.toggle('hidden', wechat);
+        if (p2) p2.classList.toggle('hidden', !wechat);
+      });
+    });
+    if ($('authCodeBtn')) $('authCodeBtn').addEventListener('click', () => window.Cloud.sendPhoneCode());
+    if ($('authSubmit')) $('authSubmit').addEventListener('click', () => window.Cloud.submitPhoneCode());
+    if ($('authWechat')) $('authWechat').addEventListener('click', () => window.Cloud.signInWithWechat());
+    if ($('authCode')) $('authCode').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); window.Cloud.submitPhoneCode(); }
+    });
+    if ($('authPhone')) $('authPhone').addEventListener('input', () => {
+      const v = $('authPhone').value.replace(/\D/g, '').slice(0, 11);
+      $('authPhone').value = v;
+    });
+    if ($('userOut')) $('userOut').addEventListener('click', () => window.Cloud.signOut());
+  }
+
   // ---------------------------------------------------------------- 初始化
   async function boot() {
     loadSettings();
-    const BUILD = '20261216c';
+    const BUILD = '20261217b';
     const bt = $('buildTag');
     if (bt) bt.textContent = 'v' + BUILD;
+
+    // 账号门禁：未登录停在登录页，登录后才加载创作数据
+    bindAuthUI();
+    window.Cloud.init({
+      onAuthChange: (sess) => {
+        const u = sess && sess.user;
+        const n = $('userName');
+        if (n) n.textContent = u ? (u.name || u.phone || u.email || '创作者') : '';
+        if (u) { loadLibrary(); }
+      }
+    });
+    const sess = await window.Cloud.whenReady();
+    if (!sess) return; // 未登录：登录页保持可见，创作台不初始化
 
     const online = await backendAlive();
     S.backendOk = online;
