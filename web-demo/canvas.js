@@ -174,7 +174,19 @@
       x: leftPad + (usableW - (maxX - minX) * k) / 2 - minX * k,
       y: topPad + (usableH - (maxY - minY) * k) / 2 - minY * k,
     };
+    fitView._w = r.width; fitView._h = r.height;
     applyView(); save();
+  }
+
+  // 窗口尺寸变化（含首次打开后再最大化、平板旋转）时重新适应，避免节点缩在角落或被侧栏压住
+  let resizeTimer = null;
+  function onResize() {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      if (!S.nodes.length) return;
+      const r = stage.getBoundingClientRect();
+      if (!fitView._w || Math.abs(r.width - fitView._w) > 40 || Math.abs(r.height - fitView._h) > 40) fitView();
+    }, 180);
   }
 
   // ---------------------------------------------------------------- 节点
@@ -849,6 +861,7 @@
     }
     // 首次启动确保画布目录存在
     ensureCanvas().catch(() => {});
+    window.addEventListener('resize', onResize);
     // 离开页面保存
     window.addEventListener('beforeunload', () => save(true));
     $('cvTitle').addEventListener('blur', () => {
