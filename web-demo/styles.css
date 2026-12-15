@@ -392,6 +392,15 @@ a { color: var(--accent); text-decoration: none; }
 .gallery-foot { display: flex; align-items: center; justify-content: space-between; padding: 5px 7px; font-size: 10px; color: var(--muted); }
 .gallery-foot b { font-weight: 600; }
 .gallery-foot b.low { color: var(--warn); }
+.gallery-del {
+  position: absolute; top: 5px; right: 5px; z-index: 2;
+  padding: 1px 7px; border: 1px solid var(--line); border-radius: 5px;
+  background: rgba(255,255,255,.92); color: var(--muted); font-size: 10px; cursor: pointer;
+}
+.gallery-del:hover { color: #c0392b; border-color: #e6a8a2; background: #fff5f4; }
+.gallery-del:disabled { opacity: .55; cursor: default; }
+.gallery-item.confirm-del { border-color: #e07070; box-shadow: 0 0 0 2px rgba(224,112,112,.15); }
+.gallery-item.confirm-del .gallery-del { color: #c0392b; border-color: #e07070; font-weight: 600; }
 .empty { font-size: 11px; color: var(--muted); grid-column: 1 / -1; }
 
 /* toast */
@@ -760,7 +769,7 @@ body.auth-locked .wb { filter: blur(3px); pointer-events: none; user-select: non
 
 
 /* ---------------- 云端创作库 ---------------- */
-.gallery-item.cloud-item { display: flex; flex-direction: column; gap: 6px; }
+.gallery-item.cloud-item { position: relative; display: flex; flex-direction: column; gap: 6px; }
 .gallery-ph { padding: 18px 10px; border-radius: 9px; background: var(--side); color: var(--muted); font-size: 12px; text-align: center; }
 .lib-details { border-top: 1px dashed var(--line); padding-top: 6px; }
 .lib-details summary { cursor: pointer; color: var(--accent); font-size: 12px; font-weight: 600; list-style: none; }

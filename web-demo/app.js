@@ -1905,6 +1905,7 @@
   }
 
   // ---------------------------------------------------------------- 我的创作库（云端 · 按账号隔离）
+  let galleryDelTimer = null;
   const LIB_LABEL = {
     image: '分镜首帧', endframe: '分镜尾帧', card: '抽卡候选', audio: '旁白',
     video: '分镜镜头', extend: '镜头延长', final: '成片', pick: '选用候选',
@@ -1961,6 +1962,7 @@
         const furl = fin ? urlOf(fin) : '';
         const brief = String(p.topic || (p.brief || '').slice(0, 60) || '未命名创作');
         return '<div class="gallery-item cloud-item">' +
+          '<button type="button" class="gallery-del" data-gdel="' + esc(p.id) + '" title="删除这条创作及其全部记录">删除</button>' +
           (furl ? '<video src="' + esc(furl) + '" controls playsinline preload="metadata"></video>'
                 : '<div class="gallery-ph">尚未合成成片 · 可展开查看分镜与素材</div>') +
           '<div class="gallery-topic">' + esc(brief) +
@@ -1980,6 +1982,52 @@
   }
 
   function loadLibrary() { return loadGallery(); }
+
+  // 作品库删除：第一次点进入确认态（4 秒后自动复位），第二次点才真删
+  async function deleteGalleryProject(id, btn) {
+    if (!id || !cloudOn()) { toast('请先登录，再管理自己的创作', true); return; }
+    const card = btn.closest('.gallery-item');
+    if (btn.dataset.confirm !== '1') {
+      document.querySelectorAll('#galleryList [data-gdel]').forEach((b) => {
+        b.dataset.confirm = '';
+        b.textContent = '删除';
+        const c = b.closest('.gallery-item');
+        if (c) c.classList.remove('confirm-del');
+      });
+      btn.dataset.confirm = '1';
+      btn.textContent = '确认删除？';
+      if (card) card.classList.add('confirm-del');
+      clearTimeout(galleryDelTimer);
+      galleryDelTimer = setTimeout(() => {
+        btn.dataset.confirm = '';
+        btn.textContent = '删除';
+        if (card) card.classList.remove('confirm-del');
+      }, 4000);
+      return;
+    }
+    clearTimeout(galleryDelTimer);
+    btn.disabled = true;
+    btn.textContent = '删除中…';
+    try {
+      await Cloud.deleteProject(id);
+      // 删的正是当前创作：断开引用，避免后续把新内容写进已删除的项目
+      if (S.cloudProjectId === id) {
+        S.cloudProjectId = null; S.cloudProjectPromise = null;
+        S.projectJustCreated = false;
+        S.projectTitle = ''; store.set('aigc.project.title', '');
+        syncProjectTitle();
+      }
+      toast('已删除这条创作及其全部记录');
+      await loadGallery();
+    } catch (e) {
+      toast('删除失败：' + humanError(e), true);
+      btn.disabled = false;
+      btn.dataset.confirm = '';
+      btn.textContent = '删除';
+      if (card) card.classList.remove('confirm-del');
+    }
+  }
+
   window.onCloudSignOut = function () {
     S.cloudProjectId = null;
     S.plan = null; S.sessionId = null;
@@ -2922,7 +2970,7 @@
     syncCanvasEntry();
     loadSettings();
     syncProjectTitle();
-    const BUILD = '20261215b';
+    const BUILD = '20261215c';
     const bt = $('buildTag');
     if (bt) bt.textContent = 'v' + BUILD;
 
@@ -3174,6 +3222,10 @@
     $('btnGenerate').addEventListener('click', runAll);
     $('openGallery').addEventListener('click', () => { openTab('progress'); showPanel(true); loadGallery(); });
     $('galleryRefresh').addEventListener('click', loadGallery);
+    $('galleryList').addEventListener('click', (e) => {
+      const btn = e.target.closest && e.target.closest('[data-gdel]');
+      if (btn) deleteGalleryProject(btn.dataset.gdel, btn);
+    });
     bindAssets();
 
     // 空格：成片播放/暂停；Esc：收起面板
