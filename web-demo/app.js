@@ -52,6 +52,7 @@
     oneClick: 'aigc.p.oneclick',
     speed: 'aigc.p.speed', duck: 'aigc.p.duck', voiceVol: 'aigc.p.voicevol',
     subBi: 'aigc.p.subbi', lang: 'aigc.p.lang',
+    introTitle: 'aigc.p.introTitle', introSub: 'aigc.p.introSub', outroText: 'aigc.p.outroText',
   };
 
   const S = {
@@ -82,6 +83,7 @@
       subtitle: 'bottom', subSize: 1, subStyle: 'classic', resolution: '720p', labelOn: true,
       transition: 'cut', fitAudio: true, bgmVolume: 0.22, cleanExport: true, stylePrefix: true,
       speed: 1, duck: true, voiceVolume: 1, subBilingual: false, langTarget: 'en',
+      introTitle: '', introSub: '', outroText: '',
     },
   };
 
@@ -299,6 +301,9 @@
     if (vvRaw === '' || !Number.isFinite(Number(vvRaw))) s.voiceVolume = 1;
     s.subBilingual = store.bool(LS.subBi, false);
     s.langTarget = store.get(LS.lang, 'en') || 'en';
+    s.introTitle = String(store.get(LS.introTitle, '') || '').slice(0, 40);
+    s.introSub = String(store.get(LS.introSub, '') || '').slice(0, 60);
+    s.outroText = String(store.get(LS.outroText, '') || '').slice(0, 80);
     S.langTarget = s.langTarget;
     S.oneClick = store.bool(LS.oneClick, true);
   }
@@ -315,6 +320,7 @@
       labelOn: LS.labelOn, transition: LS.transition, fitAudio: LS.fitAudio,
       bgmVolume: LS.bgmVolume, cleanExport: LS.cleanExport, stylePrefix: LS.stylePrefix,
       speed: LS.speed, duck: LS.duck, voiceVolume: LS.voiceVol, subBilingual: LS.subBi, langTarget: LS.lang,
+      introTitle: LS.introTitle, introSub: LS.introSub, outroText: LS.outroText,
     };
     if (map[key]) store.set(map[key], typeof value === 'boolean' ? (value ? '1' : '0') : String(value));
   }
@@ -424,6 +430,9 @@
     $('subSize').value = String(S.settings.subSize);
     $('subSizeVal').textContent = S.settings.subSize.toFixed(1) + '×';
     const dk = $('duckOn'); if (dk) dk.checked = S.settings.duck !== false;
+    const it = $('introTitle'); if (it) it.value = S.settings.introTitle || '';
+    const isub = $('introSub'); if (isub) isub.value = S.settings.introSub || '';
+    const ot = $('outroText'); if (ot) ot.value = S.settings.outroText || '';
     const vv = $('voiceVol');
     if (vv) {
       vv.value = String(Math.round((Number(S.settings.voiceVolume) || 0) * 100));
@@ -1637,6 +1646,9 @@
       subtitle_bi: !!S.settings.subBilingual,
       duck: S.settings.duck !== false,
       voice_volume: Number(S.settings.voiceVolume) || 0,
+      intro_title: String(S.settings.introTitle || '').trim(),
+      intro_subtitle: String(S.settings.introSub || '').trim(),
+      outro_text: String(S.settings.outroText || '').trim(),
       scenes: o.map((idx) => {
         const s = sceneByIndex(idx) || {};
         return {
@@ -3492,7 +3504,7 @@
     syncCanvasEntry();
     loadSettings();
     syncProjectTitle();
-    const BUILD = '20261226a';
+    const BUILD = '20261227a';
     const bt = $('buildTag');
     if (bt) bt.textContent = 'v' + BUILD;
 
@@ -3654,6 +3666,8 @@
       saveSetting('bgmVolume', Number(e.target.value) / 100);
       $('bgmVolumeVal').textContent = e.target.value + '%';
     });
+    const bindPack = (id, key) => { const el = $(id); if (!el) return; el.addEventListener('input', () => { S.settings[key] = el.value; saveSetting(key, el.value); }); };
+    bindPack('introTitle', 'introTitle'); bindPack('introSub', 'introSub'); bindPack('outroText', 'outroText');
     $('bgmFile').addEventListener('change', (e) => uploadFile('bgm', e.target));
     $('refFile').addEventListener('change', (e) => uploadFile('ref', e.target));
 

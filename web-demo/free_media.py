@@ -31,8 +31,9 @@ def pixel_size(ratio: str, resolution: str) -> tuple[int, int]:
 
 
 def _run(cmd: list[str], timeout: int = 180) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                          encoding="utf-8", errors="replace")
+    with media.FFMPEG_LOCK:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                              encoding="utf-8", errors="replace")
 
 
 def _font() -> str:
@@ -84,13 +85,18 @@ def make_voice(dest: Path, text: str, speed: float = 1.0) -> Path:
         sp = 1.0
     dur = max(1.0, min(14.0, len(str(text or "")) * 0.16 / sp))
     dest.parent.mkdir(parents=True, exist_ok=True)
-    r = _run([FF, "-nostdin", "-y", "-hide_banner", "-f", "lavfi", "-i",
-              f"sine=frequency=220:duration={dur:.2f}:sample_rate=44100",
-              "-af", f"volume=0.18,afade=t=in:d=0.2,afade=t=out:st={max(0.1, dur - 0.3):.2f}:d=0.3,"
-                     f"tremolo=f=4:d=0.3",
-              "-c:a", "libmp3lame", "-b:a", "96k", str(dest)])
+    try:
+        dest.unlink()
+    except OSError:
+        pass
+    cmd = [FF, "-nostdin", "-y", "-hide_banner", "-f", "lavfi", "-i",
+           f"sine=frequency=220:duration={dur:.2f}:sample_rate=44100",
+           "-af", f"volume=0.18,afade=t=in:d=0.2,afade=t=out:st={max(0.1, dur - 0.3):.2f}:d=0.3,"
+                  f"tremolo=f=4:d=0.3",
+           "-c:a", "libmp3lame", "-b:a", "96k", str(dest)]
+    r = _run(cmd, timeout=60)
     if r.returncode != 0 or not dest.is_file():
-        raise RuntimeError((r.stderr or "")[-400:])
+        raise RuntimeError(f"rc={r.returncode} file={dest.is_file()} err={(r.stderr or '')[-300:]}")
     return dest
 
 

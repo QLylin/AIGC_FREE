@@ -1053,3 +1053,7 @@ body.auth-locked .wb { filter: blur(3px); pointer-events: none; user-select: non
 @media (max-width: 860px) {
   .script-scene-alt { margin-left: 0; }
 }
+
+/* ---------------- P16 成片包装（片头/片尾） ---------------- */
+.pp-grid { display: flex; flex-direction: column; gap: 6px; }
+.pp-grid input { width: 100%; }

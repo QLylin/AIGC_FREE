@@ -315,6 +315,9 @@ class ComposeIn(BaseModel):
     duck: bool = True              # 有旁白时自动压低 BGM
     voice_volume: float = 0.0      # 旁白统一音量倍率（0=不调整）
     subtitle_bi: bool = False      # 中英双语字幕
+    intro_title: str = ""          # P16 片头标题卡（留空不加片头）
+    intro_subtitle: str = ""       # P16 片头副标题
+    outro_text: str = ""           # P16 片尾落款卡（留空不加片尾）
 
 
 # ------------------------------------------------------------------ 通用工具
@@ -935,7 +938,7 @@ async def config():
         "canvas_lib": {"history_max": CANVAS_HISTORY_MAX, "jobs_max": 80},
         "features": {"share": True, "roles": True, "storyboard": True, "canvas_jobs": True,
                      "subtitles_bi": True, "duck": True, "library_sqlite": True,
-                     "multi_ref": True, "script": True, "qc": True, "script_edit": True},
+                     "multi_ref": True, "script": True, "qc": True, "script_edit": True, "packaging": True},
     }
 
 
@@ -1866,6 +1869,22 @@ async def compose_session(req: ComposeIn, request: Request):
     if not clips:
         raise HTTPException(400, "没有可合成的镜头")
 
+    # P16 成片包装：片头标题卡 / 片尾落款卡作为独立片段插到首尾，时长/字幕/BGM 自动顺延
+    intro_title = str(req.intro_title or "").strip()[:40]
+    intro_sub = str(req.intro_subtitle or "").strip()[:60]
+    outro_text = str(req.outro_text or "").strip()[:80]
+    intro_sec, outro_sec = 2.2, 1.8
+    tw, th = media._target_size(req.ratio, req.resolution)
+    try:
+        if intro_title or intro_sub:
+            ip = media.title_card(d / "_intro.mp4", intro_title, intro_sub, tw, th, intro_sec, FONT, bg="0x0F1729")
+            clips.insert(0, media.Clip(video=ip, audio=None, narration="", duration=intro_sec, index=0))
+        if outro_text:
+            op = media.title_card(d / "_outro.mp4", outro_text, "", tw, th, outro_sec, FONT, bg="0x0B1220")
+            clips.append(media.Clip(video=op, audio=None, narration="", duration=outro_sec, index=len(clips) + 1))
+    except media.MediaError as exc:
+        raise HTTPException(500, str(exc))
+
     bgm = None
     if req.bgm:
         cand = d / Path(req.bgm).name
@@ -1890,8 +1909,14 @@ async def compose_session(req: ComposeIn, request: Request):
     except media.MediaError as exc:
         raise HTTPException(500, str(exc))
 
+    pkg_parts = []
+    if intro_title or intro_sub:
+        pkg_parts.append(f"片头 {intro_sec:g}s")
+    if outro_text:
+        pkg_parts.append(f"片尾 {outro_sec:g}s")
+    note_out = out["note"] + ("；含" + "、".join(pkg_parts) if pkg_parts else "")
     _remember(d, 0, final_meta={
-        "mode": out["mode"], "note": out["note"], "duration": out["duration"],
+        "mode": out["mode"], "note": note_out, "duration": out["duration"],
         "size": out["size"], "width": out["width"], "height": out["height"],
         "ts": int(time.time()), "clean": bool(out.get("clean")),
     })
@@ -1901,9 +1926,12 @@ async def compose_session(req: ComposeIn, request: Request):
     return {"ok": True, "url": f"/api/asset/{d.name}/{Path(out['path']).name}",
             "clean_url": (f"/api/asset/{d.name}/{Path(out['clean']).name}" if out.get("clean") else None),
             "srt_url": f"/api/asset/{d.name}/subs.srt",
-            "duration": out["duration"], "mode": out["mode"], "note": out["note"],
+            "duration": out["duration"], "mode": out["mode"], "note": note_out,
             "size": out["size"], "size_text": _size_text(out["size"]),
-            "scenes": len(seq), "clips": len(clips)}
+            "scenes": len(seq), "clips": len(clips),
+            "packaging": {"intro": bool(intro_title or intro_sub), "outro": bool(outro_text),
+                          "intro_seconds": intro_sec if (intro_title or intro_sub) else 0,
+                          "outro_seconds": outro_sec if outro_text else 0}}
 
 
 def _size_text(n: int) -> str:
@@ -3777,12 +3805,13 @@ async def script_rewrite_scene(req: ScriptSceneRewriteIn):
         except Exception as exc:  # noqa: BLE001
             logger.warning("单幕重写模型失败，回退模板：%s", exc)
     if result is None:
-        # 从当前 alternate take 序号换成另一个，保证每次点「换个画面」都不一样
+        # 从当前 alternate take 序号换成另一个（take 号是 1 起，idx 是 0 起），保证每次点「换个画面」都不一样
+        n_alt = len(_SCRIPT_ALT_LOOKS)
         m = re.search(r", alternate take (\d+):", old_prompt)
-        cur = int(m.group(1)) if m else -1
-        idx = (cur + 1 + (int(time.time() * 1000) % (len(_SCRIPT_ALT_LOOKS) - 1))) % len(_SCRIPT_ALT_LOOKS)
-        if idx == cur:
-            idx = (idx + 1) % len(_SCRIPT_ALT_LOOKS)
+        cur_take = int(m.group(1)) if m else 0
+        idx = int(time.time() * 1000) % n_alt
+        if cur_take and idx == cur_take - 1:
+            idx = (idx + 1) % n_alt
         look, motion = _SCRIPT_ALT_LOOKS[idx]
         cam_cn, cam_key = _SCRIPT_ALT_CAMS[idx]
         result = {

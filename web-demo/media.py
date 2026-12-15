@@ -12,6 +12,7 @@ import logging
 import re
 import shutil
 import subprocess
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -37,9 +38,14 @@ class MediaError(Exception):
         super().__init__(message)
 
 
+# 全局串行闸门：同一进程里同时拉起多个 ffmpeg 容易撞编码器/句柄，统一排队更稳
+FFMPEG_LOCK = threading.Lock()
+
+
 def _run(cmd: list[str], timeout: int = 120) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                          encoding="utf-8", errors="replace")
+    with FFMPEG_LOCK:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                              encoding="utf-8", errors="replace")
 
 
 # ---------------------------------------------------------------- 探测
@@ -187,6 +193,57 @@ def thumbnail(image: Path, out: Path, width: int = 640) -> Path:
     return out
 
 
+# ---------------------------------------------------------------- 片头/片尾标题卡
+def title_card(out: Path, title: str, subtitle: str = "", width: int = 1280, height: int = 720,
+               duration: float = 2.2, font: Path | None = None, bg: str = "0x0F1729") -> Path:
+    """生成片头/片尾标题卡视频：深色底 + 居中标题/副标题 + 淡入淡出，规格与成片一致。"""
+    _clean = lambda x: str(x or "").strip().replace("'", "’").replace("%", "％").replace("\r", " ").replace("\n", " ")
+    title, subtitle = _clean(title), _clean(subtitle)
+    if not title and not subtitle:
+        raise MediaError("COMPOSING", "标题卡缺少文案")
+    if not title:
+        title, subtitle = subtitle, ""
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    dur = max(0.8, float(duration or 2.2))
+    w, h = int(width), int(height)
+    base = min(w, h)
+    fs_t = int(base * (0.105 if len(title) <= 8 else 0.085 if len(title) <= 14 else 0.066 if len(title) <= 22 else 0.052))
+    fs_s = max(13, int(base * 0.036))
+    fade = min(0.35, dur / 4.0)
+    filters: list[str] = []
+    if font:
+        ff = Path(font)
+        ff_esc = _esc(ff)
+    else:
+        ff_esc = ""
+
+    def _dt(text: str, size: int, y: str, color: str, alpha: str = "") -> str:
+        f = f"drawtext=fontfile='{ff_esc}':text='{_graph_safe(text)}':fontsize={size}:fontcolor={color}"
+        if alpha:
+            f += f":alpha='{alpha}'"
+        return f + f":x=(w-text_w)/2:y={y}"
+
+    if subtitle:
+        filters.append(_dt(title, fs_t, f"(h/2)-text_h/2-{int(h * 0.045)}", "white"))
+        filters.append(_dt(subtitle, fs_s, f"(h/2)+{int(h * 0.045)}", "white@0.82"))
+    else:
+        filters.append(_dt(title, fs_t, "(h-text_h)/2", "white"))
+    filters.append(f"fade=t=in:st=0:d={fade:.2f}")
+    filters.append(f"fade=t=out:st={max(0.0, dur - fade):.2f}:d={fade:.2f}")
+    filters.append("format=yuv420p")
+    cmd = [FFMPEG, "-nostdin", "-y", "-hide_banner", "-f", "lavfi",
+           "-i", f"color=c={bg}:s={w}x{h}:r=24:d={dur:.3f}",
+           "-vf", ",".join(filters), "-t", f"{dur:.3f}",
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", "-an",
+           str(out)]
+    r = _run(cmd, timeout=180)
+    if r.returncode != 0 or not out.is_file():
+        tail = " | ".join([ln for ln in (r.stderr or "").strip().splitlines() if ln.strip()][-3:])
+        raise MediaError("COMPOSING", "标题卡生成失败" + (f"：{tail}" if tail else ""))
+    return out
+
+
 # ---------------------------------------------------------------- SRT
 def _srt_time(seconds: float) -> str:
     h = int(seconds // 3600)
@@ -315,6 +372,7 @@ class ComposeOptions:
     subtitle_bi: bool = False     # 中英双语字幕：每句下方自动附英文译文
     duck: bool = True             # 有旁白时自动压低 BGM（sidechaincompress 闪避）
     voice_volume: float = 0.0     # 旁白统一音量倍率（0 = 不调整）
+    bgm_fade: bool = True         # BGM 淡入淡出（0.8s 进 / 结尾渐弱）
 
 
 def _target_size(ratio: str, resolution: str) -> tuple[int, int]:
@@ -540,8 +598,13 @@ def compose(clips: list[Clip], opts: ComposeOptions, workdir: Path, font: Path) 
     amap = None
     if bgm_pos is not None:
         vol = max(0.0, min(1.0, float(opts.bgm_volume)))
-        graph.append(f"[{bgm_pos}:a]aresample=48000,atrim=0:{total:.3f},asetpts=PTS-STARTPTS,"
-                     f"volume={vol:.3f}[bg0]")
+        bg_chain = f"aresample=48000,atrim=0:{total:.3f},asetpts=PTS-STARTPTS,volume={vol:.3f}"
+        if opts.bgm_fade:
+            fo = min(1.2, max(0.0, total * 0.2))
+            bg_chain += ",afade=t=in:st=0:d=0.8"
+            if total > 0.9:
+                bg_chain += f",afade=t=out:st={max(0.0, total - fo):.3f}:d={fo:.3f}"
+        graph.append(f"[{bgm_pos}:a]{bg_chain}[bg0]")
         if voice and has_duck:
             graph.append("[bg0][vsc]sidechaincompress=threshold=0.035:ratio=8:attack=8:release=320[bg]")
             graph.append("[voice][bg]amix=inputs=2:normalize=0,alimiter=limit=0.95[aout]")
@@ -635,8 +698,13 @@ def compose(clips: list[Clip], opts: ComposeOptions, workdir: Path, font: Path) 
             camap = None
             if cbgm is not None:
                 vol = max(0.0, min(1.0, float(opts.bgm_volume)))
-                cf.append(f"[{cbgm}:a]aresample=48000,atrim=0:{total:.3f},asetpts=PTS-STARTPTS,"
-                          f"volume={vol:.3f}[cbg0]")
+                cbg_chain = f"aresample=48000,atrim=0:{total:.3f},asetpts=PTS-STARTPTS,volume={vol:.3f}"
+                if opts.bgm_fade:
+                    cfo = min(1.2, max(0.0, total * 0.2))
+                    cbg_chain += ",afade=t=in:st=0:d=0.8"
+                    if total > 0.9:
+                        cbg_chain += f",afade=t=out:st={max(0.0, total - cfo):.3f}:d={cfo:.3f}"
+                cf.append(f"[{cbgm}:a]{cbg_chain}[cbg0]")
                 if cvoice and cduck:
                     cf.append("[cbg0][cvsc]sidechaincompress=threshold=0.035:ratio=8:attack=8:release=320[cbg]")
                     cf.append("[cvoice][cbg]amix=inputs=2:normalize=0,alimiter=limit=0.95[caout]")
