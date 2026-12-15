@@ -197,8 +197,15 @@
     snapshot();
     renderNode(n);
     drawEdges();
+    syncHint();
     save();
     return n;
+  }
+
+  // 空画布时才显示引导文案：模板/拖入/恢复节点后都要立即收起，避免盖在节点上
+  function syncHint() {
+    const h = $('cvHint');
+    if (h) h.classList.toggle('hidden', S.nodes.length > 0);
   }
 
   function removeNode(id) {
@@ -208,7 +215,7 @@
     const el = document.querySelector('[data-node="' + id + '"]');
     if (el) el.remove();
     S.sel = null;
-    drawEdges(); save();
+    drawEdges(); syncHint(); save();
   }
 
   function selectNode(id) {
@@ -721,7 +728,7 @@
       if (!S.nodes.length) return;
       snapshot();
       S.nodes = []; S.edges = []; S.sel = null; S.selEdge = null;
-      world.innerHTML = ''; drawEdges(); save();
+      world.innerHTML = ''; drawEdges(); syncHint(); save();
       toast('画布已清空（可撤销）');
     });
     $('cvKey').addEventListener('input', () => {
@@ -795,7 +802,7 @@
     drawEdges();
     applyView();
     $('cvTitle').textContent = S.title;
-    $('cvHint').classList.toggle('hidden', S.nodes.length > 0);
+    syncHint();
   }
 
   // ---------------------------------------------------------------- 初始化
