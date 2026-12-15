@@ -820,6 +820,12 @@
   }
 
   async function boot() {
+    // 从分享链接进来时保留 sharecode：返回创作台 / 刷新都还能过门禁
+    const SC = new URLSearchParams(location.search).get('sharecode') || '';
+    if (SC) {
+      const back = document.querySelector('.cv-back');
+      if (back) back.href = '/?sharecode=' + encodeURIComponent(SC);
+    }
     bindToolbar();
     panZoom();
     await loadConfig();

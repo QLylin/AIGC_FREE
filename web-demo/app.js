@@ -1803,7 +1803,18 @@
   }
 
   // ---------------------------------------------------------------- 初始化
+  // 画布入口要带上分享码：线上分享链接首次访问靠 ?sharecode=xxx 过门禁，
+  // 新标签页直接开 /canvas 不带参数会被平台挡成 403，所以这里把当前 sharecode 透传过去。
+  function syncCanvasEntry() {
+    const sc = new URLSearchParams(location.search).get('sharecode');
+    if (!sc) return;
+    document.querySelectorAll('a.canvas-entry').forEach((a) => {
+      a.href = '/canvas?sharecode=' + encodeURIComponent(sc);
+    });
+  }
+
   async function boot() {
+    syncCanvasEntry();
     loadSettings();
     const BUILD = '20261217c';
     const bt = $('buildTag');
