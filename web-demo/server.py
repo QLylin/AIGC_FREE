@@ -279,6 +279,7 @@ class ComposeIn(BaseModel):
     resolution: str = "720p"
     subtitle_pos: str = "bottom"
     subtitle_size: float = 1.0
+    subtitle_style: str = "classic"
     label: bool = True
     transition: str = "cut"
     fit_audio: bool = True
@@ -618,9 +619,19 @@ class LibApplyIn(BaseModel):
 
 
 @app.get("/api/library")
-async def library_list(request: Request, category: str = "", q: str = "", limit: int = 0):
+async def library_list(request: Request, category: str = "", media: str = "",
+                       q: str = "", limit: int = 0):
     owner = _owner_id(request)
-    items = [e for e in _lib_read() if e.get("owner") == owner]
+    all_items = [e for e in _lib_read() if e.get("owner") == owner]
+    media_counts: dict[str, int] = {"image": 0, "video": 0, "audio": 0}
+    for e in all_items:
+        m = e.get("media") or _lib_media_of(Path(e.get("file") or "x.png"))
+        media_counts[m] = media_counts.get(m, 0) + 1
+    # 先按媒体类型（图片/视频/音频）过滤，分类计数也只统计当前类型，避免切到「视频」还看到图片分类
+    items = all_items
+    if media and media != "all":
+        items = [e for e in items
+                 if (e.get("media") or _lib_media_of(Path(e.get("file") or "x.png"))) == media]
     counts: dict[str, int] = {}
     for e in items:
         key = e.get("category") or "image"
@@ -637,7 +648,10 @@ async def library_list(request: Request, category: str = "", q: str = "", limit:
     total = len(out)
     if limit and limit > 0:
         out = out[:limit]
-    return {"items": out, "total": total, "all_total": len(items), "counts": counts,
+    cat_media = {k: ("video" if k in ("video", "extend", "canvas_video", "final")
+                     else "audio" if k == "audio" else "image") for k in LIB_CATEGORIES}
+    return {"items": out, "total": total, "all_total": len(all_items), "counts": counts,
+            "media_counts": media_counts, "category_media": cat_media,
             "max": LIB_MAX_PER_OWNER, "categories": LIB_CATEGORIES}
 
 
@@ -651,9 +665,16 @@ async def library_file(aid: str):
     path = LIB_DIR / Path(hit.get("file", "")).name
     if not path.is_file():
         raise HTTPException(404, "资产文件已丢失")
-    media = "image/jpeg" if path.suffix.lower() in (".jpg", ".jpeg") else "image/png"
-    return FileResponse(path, media_type=media,
-                        headers={"Cache-Control": "public, max-age=86400, immutable"})
+    media = hit.get("media") or _lib_media_of(path)
+    mime = {"image": "image/jpeg" if path.suffix.lower() in (".jpg", ".jpeg") else "image/png",
+            "video": "video/mp4", "audio": "audio/mpeg"}.get(media, "application/octet-stream")
+    if path.suffix.lower() == ".webm":
+        mime = "video/webm"
+    if path.suffix.lower() == ".wav":
+        mime = "audio/wav"
+    return FileResponse(path, media_type=mime,
+                        headers={"Cache-Control": "public, max-age=86400, immutable",
+                                 "Accept-Ranges": "bytes"})
 
 
 @app.post("/api/library/save")
@@ -664,7 +685,7 @@ async def library_save(req: LibSaveIn, request: Request):
     src = (d / name) if (d and name) else None
     if not d or not src or not src.is_file():
         raise HTTPException(404, "找不到要保存的图片，先生成一次")
-    cat = req.category if req.category in LIB_CATEGORIES else "image"
+    cat = req.category if req.category in LIB_CATEGORIES else _lib_category_of(src)
     entry = _lib_add(src, request, prompt=req.prompt, category=cat,
                      label=req.label or LIB_CATEGORIES.get(cat, "图片"), source="创作台",
                      engine=req.engine, model=req.model, ratio=req.ratio,
@@ -681,74 +702,70 @@ async def library_import_session(request: Request, session_id: str = ""):
     if not d:
         raise HTTPException(404, "会话不存在或已过期")
     info = _scan_assets(d)
-    added = 0
+    meta = info.get("meta") or {}
+    scene_meta = meta.get("scene") or {}
+    before = {e.get("origin") for e in _lib_read() if e.get("owner") == _owner_id(request)}
+
+    def add(rel_name: str, **kw) -> None:
+        src = d / rel_name
+        if not src.is_file():
+            return
+        _lib_add(src, request, session_id=d.name, origin=_lib_origin(d, src), **kw)
+
     for k, a in (info.get("images") or {}).items():
-        before = {e.get("origin") for e in _lib_read() if e.get("owner") == _owner_id(request)}
-        _lib_add(d / a["name"], request, prompt=(info.get("meta") or {}).get("scene", {}).get(k, {}).get("image_prompt", ""),
-                 category="image", label="分镜首帧", ratio="", scene_index=int(k),
-                 session_id=d.name, origin=_lib_origin(d, d / a["name"]))
-        after = {e.get("origin") for e in _lib_read() if e.get("owner") == _owner_id(request)}
-        if after - before:
-            added += 1
+        add(a["name"], prompt=scene_meta.get(k, {}).get("image_prompt", ""),
+            category="image", label="分镜首帧", ratio="", scene_index=int(k))
     for k, a in (info.get("endframes") or {}).items():
-        before = {e.get("origin") for e in _lib_read() if e.get("owner") == _owner_id(request)}
-        _lib_add(d / a["name"], request, prompt=(info.get("meta") or {}).get("scene", {}).get(k, {}).get("end_prompt", ""),
-                 category="endframe", label="分镜尾帧", scene_index=int(k),
-                 session_id=d.name, origin=_lib_origin(d, d / a["name"]))
-        after = {e.get("origin") for e in _lib_read() if e.get("owner") == _owner_id(request)}
-        if after - before:
-            added += 1
+        add(a["name"], prompt=scene_meta.get(k, {}).get("end_prompt", ""),
+            category="endframe", label="分镜尾帧", scene_index=int(k))
     for k, lst in (info.get("candidates") or {}).items():
         for c in lst:
-            before = {e.get("origin") for e in _lib_read() if e.get("owner") == _owner_id(request)}
-            _lib_add(d / c["name"], request, prompt="", category="card",
-                     label=f"抽卡候选 {int(c.get('k') or 0) + 1}", scene_index=int(k),
-                     session_id=d.name, origin=_lib_origin(d, d / c["name"]))
-            after = {e.get("origin") for e in _lib_read() if e.get("owner") == _owner_id(request)}
-            if after - before:
-                added += 1
+            add(c["name"], prompt="", category="card",
+                label=f"抽卡候选 {int(c.get('k') or 0) + 1}", scene_index=int(k))
+    for k, a in (info.get("videos") or {}).items():
+        add(a["name"], prompt=scene_meta.get(k, {}).get("motion_prompt", ""),
+            category="video", label=f"第 {k} 幕镜头", scene_index=int(k))
+    for k, a in (info.get("audios") or {}).items():
+        add(a["name"], prompt=scene_meta.get(k, {}).get("narration", ""),
+            category="audio", label=f"第 {k} 幕配音", scene_index=int(k))
+    if info.get("final"):
+        add((info["final"])["name"], prompt=meta.get("topic") or "", category="final",
+            label="成片", source="创作台")
+    after = {e.get("origin") for e in _lib_read() if e.get("owner") == _owner_id(request)}
+    added = len(after - before)
     total = len([e for e in _lib_read() if e.get("owner") == _owner_id(request)])
     return {"ok": True, "added": added, "total": total}
 
 
 @app.post("/api/library/upload")
 async def library_upload(request: Request, file: UploadFile = File(...), prompt: str = ""):
-    """从本机上传一张图存入资产库。"""
+    """从本机上传图片 / 视频 / 音频存入资产库。"""
     data = await file.read()
     if not data:
         raise HTTPException(400, "文件是空的")
-    if len(data) > 20 * 1024 * 1024:
-        raise HTTPException(400, "图片过大（上限 20MB）")
     ext = Path(file.filename or "upload.png").suffix.lower()
-    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
-        raise HTTPException(400, "只支持 png / jpg / webp 图片")
-    with _lib_lock:
-        LIB_DIR.mkdir(parents=True, exist_ok=True)
-        aid = "as-" + uuid.uuid4().hex[:12]
-        name = aid + ext
-        (LIB_DIR / name).write_bytes(data)
-        items = _lib_read()
-        entry = {
-            "id": aid, "owner": _owner_id(request), "file": name, "origin": f"upload/{name}",
-            "prompt": (prompt or Path(file.filename or "").stem)[:600], "label": "手动上传",
-            "category": "upload", "source": "上传", "engine": "", "model": "",
-            "ratio": "", "session_id": "", "scene_index": None,
-            "created_at": time.time(), "bytes": len(data), "favorite": False,
-        }
-        items.append(entry)
-        mine = [e for e in items if e.get("owner") == entry["owner"]]
-        if len(mine) > LIB_MAX_PER_OWNER:
-            drop = sorted([e for e in mine if not e.get("favorite")],
-                          key=lambda e: e.get("created_at") or 0)[:len(mine) - LIB_MAX_PER_OWNER]
-            drop_ids = {e["id"] for e in drop}
-            for e in drop:
-                try:
-                    (LIB_DIR / Path(e.get("file", "")).name).unlink(missing_ok=True)
-                except Exception:  # noqa: BLE001
-                    pass
-            items = [e for e in items if e.get("id") not in drop_ids]
-        _lib_write(items)
-        return {"ok": True, "item": _lib_public(entry)}
+    if ext not in LIB_EXT_MEDIA:
+        raise HTTPException(400, "只支持图片（png/jpg/webp）、视频（mp4/webm/mov）或音频（mp3/wav/m4a）")
+    media = LIB_EXT_MEDIA[ext]
+    limit_mb = {"image": 20, "video": 120, "audio": 30}[media]
+    if len(data) > limit_mb * 1024 * 1024:
+        raise HTTPException(400, f"{LIB_MEDIA_LABEL[media]}过大（上限 {limit_mb}MB）")
+    LIB_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = LIB_DIR / ("_up-" + uuid.uuid4().hex[:12] + ext)
+    try:
+        tmp.write_bytes(data)
+        entry = _lib_add_owner(
+            tmp, _owner_id(request),
+            prompt=prompt or Path(file.filename or "").stem, label="手动上传",
+            category="upload", source="上传", origin=f"upload/{tmp.name}", media=media)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001
+            pass
+    if not entry:
+        raise HTTPException(500, "写入资产库失败")
+    return {"ok": True, "item": entry}
 
 
 @app.post("/api/library/delete")
@@ -793,15 +810,26 @@ async def library_apply(req: LibApplyIn, request: Request):
     d = _lib_source_dir(req.session_id)
     if not d:
         raise HTTPException(404, "会话不存在或已过期，请先新建创作/画布")
-    if (req.kind or "ref") == "canvas":
+    media = hit.get("media") or _lib_media_of(src)
+    kind = (req.kind or "ref").lower()
+    if kind == "audio":
+        if media != "audio":
+            raise HTTPException(400, "只有音频资产可以设为背景音乐")
+        dest = d / "bgm.mp3"
+        shutil.copyfile(src, dest)
+        _remember(d, 0, bgm=dest.name)
+        return {"ok": True, "kind": "audio", "file": dest.name, "url": _asset_url(d.name, dest.name)}
+    if media != "image":
+        raise HTTPException(400, "只有图片资产可以用作参考图 / 加入画布")
+    if kind == "canvas":
         dest = d / f"lib-{hit['id']}.png"
         shutil.copyfile(src, dest)
-        return {"ok": True, "file": dest.name, "url": _asset_url(d.name, dest.name),
+        return {"ok": True, "kind": "canvas", "file": dest.name, "url": _asset_url(d.name, dest.name),
                 "prompt": hit.get("prompt") or "", "ratio": hit.get("ratio") or "16:9"}
     scene = int(req.scene or 0)
     dest = d / (f"ref-s{scene}.png" if scene and 1 <= scene <= 24 else "ref.png")
     shutil.copyfile(src, dest)
-    return {"ok": True, "file": dest.name, "url": _asset_url(d.name, dest.name),
+    return {"ok": True, "kind": "ref", "file": dest.name, "url": _asset_url(d.name, dest.name),
             "scene": scene if 1 <= scene <= 24 else 0}
 
 
@@ -817,6 +845,7 @@ async def config():
         "resolutions": RESOLUTIONS,
         "durations": DURATIONS,
         "subtitle_styles": SUBTITLE_STYLES,
+        "subtitle_themes": [{"v": k, "t": v["t"]} for k, v in media.SUBTITLE_THEMES.items()],
         "transitions": TRANSITIONS,
         "default_models": {
             "image": pipeline.IMAGE_MODEL,
@@ -972,8 +1001,24 @@ LIB_DIR = WORK_ROOT / "_assets"
 LIB_INDEX = LIB_DIR / "index.json"
 LIB_MAX_PER_OWNER = 300
 LIB_CATEGORIES = {"image": "分镜首帧", "card": "抽卡候选", "endframe": "分镜尾帧",
-                  "canvas": "画布出图", "upload": "手动上传"}
+                  "canvas": "画布出图", "upload": "手动上传",
+                  "video": "分镜镜头", "extend": "延长镜头", "canvas_video": "画布视频",
+                  "audio": "旁白配音", "final": "成片"}
+# 每类资产允许的扩展名：入库时按后缀判断媒体类型，列表按「图片/视频/音频」筛选
+LIB_MEDIA_EXTS = {"image": (".png", ".jpg", ".jpeg", ".webp"),
+                  "video": (".mp4", ".webm", ".mov"),
+                  "audio": (".mp3", ".wav", ".m4a")}
+LIB_EXT_MEDIA = {ext: m for m, exts in LIB_MEDIA_EXTS.items() for ext in exts}
+LIB_MEDIA_LABEL = {"image": "图片", "video": "视频", "audio": "音频"}
 _lib_lock = threading.Lock()
+
+
+def _lib_media_of(p: Path) -> str:
+    return LIB_EXT_MEDIA.get(p.suffix.lower(), "image")
+
+
+def _lib_category_of(p: Path) -> str:
+    return {"video": "video", "audio": "audio"}.get(_lib_media_of(p), "image")
 
 
 def _owner_id(request: Request) -> str:
@@ -1005,8 +1050,10 @@ def _lib_write(items: list[dict]) -> None:
 
 def _lib_public(e: dict) -> dict:
     cat = e.get("category") or "image"
+    media = e.get("media") or _lib_media_of(Path(e.get("file") or "x.png"))
     return {
         "id": e.get("id"), "url": f"/api/library/file/{e.get('id')}",
+        "media": media, "media_name": LIB_MEDIA_LABEL.get(media, "图片"),
         "prompt": e.get("prompt") or "", "label": e.get("label") or "",
         "category": cat, "category_name": LIB_CATEGORIES.get(cat, "图片"),
         "source": e.get("source") or "创作台",
@@ -1027,14 +1074,18 @@ def _lib_origin(d: Path, p: Path) -> str:
     return f"{d.name}/{p.name}@{ns}"
 
 
-def _lib_add(src: Path, request: Request, *, prompt: str = "", category: str = "image",
-             label: str = "", source: str = "创作台", engine: str = "", model: str = "",
-             ratio: str = "", session_id: str = "", scene_index: int | None = None,
-             origin: str = "") -> dict | None:
+def _lib_add_owner(src: Path, owner: str, *, prompt: str = "", category: str = "image",
+                   label: str = "", source: str = "创作台", engine: str = "", model: str = "",
+                   ratio: str = "", session_id: str = "", scene_index: int | None = None,
+                   origin: str = "", media: str = "") -> dict | None:
     if not src.is_file():
         return None
-    owner = _owner_id(request)
+    owner = re.sub(r"[^A-Za-z0-9_-]", "", owner or "local")[:64] or "local"
     origin = origin or _lib_origin(src.parent, src)
+    ext = src.suffix.lower()
+    media = media if media in LIB_MEDIA_EXTS else _lib_media_of(src)
+    if ext not in LIB_MEDIA_EXTS["image"] + LIB_MEDIA_EXTS["video"] + LIB_MEDIA_EXTS["audio"]:
+        ext = ".png"
     with _lib_lock:
         items = _lib_read()
         for e in items:
@@ -1042,7 +1093,6 @@ def _lib_add(src: Path, request: Request, *, prompt: str = "", category: str = "
                 return _lib_public(e)
         LIB_DIR.mkdir(parents=True, exist_ok=True)
         aid = "as-" + uuid.uuid4().hex[:12]
-        ext = src.suffix.lower() if src.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") else ".png"
         name = aid + ext
         try:
             shutil.copyfile(src, LIB_DIR / name)
@@ -1050,7 +1100,7 @@ def _lib_add(src: Path, request: Request, *, prompt: str = "", category: str = "
             logger.warning("资产库复制文件失败：%s", src, exc_info=True)
             return None
         entry = {
-            "id": aid, "owner": owner, "file": name, "origin": origin,
+            "id": aid, "owner": owner, "file": name, "origin": origin, "media": media,
             "prompt": (prompt or "").strip()[:600], "label": (label or "").strip()[:40],
             "category": category if category in LIB_CATEGORIES else "image",
             "source": source, "engine": engine, "model": model, "ratio": ratio,
@@ -1075,6 +1125,10 @@ def _lib_add(src: Path, request: Request, *, prompt: str = "", category: str = "
         return _lib_public(entry)
 
 
+def _lib_add(src: Path, request: Request, **kw) -> dict | None:
+    return _lib_add_owner(src, _owner_id(request), **kw)
+
+
 def _lib_find(request: Request, aid: str) -> dict | None:
     owner = _owner_id(request)
     for e in _lib_read():
@@ -1093,14 +1147,25 @@ def _lib_source_dir(session_id: str) -> Path | None:
 def _lib_save_generated(d: Path, request: Request, file_path: Path, *, prompt: str,
                         category: str, label: str, engine: str = "", model: str = "",
                         ratio: str = "", scene_index: int | None = None,
-                        source: str = "创作台") -> None:
+                        source: str = "创作台", media: str = "") -> None:
     """生成接口的自动入库钩子：失败只记日志，绝不影响出图响应。"""
-    if not _lib_autosave(request):
+    _lib_save_job(d, _owner_id(request), _lib_autosave(request), file_path, prompt=prompt,
+                  category=category, label=label, engine=engine, model=model, ratio=ratio,
+                  scene_index=scene_index, source=source, media=media)
+
+
+def _lib_save_job(d: Path, owner: str | None, autosave: bool, file_path: Path, *, prompt: str,
+                  category: str, label: str, engine: str = "", model: str = "",
+                  ratio: str = "", scene_index: int | None = None,
+                  source: str = "创作台", media: str = "") -> None:
+    """后台任务（视频/延长）没有 Request，用提交任务时记下的 owner/autosave 入库。"""
+    if not autosave or not owner:
         return
     try:
-        _lib_add(file_path, request, prompt=prompt, category=category, label=label,
-                 source=source, engine=engine, model=model, ratio=ratio,
-                 session_id=d.name, scene_index=scene_index, origin=_lib_origin(d, file_path))
+        _lib_add_owner(file_path, owner, prompt=prompt, category=category, label=label,
+                       source=source, engine=engine, model=model, ratio=ratio,
+                       session_id=d.name, scene_index=scene_index,
+                       origin=_lib_origin(d, file_path), media=media)
     except Exception:  # noqa: BLE001
         logger.warning("资产库自动入库失败", exc_info=True)
 
@@ -1278,7 +1343,7 @@ async def shot_endframe(req: ShotIn, request: Request):
 
 
 @app.post("/api/shot/audio")
-async def shot_audio(req: ShotIn):
+async def shot_audio(req: ShotIn, request: Request):
     """合成一幕的旁白，并回传实测时长（字幕与补帧都要按它对齐）。"""
     d = _session_dir(req.session_id)
     if not d:
@@ -1300,6 +1365,10 @@ async def shot_audio(req: ShotIn):
         raise HTTPException(502, "配音接口返回成功，但没有拿到音频文件")
 
     _remember(d, req.index, audio={str(req.index): round(scene.duration, 3)})
+    _lib_save_generated(d, request, d / f"audio-{req.index}.mp3", prompt=text[:200],
+                        category="audio", label=f"第 {req.index} 幕配音",
+                        engine=pipeline.engine_of(cfg, "audio"), model=cfg.tts_model,
+                        scene_index=req.index, media="audio")
     info = _scan_assets(d)
     return {"ok": True, "index": req.index, "duration": round(scene.duration, 3),
             "engine": pipeline.engine_of(cfg, "audio"), "model": cfg.tts_model,
@@ -1328,7 +1397,7 @@ def _build_scene(d: Path, req: ShotIn) -> pipeline.Scene:
 
 
 @app.post("/api/shot/video")
-async def shot_video(req: ShotIn):
+async def shot_video(req: ShotIn, request: Request):
     """以本幕画面为首帧生成镜头。走异步任务 + 批量轮询。"""
     d = _session_dir(req.session_id)
     if not d:
@@ -1340,7 +1409,8 @@ async def shot_video(req: ShotIn):
     JOBS[job_id] = {"status": "queued", "message": "已提交，等待并发位…", "index": req.index,
                     "session_id": req.session_id, "created_at": int(time.time()),
                     "url": None, "error": None, "duration": None, "kind": "video",
-                    "engine": pipeline.engine_of(cfg, "video"), "model": cfg.video_model}
+                    "engine": pipeline.engine_of(cfg, "video"), "model": cfg.video_model,
+                    "owner": _owner_id(request), "autosave": _lib_autosave(request)}
     asyncio.create_task(_run_video_job(job_id, d, cfg, scene, "video"))
     _persist_jobs()
     return {"job_id": job_id, "status": "queued", "index": req.index,
@@ -1348,7 +1418,7 @@ async def shot_video(req: ShotIn):
 
 
 @app.post("/api/shot/extend")
-async def shot_extend(req: ShotIn):
+async def shot_extend(req: ShotIn, request: Request):
     """视频延长：抽上一段的末帧当首帧，再续一段，接在同一幕后面。"""
     d = _session_dir(req.session_id)
     if not d:
@@ -1371,7 +1441,8 @@ async def shot_extend(req: ShotIn):
     JOBS[job_id] = {"status": "queued", "message": "已提交，等待并发位…", "index": req.index,
                     "session_id": req.session_id, "created_at": int(time.time()),
                     "url": None, "error": None, "duration": None, "kind": "extend",
-                    "part": len(parts) + 1}
+                    "part": len(parts) + 1,
+                    "owner": _owner_id(request), "autosave": _lib_autosave(request)}
     asyncio.create_task(_run_video_job(job_id, d, cfg, scene, "extend"))
     _persist_jobs()
     return {"job_id": job_id, "status": "queued", "index": req.index, "part": len(parts) + 1}
@@ -1419,6 +1490,14 @@ async def _run_video_job(job_id: str, d: Path, cfg: PipelineConfig, scene: pipel
                    url=_video_url(d.name, meta, parts), duration=total,
                    parts=len(parts))
         logger.info("镜头任务 %s 完成（第 %s 幕，%s 段）", job_id, scene.index, len(parts))
+        # 镜头自动存入资产库（后台任务没有 Request，用提交时记下的 owner/autosave）
+        saved = dest if kind == "extend" else (parts[0] if parts else dest)
+        _lib_save_job(d, job.get("owner"), bool(job.get("autosave")), saved,
+                      prompt=(scene.motion_prompt or "")[:300],
+                      category="extend" if kind == "extend" else "video",
+                      label=f"第 {scene.index} 幕" + ("延长镜头" if kind == "extend" else "镜头"),
+                      engine=pipeline.engine_of(cfg, "video"), model=cfg.video_model,
+                      ratio=cfg.ratio, scene_index=scene.index, media="video")
     except PipelineError as exc:
         job.update(status="failed", error=str(exc), message="镜头生成失败")
         logger.warning("镜头任务 %s 失败：%s", job_id, exc)
@@ -1529,7 +1608,7 @@ async def clear_ref(sid: str, req: RefClearIn):
 
 
 @app.post("/api/compose")
-async def compose_session(req: ComposeIn):
+async def compose_session(req: ComposeIn, request: Request):
     """把已生成的镜头与配音合成成片（不再调用任何付费接口）。"""
     d = _session_dir(req.session_id)
     if not d:
@@ -1578,6 +1657,7 @@ async def compose_session(req: ComposeIn):
             media.ComposeOptions(
                 ratio=req.ratio, resolution=req.resolution, subtitle=req.subtitle,
                 subtitle_pos=req.subtitle_pos, subtitle_size=req.subtitle_size,
+                subtitle_style=req.subtitle_style if req.subtitle_style in media.SUBTITLE_THEMES else "classic",
                 label=req.label, transition=req.transition, fit_audio=req.fit_audio,
                 bgm=bgm, bgm_volume=req.bgm_volume, crf=req.crf, clean_export=req.clean_export,
             ), d, FONT)
@@ -1589,6 +1669,9 @@ async def compose_session(req: ComposeIn):
         "size": out["size"], "width": out["width"], "height": out["height"],
         "ts": int(time.time()), "clean": bool(out.get("clean")),
     })
+    _lib_save_generated(d, request, d / "final.mp4", prompt=(meta.get("topic") or "")[:200],
+                        category="final", label="成片", engine="ffmpeg", model="",
+                        ratio=req.ratio, media="video")
     return {"ok": True, "url": f"/api/asset/{d.name}/{Path(out['path']).name}",
             "clean_url": (f"/api/asset/{d.name}/{Path(out['clean']).name}" if out.get("clean") else None),
             "srt_url": f"/api/asset/{d.name}/subs.srt",
@@ -1643,6 +1726,7 @@ class CanvasNodeIn(BaseModel):
     ref: str = ""                # 参考图文件名（同画布目录内）
     seed: int | None = None
     api_key: str = ""
+    unique: bool = False         # 每次生成独立文件名，保留节点历史版本不互相覆盖
 
 
 def _canvas_cfg(req: "CanvasNodeIn", key: str) -> PipelineConfig:
@@ -1659,7 +1743,8 @@ def _canvas_cfg(req: "CanvasNodeIn", key: str) -> PipelineConfig:
 
 def _node_name(req: "CanvasNodeIn", ext: str) -> str:
     nid = re.sub(r"[^A-Za-z0-9_-]", "", req.node_id or "")[:32] or uuid.uuid4().hex[:8]
-    return f"node-{nid}.{ext}"
+    tail = ("-" + uuid.uuid4().hex[:6]) if req.unique else ""
+    return f"node-{nid}{tail}.{ext}"
 
 
 def _asset_url(dir_name: str, name: str) -> str:
@@ -1940,7 +2025,7 @@ async def canvas_node(req: CanvasNodeIn, request: Request):
         eng = pipeline.engine_of(cfg, "image")
         _lib_save_generated(d, request, dest, prompt=prompt, category="canvas",
                             label="画布出图", source="画布", engine=eng,
-                            model=cfg.image_model, ratio=cfg.ratio)
+                            model=cfg.image_model, ratio=cfg.ratio, media="image")
         return {"url": _asset_url(d.name, dest.name), "file": dest.name,
                 "engine": eng, "model": cfg.image_model}
 
@@ -1962,9 +2047,13 @@ async def canvas_node(req: CanvasNodeIn, request: Request):
                 dest.write_bytes(resp.content)
         except pipeline.PipelineError as exc:
             raise HTTPException(400, str(exc))
+        eng_a = pipeline.engine_of(cfg, "audio")
+        _lib_save_generated(d, request, dest, prompt=text[:200], category="audio",
+                            label="画布配音", source="画布", engine=eng_a,
+                            model=cfg.tts_model, media="audio")
         return {"url": _asset_url(d.name, dest.name), "file": dest.name,
                 "duration": media.duration_of(dest, max(1.0, req.duration)),
-                "engine": pipeline.engine_of(cfg, "audio"), "model": cfg.tts_model}
+                "engine": eng_a, "model": cfg.tts_model}
 
     if kind == "video":
         first = d / Path(req.first).name if req.first else None
@@ -2001,9 +2090,13 @@ async def canvas_node(req: CanvasNodeIn, request: Request):
             raise HTTPException(400, str(exc))
         if not dest.is_file():
             raise HTTPException(500, "镜头生成失败：未产出文件")
+        eng_v = pipeline.engine_of(cfg, "video")
+        _lib_save_generated(d, request, dest, prompt=prompt[:200], category="canvas_video",
+                            label="画布视频", source="画布", engine=eng_v,
+                            model=cfg.video_model, ratio=cfg.ratio, media="video")
         return {"url": _asset_url(d.name, dest.name), "file": dest.name,
                 "duration": round(media.duration_of(dest, scene.duration), 2),
-                "engine": pipeline.engine_of(cfg, "video"), "model": cfg.video_model}
+                "engine": eng_v, "model": cfg.video_model}
 
     raise HTTPException(400, f"未知节点类型：{req.kind}")
 

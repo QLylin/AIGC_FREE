@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>智绘工坊 · AI 视频创作台</title>
 <script async src="https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-analytics@latest/lib/analytics.global.js"></script>
-<link rel="stylesheet" href="./styles.css?v=20261219a" />
+<link rel="stylesheet" href="./styles.css?v=20261219d" />
 </head>
 <body class="auth-locked">
 <div class="auth-gate" id="authGate">
@@ -210,6 +210,7 @@
       <section class="pblock">
         <div class="pblock-head"><span>成片设置</span></div>
         <div class="field"><span>字幕位置</span><div class="chips" id="subtitleChips"></div></div>
+        <div class="field"><span>字幕样式</span><div class="chips" id="subThemeChips"></div></div>
         <div class="field"><span>字幕字号 <b id="subSizeVal" class="value">1.0×</b></span>
           <input type="range" id="subSize" min="0.7" max="1.6" step="0.1" value="1" />
         </div>
@@ -276,19 +277,20 @@
   <div class="asset-mask" data-aclose="1"></div>
   <div class="asset-sheet">
     <header class="asset-head">
-      <div class="asset-title"><b>资产库</b><span id="assetSummary">生成过的图会自动储存在这里，跨会话、重启后仍在</span></div>
+      <div class="asset-title"><b>资产库</b><span id="assetSummary">生成过的图 / 视频 / 配音 / 成片会自动储存在这里，跨会话、重启后仍在</span></div>
       <div class="asset-tools">
         <label class="asset-auto" title="开启后，每次文生图 / 抽卡 / 尾帧 / 画布出图都会自动存入资产库">
           <input type="checkbox" id="assetAuto" checked /><span>生成时自动存入</span>
         </label>
         <button class="btn ghost asset-up" id="assetImport" title="把当前创作会话里已出过的图（含之前生成的）补存进资产库">存入当前会话图片</button>
         <input class="asset-search" id="assetSearch" type="search" placeholder="搜提示词 / 模型…" />
-        <label class="btn ghost asset-up" title="从本机选图片存入资产库">
-          <input type="file" id="assetUpload" accept="image/png,image/jpeg,image/webp" multiple hidden />上传图片
+        <label class="btn ghost asset-up" title="从本机选图片 / 视频 / 音频存入资产库">
+          <input type="file" id="assetUpload" accept="image/png,image/jpeg,image/webp,video/mp4,video/webm,video/quicktime,audio/mpeg,audio/wav,audio/mp4" multiple hidden />上传素材
         </label>
         <button class="icon-btn" id="assetClose" title="关闭">×</button>
       </div>
     </header>
+    <div class="asset-filters asset-media" id="assetMedia"></div>
     <div class="asset-filters" id="assetFilters"></div>
     <div class="asset-grid" id="assetGrid"><div class="asset-empty">加载中…</div></div>
   </div>
@@ -297,6 +299,6 @@
 <div class="toast hidden" id="toast"></div>
 <script src="./vendor/workbuddy-cloud-sdk.js?v=20261218e"></script>
 <script src="./cloud.js?v=20261218e"></script>
-<script src="./app.js?v=20261219a"></script>
+<script src="./app.js?v=20261219c"></script>
 </body>
 </html>

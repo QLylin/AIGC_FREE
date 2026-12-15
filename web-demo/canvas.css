@@ -284,3 +284,19 @@ a { color: var(--accent); text-decoration: none; }
 .cv-export-body { padding: 16px 18px 20px; display: grid; place-items: center; background: #0e1220; }
 .cv-export-body video { max-width: 100%; max-height: 62vh; border-radius: 10px; display: block; background: #000; }
 .cv-dl { text-decoration: none; display: inline-flex; align-items: center; }
+
+/* 节点多版本切换条 + 图像节点参考图行 */
+.node-thumb { position: relative; }
+.node-vers { position: absolute; left: 6px; right: 6px; bottom: 6px; display: flex; align-items: center;
+  justify-content: space-between; background: rgba(14, 18, 32, .62); color: #fff; border-radius: 7px;
+  padding: 2px 4px; font-size: 10.5px; backdrop-filter: blur(2px); }
+.node-vers button { width: 20px; height: 20px; border: 0; border-radius: 5px; background: rgba(255, 255, 255, .14);
+  color: #fff; cursor: pointer; font-size: 13px; line-height: 1; display: grid; place-items: center; }
+.node-vers button:hover { background: rgba(255, 255, 255, .28); }
+.node-vers span { font-variant-numeric: tabular-nums; }
+.node-ref { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; font-size: 10.5px; color: var(--muted); }
+.node-ref .node-ref-on { display: inline-flex; align-items: center; gap: 4px; color: var(--accent); font-weight: 500; }
+.node-ref .node-ref-on img { width: 20px; height: 20px; border-radius: 4px; object-fit: cover; border: 1px solid var(--line); }
+.node-ref .node-ref-off { color: var(--muted); }
+.node-ref .mini { padding: 3px 7px; font-size: 10.5px; }
+.node-ref .mini.ghost { background: transparent; color: var(--muted); border: 1px solid var(--line); }

@@ -180,10 +180,26 @@ def write_srt(items: list[tuple[float, float, str]], path: Path) -> Path:
     return path
 
 
+# 字幕主题：改的是 ASS 样式行（颜色 / 描边 / 底框），位置与字号仍由 pos/size 控制
+# ASS 颜色是 &HAABBGGRR（AA=00 不透明，FF 全透明）
+SUBTITLE_THEMES = {
+    "classic": {"t": "经典白字", "primary": "&H00FFFFFF", "outline": "&H00101010",
+                "back": "&H64000000", "bold": 0, "border": 1, "ow": 1.6, "shadow": 0.6, "pad": 0},
+    "bar":     {"t": "电影底栏", "primary": "&H00FFFFFF", "outline": "&H66000000",
+                "back": "&H66000000", "bold": 0, "border": 3, "ow": 12, "shadow": 0, "pad": -6},
+    "yellow":  {"t": "醒目黄字", "primary": "&H0000E5FF", "outline": "&H00101010",
+                "back": "&H96000000", "bold": -1, "border": 1, "ow": 2.8, "shadow": 1.2, "pad": 0},
+    "card":    {"t": "白底黑字", "primary": "&H00101010", "outline": "&H00F4F4F4",
+                "back": "&H00F4F4F4", "bold": 0, "border": 3, "ow": 11, "shadow": 0, "pad": -4},
+}
+
+
 def write_ass(items: list[tuple[float, float, str]], path: Path, tw: int, th: int,
-              font_size: float, pos: str = "bottom", font_name: str = "SimHei") -> Path:
+              font_size: float, pos: str = "bottom", font_name: str = "SimHei",
+              theme: str = "classic") -> Path:
     """烧进画面用的 ASS：显式写死 PlayRes，字号才是「像素」，不会被 libass 按 288 行再放大。"""
-    margin_v = int(th * 0.045)
+    st = SUBTITLE_THEMES.get(theme or "classic") or SUBTITLE_THEMES["classic"]
+    margin_v = max(18, int(th * 0.045) + int(st["pad"]))
     align = 2 if pos == "bottom" else 5
     head = (
         "[Script Info]\nScriptType: v4.00+\n"
@@ -193,8 +209,9 @@ def write_ass(items: list[tuple[float, float, str]], path: Path, tw: int, th: in
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour,"
         " Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline,"
         " Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: Default,{font_name},{font_size:.1f},&H00FFFFFF,&H00FFFFFF,&H00101010,&H64000000,"
-        f"0,0,0,0,100,100,0.6,0,1,1.6,0.6,{align},60,60,{margin_v},1\n\n"
+        f"Style: Default,{font_name},{font_size:.1f},{st['primary']},&H00FFFFFF,{st['outline']},"
+        f"{st['back']},{st['bold']},0,0,0,100,100,0.6,0,{st['border']},{st['ow']},{st['shadow']},"
+        f"{align},60,60,{margin_v},1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
@@ -243,6 +260,7 @@ class ComposeOptions:
     subtitle: str = "zh"          # zh / none
     subtitle_size: float = 1.0    # 字号倍率
     subtitle_pos: str = "bottom"  # bottom / middle
+    subtitle_style: str = "classic"  # classic / bar / yellow / card
     label: bool = True            # 烧「AI生成」标识
     transition: str = "cut"       # cut / fade
     fit_audio: bool = True        # 旁白比镜头长时，用末帧补足画面
@@ -402,7 +420,8 @@ def compose(clips: list[Clip], opts: ComposeOptions, workdir: Path, font: Path) 
 
         if opts.subtitle != "none" and srt.stat().st_size > 0:
             size = max(14, int(th * 0.042 * opts.subtitle_size))
-            ass = write_ass(timeline, workdir / "subs.ass", tw, th, size, opts.subtitle_pos)
+            ass = write_ass(timeline, workdir / "subs.ass", tw, th, size, opts.subtitle_pos,
+                            theme=opts.subtitle_style)
             graph.append(f"[{vlabel}]ass=filename='{_esc(ass)}':fontsdir='{_esc(fontdir)}'[vout]")
             vlabel = "vout"
         vmap = f"[{vlabel}]"
@@ -415,8 +434,11 @@ def compose(clips: list[Clip], opts: ComposeOptions, workdir: Path, font: Path) 
                      f"adelay={ms}|{ms}[a{n}]")
         labels.append(f"[a{n}]")
     voice = None
+    has_bgm = opts.bgm is not None and Path(opts.bgm).is_file()
     if labels:
-        graph.append(f"{''.join(labels)}amix=inputs={len(labels)}:normalize=0,alimiter=limit=0.95[voice]")
+        # 有 BGM 时旁白要拆两路：一路做闪避侧链，一路进最终混音（一路流不能被两个滤镜同时消费）
+        tail = ",asplit=2[voice][vsc]" if has_bgm else "[voice]"
+        graph.append(f"{''.join(labels)}amix=inputs={len(labels)}:normalize=0,alimiter=limit=0.95{tail}")
         voice = "[voice]"
 
     amap = None
@@ -425,7 +447,7 @@ def compose(clips: list[Clip], opts: ComposeOptions, workdir: Path, font: Path) 
         graph.append(f"[{bgm_pos}:a]aresample=48000,atrim=0:{total:.3f},asetpts=PTS-STARTPTS,"
                      f"volume={vol:.3f}[bg0]")
         if voice:
-            graph.append("[bg0][voice]sidechaincompress=threshold=0.035:ratio=8:attack=8:release=320[bg]")
+            graph.append("[bg0][vsc]sidechaincompress=threshold=0.035:ratio=8:attack=8:release=320[bg]")
             graph.append("[voice][bg]amix=inputs=2:normalize=0,alimiter=limit=0.95[aout]")
         else:
             graph.append("[bg0]alimiter=limit=0.95[aout]")

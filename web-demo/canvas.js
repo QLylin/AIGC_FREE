@@ -99,9 +99,25 @@
     return {
       canvasId: S.canvasId, title: S.title, view: S.view,
       nodes: S.nodes.map((n) => ({ id: n.id, type: n.type, x: n.x, y: n.y, data: n.data, out: n.out,
+                                   vers: n.vers || [], vidx: n.vidx || 0,
                                    status: n.status || 'idle', note: n.note || '' })),
       edges: S.edges, seq: S.seq, savedAt: Date.now(),
     };
+  }
+
+  // 载入时规范化节点的历史版本：老数据只有 out，补成 [out]；当前版本以 vidx 为准
+  function normNodes(list) {
+    return (list || []).filter((n) => n && TYPES[n.type]).map((n) => {
+      if (Array.isArray(n.vers) && n.vers.length) {
+        if (typeof n.vidx !== 'number' || n.vidx < 0 || n.vidx >= n.vers.length) n.vidx = 0;
+        n.out = n.vers[n.vidx];
+      } else if (n.out) {
+        n.vers = [n.out]; n.vidx = 0;
+      } else {
+        n.vers = []; n.vidx = 0;
+      }
+      return n;
+    });
   }
 
   function writeLocal() {
@@ -165,7 +181,7 @@
       const d = JSON.parse(raw);
       S.canvasId = d.canvasId || '';
       S.title = d.title || '未命名画布';
-      S.nodes = (d.nodes || []).filter((n) => n && TYPES[n.type]);
+      S.nodes = normNodes(d.nodes);
       S.edges = d.edges || [];
       S.view = d.view || S.view;
       S.seq = d.seq || S.nodes.length + 1;
@@ -178,7 +194,7 @@
   function adoptState(st) {
     S.canvasId = st.canvas_id || '';
     S.title = String(st.title || '未命名画布').slice(0, 40) || '未命名画布';
-    S.nodes = (st.nodes || []).filter((n) => n && TYPES[n.type]);
+    S.nodes = normNodes(st.nodes);
     S.edges = (st.edges || []).filter((e) => e && e.from && e.to);
     S.view = (st.view && typeof st.view.k === 'number') ? st.view : { x: 80, y: 60, k: 1 };
     S.seq = Number(st.seq) || S.nodes.length + 1;
@@ -486,6 +502,7 @@
             <select data-f="ratio">${ratioOptions(d.ratio)}</select>
           </label>
         </div>
+        <div class="node-ref" data-refbox>${refBoxHtml(d)}</div>
         <div class="node-thumb empty" data-thumb>未生成</div>
       </div>`;
     } else if (n.type === 'video') {
@@ -529,6 +546,32 @@
       ${TYPES[n.type].ins ? '<span class="port in" data-in title="输入"></span><span class="port-label in">IN</span>' : ''}
       ${TYPES[n.type].outs ? '<span class="port out" data-out title="输出"></span><span class="port-label out">OUT</span>' : ''}
       ${body}`;
+  }
+
+  // 图像节点的参考图选择行：从资产库选一张图，下次运行会带进生图请求
+  function refBoxHtml(d) {
+    return '<button class="mini" data-pickref title="从资产库选一张图作为参考图，保持角色/风格一致">' +
+      (d.ref ? '换参考图' : '选参考图') + '</button>' +
+      (d.ref
+        ? '<span class="node-ref-on" title="' + esc(d.ref) + '">' +
+            (d.refUrl ? '<img src="' + esc(d.refUrl) + '" alt="" />' : '') + '已设参考</span>' +
+          '<button class="mini ghost" data-clearref title="清除参考图">清除</button>'
+        : '<span class="node-ref-off">未设参考图</span>');
+  }
+  function bindRef(el, n) {
+    const box = el.querySelector('[data-refbox]');
+    if (!box) return;
+    box.querySelector('[data-pickref]').addEventListener('click', (ev) => {
+      ev.stopPropagation(); openCvLib('ref', n);
+    });
+    const clr = box.querySelector('[data-clearref]');
+    if (clr) clr.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      delete n.data.ref; delete n.data.refUrl;
+      box.innerHTML = refBoxHtml(n.data); bindRef(el, n);
+      save();
+      toast('已清除参考图');
+    });
   }
 
   function ratioOptions(cur) {
@@ -616,6 +659,7 @@
     });
     const runBtn = el.querySelector('[data-run]');
     if (runBtn) runBtn.addEventListener('click', (ev) => { ev.stopPropagation(); runNode(n, true); });
+    bindRef(el, n);
 
     // 连线
     const outPort = el.querySelector('[data-out]');
@@ -666,6 +710,33 @@
         thumb.textContent = (o.text || '').slice(0, 60) || '空';
       }
     }
+    // 多次生成的节点：缩略图上叠版本切换条（‹ 2/4 ›），切哪版下游就用哪版
+    if (thumb && Array.isArray(n.vers) && n.vers.length > 1) {
+      const bar = document.createElement('div');
+      bar.className = 'node-vers';
+      const cur = (Number(n.vidx) || 0) + 1;
+      bar.innerHTML = '<button data-vprev title="上一个版本">‹</button><span>' + cur + '/' + n.vers.length +
+        '</span><button data-vnext title="下一个版本">›</button>';
+      bar.querySelector('[data-vprev]').addEventListener('click', (ev) => { ev.stopPropagation(); switchVer(n, -1); });
+      bar.querySelector('[data-vnext]').addEventListener('click', (ev) => { ev.stopPropagation(); switchVer(n, 1); });
+      thumb.appendChild(bar);
+    }
+  }
+
+  function setNodeOut(n, out) {
+    const vers = Array.isArray(n.vers) ? n.vers.slice() : [];
+    vers.unshift(out);
+    n.vers = vers.slice(0, 6);   // 只留最近 6 个版本，避免画布状态无限膨胀
+    n.vidx = 0;
+    n.out = n.vers[0];
+  }
+
+  function switchVer(n, delta) {
+    if (!Array.isArray(n.vers) || n.vers.length < 2) return;
+    n.vidx = ((Number(n.vidx) || 0) + delta + n.vers.length) % n.vers.length;
+    n.out = n.vers[n.vidx];
+    paintNode(n); drawEdges(); save();
+    toast('已切换到版本 ' + (n.vidx + 1) + '/' + n.vers.length);
   }
 
   // ---------------------------------------------------------------- 连线
@@ -827,29 +898,30 @@
       if (!prompt) throw new Error('请填写提示词，或先接一个文本节点');
       n.status = 'running'; paintNode(n);
       const d = await api('/api/canvas/node', {
-        ...base, kind: 'image', prompt, model: n.data.model || '',
+        ...base, kind: 'image', prompt, model: n.data.model || '', unique: true,
+        ref: n.data.ref || '', seed: null,
       });
-      n.out = { kind: 'image', url: d.url, file: d.file };
-      n.note = d.engine === 'free' ? '免费出图' : '模型出图';
+      setNodeOut(n, { kind: 'image', url: d.url, file: d.file });
+      n.note = d.engine === 'free' ? (n.data.ref ? '免费出图 · 带参考' : '免费出图') : (n.data.ref ? '模型出图 · 带参考' : '模型出图');
     } else if (n.type === 'audio') {
       const text = (n.data.text || upstreamText(n.id) || '').trim();
       if (!text) throw new Error('请填写旁白，或先接一个文本节点');
       n.status = 'running'; paintNode(n);
       const d = await api('/api/canvas/node', {
-        ...base, kind: 'audio', text, voice: n.data.voice || '', model: n.data.model || '',
+        ...base, kind: 'audio', text, voice: n.data.voice || '', model: n.data.model || '', unique: true,
       });
-      n.out = { kind: 'audio', url: d.url, file: d.file };
+      setNodeOut(n, { kind: 'audio', url: d.url, file: d.file, duration: d.duration });
       n.note = '配音完成';
     } else if (n.type === 'video') {
       const prompt = (n.data.prompt || upstreamText(n.id) || '').trim();
       const imgs = upstreamImages(n.id);
       n.status = 'running'; paintNode(n);
       const d = await api('/api/canvas/node', {
-        ...base, kind: 'video', prompt, model: n.data.model || '',
+        ...base, kind: 'video', prompt, model: n.data.model || '', unique: true,
         duration: Number(n.data.duration || 5), resolution: n.data.resolution || '720p',
         camera: n.data.camera || '', first: imgs[0] || '', last: imgs[1] || '',
       });
-      n.out = { kind: 'video', url: d.url, file: d.file, duration: d.duration };
+      setNodeOut(n, { kind: 'video', url: d.url, file: d.file, duration: d.duration });
       n.note = d.engine === 'free' ? '免费出片' : '模型出片';
     }
     n.status = 'ok';
@@ -1013,7 +1085,7 @@
     } else {
       const text = addNode('text', 70, 200, { text: '晨光下的手冲咖啡，蒸汽缓缓上升，琥珀色暖调' });
       const a = addNode('image', 400, 130, { prompt: 'a pour-over coffee on a wooden table, golden morning light, cinematic still' });
-      const b = addNode('image', 400, 400, { prompt: 'the empty cup at dusk, warm amber glow, quiet ending frame' });
+      const b = addNode('image', 400, 480, { prompt: 'the empty cup at dusk, warm amber glow, quiet ending frame' });
       const vid = addNode('video', 740, 210, { duration: 5, camera: 'pull', resolution: '720p' });
       const out = addNode('out', 1080, 240, {});
       S.edges.push({ id: uid('e'), from: text.id, to: a.id });
@@ -1028,18 +1100,27 @@
   function fitsSoon() { setTimeout(fitView, 30); }
 
   // ---------------------------------------------------------------- 资产库
-  const CVLIB = { items: [], q: '' };
+  const CVLIB = { items: [], q: '', mode: 'add', target: '' };
 
-  async function openCvLib() {
+  async function openCvLib(mode, node) {
+    CVLIB.mode = (mode === 'ref' && node) ? 'ref' : 'add';
+    CVLIB.target = node ? node.id : '';
     $('cvLib').classList.remove('hidden');
+    const sum = $('cvLibSum');
+    if (sum && CVLIB.mode === 'ref') {
+      sum.textContent = '选择一张图作为这个图像节点的参考图：点卡片上的「选为参考图」，下次运行会参考它的角色与风格';
+    }
     await loadCvLib();
   }
-  function closeCvLib() { $('cvLib').classList.add('hidden'); }
+  function closeCvLib() {
+    $('cvLib').classList.add('hidden');
+    CVLIB.mode = 'add'; CVLIB.target = '';
+  }
 
   function renderCvLib() {
     const grid = $('cvLibGrid');
     const sum = $('cvLibSum');
-    if (sum) sum.textContent = CVLIB.items.length
+    if (CVLIB.mode !== 'ref' && sum) sum.textContent = CVLIB.items.length
       ? ('共 ' + CVLIB.items.length + ' 张 · 点「加入画布」生成已就绪的图像节点，可接到视频节点当首帧')
       : '生成过的图会存在这里';
     if (!CVLIB.items.length) {
@@ -1056,7 +1137,8 @@
           (a.favorite ? '<span class="cv-lib-star" title="已收藏">★</span>' : '') + '</div>' +
         '<p class="cv-lib-prompt" title="' + esc(a.prompt || '') + '">' + esc(a.prompt || a.label || '无提示词') + '</p>' +
         '<div class="cv-lib-tags">' + tags.map((t) => '<span>' + esc(t) + '</span>').join('') + '</div>' +
-        '<button class="cv-lib-add" data-ladd="' + esc(a.id) + '">＋ 加入画布</button>' +
+        '<button class="cv-lib-add" data-ladd="' + esc(a.id) + '">' +
+          (CVLIB.mode === 'ref' ? '选为参考图' : '＋ 加入画布') + '</button>' +
         '</article>';
     }).join('');
   }
@@ -1066,7 +1148,7 @@
     if (!grid) return;
     grid.innerHTML = '<div class="cv-lib-empty">加载中…</div>';
     try {
-      const qs = new URLSearchParams({ q: CVLIB.q || '', limit: '120' });
+      const qs = new URLSearchParams({ q: CVLIB.q || '', media: 'image', limit: '120' });
       const res = await cvFetch('/api/library?' + qs.toString(), { cache: 'no-store', headers: libHeaders() }, 3);
       let d = {};
       try { d = await res.json(); } catch (_) { d = {}; }
@@ -1089,7 +1171,12 @@
       let px, py;
       if (S.nodes.length) {
         px = Math.min(...S.nodes.map((x) => x.x));
-        py = Math.max(...S.nodes.map((x) => x.y + 260)) + 30;
+        // 用真实渲染高度算底部，节点带参考图行/多版本后不会按固定 260 估算而叠在一起
+        let bottom = 0;
+        document.querySelectorAll('.node').forEach((el) => {
+          bottom = Math.max(bottom, el.offsetTop + el.offsetHeight);
+        });
+        py = (bottom || Math.max(...S.nodes.map((x) => x.y + 260))) + 30;
       } else {
         const r = stage.getBoundingClientRect();
         const p = toWorld(r.left + r.width * 0.5, r.top + r.height * 0.38);
@@ -1106,15 +1193,38 @@
     }
   }
 
+  async function setNodeRefFromLib(nodeId, id) {
+    const n = nodeById(nodeId);
+    if (!n || n.type !== 'image') { toast('节点已不存在，请重新点「选参考图」', true); return; }
+    try {
+      const cid = await ensureCanvas();
+      const d = await api('/api/library/apply', { id, session_id: cid, kind: 'canvas' });
+      n.data.ref = d.file; n.data.refUrl = d.url;
+      const el = document.querySelector('[data-node="' + n.id + '"]');
+      if (el) {
+        const box = el.querySelector('[data-refbox]');
+        if (box) { box.innerHTML = refBoxHtml(n.data); bindRef(el, n); }
+      }
+      save();
+      closeCvLib();
+      toast('已设为参考图：下次运行这个节点会参考它的角色与风格');
+    } catch (e) {
+      toast('设置参考图失败：' + (e.message || '未知错误'), true);
+    }
+  }
+
   function bindLibUI() {
     if (!$('cvLibBtn')) return;
-    $('cvLibBtn').addEventListener('click', openCvLib);
+    $('cvLibBtn').addEventListener('click', () => openCvLib('add'));
     $('cvLibClose').addEventListener('click', closeCvLib);
     $('cvLib').addEventListener('click', (e) => {
       if (e.target.closest('[data-lclose]')) closeCvLib();
       if (e.target.closest('[data-lretry]')) { loadCvLib(); return; }
       const b = e.target.closest('[data-ladd]');
-      if (b && !b.disabled) addAssetToCanvas(b.dataset.ladd);
+      if (b && !b.disabled) {
+        if (CVLIB.mode === 'ref') setNodeRefFromLib(CVLIB.target, b.dataset.ladd);
+        else addAssetToCanvas(b.dataset.ladd);
+      }
     });
     let libT = null;
     $('cvLibSearch').addEventListener('input', (e) => {

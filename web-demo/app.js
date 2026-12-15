@@ -45,6 +45,7 @@
     tone: 'aigc.p.tone', voice: 'aigc.p.voice', subtitle: 'aigc.p.subtitle',
     imageModel: 'aigc.m.image', videoModel: 'aigc.m.video', ttsModel: 'aigc.m.tts',
     resolution: 'aigc.p.res', subPos: 'aigc.p.subpos', subSize: 'aigc.p.subsize',
+    subStyle: 'aigc.p.substyle',
     labelOn: 'aigc.p.label', transition: 'aigc.p.transition', fitAudio: 'aigc.p.fit',
     bgmVolume: 'aigc.p.bgmvol', cleanExport: 'aigc.p.clean', stylePrefix: 'aigc.p.styleprefix',
     oneClick: 'aigc.p.oneclick',
@@ -70,7 +71,7 @@
       preset: 'siliconflow', base: '', model: '', llmKey: '', mediaKey: '',
       imageModel: '', videoModel: '', ttsModel: '',
       style: 'cinematic', ratio: '16:9', scenes: 3, tone: 'warm', voice: '',
-      subtitle: 'bottom', subSize: 1, resolution: '720p', labelOn: true,
+      subtitle: 'bottom', subSize: 1, subStyle: 'classic', resolution: '720p', labelOn: true,
       transition: 'cut', fitAudio: true, bgmVolume: 0.22, cleanExport: true, stylePrefix: true,
     },
   };
@@ -227,6 +228,7 @@
     s.subtitle = store.get(LS.subtitle, 'bottom');
     s.resolution = store.get(LS.resolution, '720p');
     s.subSize = Number(store.get(LS.subSize, '1')) || 1;
+    s.subStyle = store.get(LS.subStyle, 'classic') || 'classic';
     s.labelOn = store.bool(LS.labelOn, true);
     s.transition = store.get(LS.transition, 'cut');
     s.fitAudio = store.bool(LS.fitAudio, true);
@@ -243,7 +245,7 @@
       mediaKey: LS.mediaKey, imageModel: LS.imageModel, videoModel: LS.videoModel,
       ttsModel: LS.ttsModel,
       style: LS.style, ratio: LS.ratio, scenes: LS.scenes, voice: LS.voice,
-      subtitle: LS.subtitle, resolution: LS.resolution, subSize: LS.subSize,
+      subtitle: LS.subtitle, resolution: LS.resolution, subSize: LS.subSize, subStyle: LS.subStyle,
       labelOn: LS.labelOn, transition: LS.transition, fitAudio: LS.fitAudio,
       bgmVolume: LS.bgmVolume, cleanExport: LS.cleanExport, stylePrefix: LS.stylePrefix,
     };
@@ -340,6 +342,9 @@
     });
     renderChips($('resChips'), RES_OPTIONS, S.settings.resolution, (v) => { saveSetting('resolution', v); renderParamChips(); });
     renderChips($('subtitleChips'), SUB_OPTIONS, S.settings.subtitle, (v) => { saveSetting('subtitle', v); renderParamChips(); });
+    const themes = ((S.config && S.config.subtitle_themes) || []).map((x) => ({ v: x.v, t: x.t }));
+    renderChips($('subThemeChips'), themes.length ? themes : [{ v: 'classic', t: '经典白字' }],
+      S.settings.subStyle, (v) => { saveSetting('subStyle', v); renderParamChips(); toast('字幕样式：' + ((themes.find((x) => x.v === v) || {}).t || v) + '（重新合成成片生效）'); });
     renderChips($('transChips'), TRANS_OPTIONS, S.settings.transition, (v) => { saveSetting('transition', v); renderParamChips(); });
     $('sceneRange').value = S.settings.scenes;
     $('sceneValue').textContent = S.settings.scenes;
@@ -1478,6 +1483,7 @@
       session_id: S.sessionId, ratio: S.settings.ratio, subtitle: S.settings.subtitle,
       tone: S.settings.tone, api_key: mediaKey(), resolution: S.settings.resolution,
       subtitle_pos: S.settings.subtitle, subtitle_size: S.settings.subSize,
+      subtitle_style: S.settings.subStyle || 'classic',
       label: !!S.settings.labelOn, transition: S.settings.transition,
       fit_audio: !!S.settings.fitAudio, bgm_volume: Number(S.settings.bgmVolume),
       clean_export: !!S.settings.cleanExport,
@@ -1826,9 +1832,12 @@
   };
 
   // ---------------------------------------------------------------- 资产库（生成图沉淀）
-  const ASSET_FILTERS = [['all', '全部'], ['image', '分镜首帧'], ['card', '抽卡候选'],
-    ['endframe', '分镜尾帧'], ['canvas', '画布出图'], ['upload', '手动上传']];
-  const AST = { items: [], total: 0, counts: {}, cat: 'all', q: '', timer: null, confirmDel: '', pickScene: null };
+  const MEDIA_FILTERS = [['all', '全部'], ['image', '图片'], ['video', '视频'], ['audio', '音频']];
+  const ASSET_FILTERS = [['all', '全部分类'], ['image', '分镜首帧'], ['card', '抽卡候选'],
+    ['endframe', '分镜尾帧'], ['canvas', '画布出图'], ['video', '分镜镜头'], ['extend', '延长镜头'],
+    ['canvas_video', '画布视频'], ['audio', '旁白配音'], ['final', '成片'], ['upload', '手动上传']];
+  const AST = { items: [], total: 0, counts: {}, mediaCounts: {}, catMedia: {},
+    media: 'all', cat: 'all', q: '', timer: null, confirmDel: '', pickScene: null };
 
   async function refreshAssetBadge() {
     try {
@@ -1840,38 +1849,77 @@
   }
 
   function assetCardHtml(a) {
-    const tags = [a.category_name || '图片'];
-    tags.push(a.engine === 'free' ? '免费引擎' : (a.model || (a.engine === 'vendor' ? '真实模型' : 'AI 模型')));
+    const media = a.media || 'image';
+    const tags = [a.category_name || ({ video: '视频', audio: '音频' }[media] || '图片')];
+    if (media !== 'audio') {
+      if (a.engine === 'free') tags.push('免费引擎');
+      else if (a.model) tags.push(a.model);
+      else if (a.engine === 'vendor') tags.push('真实模型');
+    } else if (a.model) tags.push(a.model);
     if (a.ratio) tags.push(a.ratio);
     const del = AST.confirmDel === a.id;
-    return '<article class="asset-card" data-id="' + esc(a.id) + '">' +
-      '<a class="asset-thumb" href="' + esc(a.url) + '" target="_blank" rel="noopener" title="新标签查看原图">' +
+    const ext = media === 'video' ? '.mp4' : (media === 'audio' ? '.mp3' : '.png');
+    let thumb;
+    if (media === 'video') {
+      thumb = '<a class="asset-thumb video" href="' + esc(a.url) + '" target="_blank" rel="noopener" title="新标签播放 / 悬停预览">' +
+        '<video src="' + esc(a.url) + '" muted loop playsinline preload="metadata"></video>' +
+        '<span class="asset-play">▶</span>' +
+        (a.favorite ? '<span class="asset-star" title="已收藏">★</span>' : '') + '</a>';
+    } else if (media === 'audio') {
+      thumb = '<a class="asset-thumb audio" href="' + esc(a.url) + '" target="_blank" rel="noopener" title="新标签播放音频">' +
+        '<span class="asset-aud">♪</span><span class="asset-aud-t">音频素材</span>' +
+        (a.favorite ? '<span class="asset-star" title="已收藏">★</span>' : '') + '</a>';
+    } else {
+      thumb = '<a class="asset-thumb" href="' + esc(a.url) + '" target="_blank" rel="noopener" title="新标签查看原图">' +
         '<img src="' + esc(a.url) + '" alt="' + esc(a.label || '资产') + '" loading="lazy" />' +
-        (a.favorite ? '<span class="asset-star" title="已收藏">★</span>' : '') +
-      '</a>' +
+        (a.favorite ? '<span class="asset-star" title="已收藏">★</span>' : '') + '</a>';
+    }
+    const acts = [];
+    if (media === 'image') {
+      acts.push('<button class="asset-act primary" data-aact="ref" title="' +
+        (AST.pickScene ? '只绑定给第 ' + AST.pickScene + ' 幕，再出图/尾帧会参考它的角色与风格' : '设为全局参考图，之后出图会参考它的角色与风格') + '">' +
+        (AST.pickScene ? '设为第 ' + AST.pickScene + ' 幕参考图' : '设为参考图') + '</button>');
+    }
+    if (media === 'audio') {
+      acts.push('<button class="asset-act primary" data-aact="bgm" title="复制为当前创作台的背景音乐，合成时自动压低并闪避旁白">设为 BGM</button>');
+    }
+    acts.push('<a class="asset-act" href="' + esc(a.url) + '" download="' + esc((a.label || 'asset') + '-' + a.id + ext) + '">下载</a>');
+    if (a.prompt) acts.push('<button class="asset-act" data-aact="copy">复制词</button>');
+    acts.push('<button class="asset-act" data-aact="fav" title="收藏后不会被自动清理">' + (a.favorite ? '取消收藏' : '收藏') + '</button>');
+    acts.push('<button class="asset-act danger' + (del ? ' confirm' : '') + '" data-aact="del">' + (del ? '确认删除？' : '删除') + '</button>');
+    return '<article class="asset-card" data-id="' + esc(a.id) + '" data-media="' + esc(media) + '">' +
+      thumb +
       '<div class="asset-body">' +
-        '<div class="asset-tags">' + tags.map((t) => '<span>' + esc(t) + '</span>').join('') + '</div>' +
+        '<div class="asset-tags">' + tags.filter(Boolean).map((t) => '<span>' + esc(t) + '</span>').join('') + '</div>' +
         '<p class="asset-prompt" title="' + esc(a.prompt || a.label || '') + '">' + esc(a.prompt || a.label || '无提示词') + '</p>' +
         '<div class="asset-meta"><span>' + esc(a.source || '') + (a.scene_index ? ' · 第 ' + a.scene_index + ' 幕' : '') +
           '</span><span>' + esc(fmtTime(a.created_at)) + '</span></div>' +
-        '<div class="asset-acts">' +
-          '<button class="asset-act primary" data-aact="ref" title="' + (AST.pickScene ? '只绑定给第 ' + AST.pickScene + ' 幕，再出图/尾帧会参考它的角色与风格' : '设为全局参考图，之后出图会参考它的角色与风格') + '">' +
-          (AST.pickScene ? '设为第 ' + AST.pickScene + ' 幕参考图' : '设为参考图') + '</button>' +
-          '<a class="asset-act" href="' + esc(a.url) + '" download="' + esc((a.label || 'asset') + '-' + a.id + '.png') + '">下载</a>' +
-          '<button class="asset-act" data-aact="copy">复制词</button>' +
-          '<button class="asset-act" data-aact="fav" title="收藏后不会被自动清理">' + (a.favorite ? '取消收藏' : '收藏') + '</button>' +
-          '<button class="asset-act danger' + (del ? ' confirm' : '') + '" data-aact="del">' + (del ? '确认删除？' : '删除') + '</button>' +
-        '</div>' +
+        '<div class="asset-acts">' + acts.join('') + '</div>' +
       '</div></article>';
   }
 
   function renderAssetFilters() {
+    const mediaBox = $('assetMedia');
+    if (mediaBox) {
+      mediaBox.innerHTML = MEDIA_FILTERS.map(([k, t]) => {
+        const n = k === 'all' ? AST.total : (AST.mediaCounts[k] || 0);
+        return '<button class="asset-chip' + (AST.media === k ? ' on' : '') + '" data-amedia="' + k + '">' +
+          esc(t) + '<b>' + n + '</b></button>';
+      }).join('');
+    }
     const box = $('assetFilters');
     if (!box) return;
-    box.innerHTML = ASSET_FILTERS.map(([k, t]) => {
-      const n = k === 'all' ? AST.total : (AST.counts[k] || 0);
+    const list = ASSET_FILTERS.filter(([k]) => {
+      if (k === 'all') return true;
+      if (AST.media !== 'all' && AST.catMedia[k] && AST.catMedia[k] !== AST.media) return false;
+      return (AST.counts[k] || 0) > 0;
+    });
+    box.innerHTML = list.map(([k, t]) => {
+      const n = k === 'all'
+        ? (AST.media === 'all' ? AST.total : (AST.mediaCounts[AST.media] || 0))
+        : (AST.counts[k] || 0);
       return '<button class="asset-chip' + (AST.cat === k ? ' on' : '') + '" data-acat="' + k + '">' +
-        esc(t) + '<b>' + n + '</b></button>';
+        esc(t) + (n ? '<b>' + n + '</b>' : '') + '</button>';
     }).join('');
   }
 
@@ -1880,15 +1928,16 @@
     const grid = $('assetGrid');
     if (!grid) return;
     const sum = $('assetSummary');
+    const mname = (MEDIA_FILTERS.find(([k]) => k === AST.media) || [])[1] || '素材';
     if (sum) sum.textContent = AST.pickScene
       ? '为第 ' + AST.pickScene + ' 幕选择参考图：点任意图片上的「设为第 ' + AST.pickScene + ' 幕参考图」'
       : (AST.total
-        ? ('共 ' + AST.total + ' 张，跨会话 / 重启后仍在，可设参考图、下载或删除')
-        : '生成过的图会自动储存在这里，跨会话、重启后仍在');
+        ? ('共 ' + AST.total + (AST.media === 'all' ? ' 个素材' : ' 个' + mname) + '（图 / 视频 / 配音 / 成片），可设参考图、设 BGM、下载或删除')
+        : '生成过的图 / 视频 / 配音 / 成片会自动储存在这里，跨会话、重启后仍在');
     if (!AST.items.length) {
-      grid.innerHTML = '<div class="asset-empty">' + (AST.q || AST.cat !== 'all'
-        ? '这个筛选下没有图，换个分类或关键词试试'
-        : '资产库还是空的。生成一张首帧 / 抽卡 / 尾帧 / 画布出图，就会自动储存在这里。') + '</div>';
+      grid.innerHTML = '<div class="asset-empty">' + (AST.q || AST.cat !== 'all' || AST.media !== 'all'
+        ? '这个筛选下没有素材，换个类型或关键词试试'
+        : '资产库还是空的。生成一张首帧 / 抽卡 / 尾帧 / 画布出图，或跑一个镜头 / 配音 / 成片，就会自动储存在这里。') + '</div>';
       return;
     }
     grid.innerHTML = AST.items.map(assetCardHtml).join('');
@@ -1900,11 +1949,13 @@
     if (showLoading !== false) grid.innerHTML = '<div class="asset-empty">加载中…</div>';
     AST.confirmDel = '';
     try {
-      const qs = new URLSearchParams({ category: AST.cat, q: AST.q, limit: '150' });
+      const qs = new URLSearchParams({ category: AST.cat, media: AST.media, q: AST.q, limit: '150' });
       const d = await getJson('/api/library?' + qs.toString());
       AST.items = d.items || [];
       AST.total = d.all_total || 0;
       AST.counts = d.counts || {};
+      AST.mediaCounts = d.media_counts || {};
+      AST.catMedia = d.category_media || {};
       const b = $('assetCount'); if (b) b.textContent = AST.total ? String(AST.total) : '';
       renderAssets();
     } catch (e) {
@@ -1955,10 +2006,22 @@
     } catch (e) { toast('设为参考图失败：' + humanError(e), true); }
   }
 
+  async function assetApplyBgm(id) {
+    try {
+      if (!S.sessionId) await ensureSession();
+      const d = await postJson('/api/library/apply', { id, session_id: S.sessionId, kind: 'audio' });
+      const nm = $('bgmName'); if (nm) nm.textContent = d.file || 'bgm.mp3';
+      toast('已设为当前创作台的背景音乐，合成时会自动压低并闪避旁白');
+      logLine('从资产库设为背景音乐');
+      loadAssets(false);
+    } catch (e) { toast('设为 BGM 失败：' + humanError(e), true); }
+  }
+
   async function assetClick(id, act) {
     const it = AST.items.find((x) => x.id === id);
     if (!it) return;
     if (act === 'ref') { assetApplyRef(id); return; }
+    if (act === 'bgm') { assetApplyBgm(id); return; }
     if (act === 'copy') {
       const txt = it.prompt || it.label || '';
       try { await navigator.clipboard.writeText(txt); toast('提示词已复制'); }
@@ -2018,9 +2081,25 @@
     $('openAssets').addEventListener('click', () => openAssets());
     $('assetClose').addEventListener('click', closeAssets);
     $('assetModal').addEventListener('click', (e) => { if (e.target.closest('[data-aclose]')) closeAssets(); });
+    $('assetMedia').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-amedia]'); if (!b) return;
+      AST.media = b.dataset.amedia; AST.cat = 'all'; loadAssets();
+    });
     $('assetFilters').addEventListener('click', (e) => {
       const b = e.target.closest('[data-acat]'); if (!b) return;
       AST.cat = b.dataset.acat; loadAssets();
+    });
+    // 视频素材：鼠标悬停静音预览，移开暂停复位
+    const grid = $('assetGrid');
+    grid.addEventListener('mouseover', (e) => {
+      const v = e.target.closest('.asset-thumb.video');
+      const vid = v && v.querySelector('video');
+      if (vid && vid.paused) { const p = vid.play(); if (p && p.catch) p.catch(() => {}); }
+    });
+    grid.addEventListener('mouseout', (e) => {
+      const v = e.target.closest('.asset-thumb.video');
+      const vid = v && v.querySelector('video');
+      if (vid && !v.contains(e.relatedTarget)) { vid.pause(); try { vid.currentTime = 0; } catch (_) {} }
     });
     $('assetSearch').addEventListener('input', (e) => {
       clearTimeout(AST.timer);
