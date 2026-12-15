@@ -413,6 +413,7 @@ a { color: var(--accent); text-decoration: none; }
 
 /* 遮罩（移动端） */
 .side-mask, .panel-mask { display: none; position: fixed; inset: 0; background: rgba(16, 18, 26, .38); z-index: 40; }
+.side-mask.show { display: block; }
 
 /* ---------------- 响应式 ---------------- */
 @media (max-width: 1180px) {

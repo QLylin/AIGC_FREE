@@ -2970,7 +2970,7 @@
     syncCanvasEntry();
     loadSettings();
     syncProjectTitle();
-    const BUILD = '20261215c';
+    const BUILD = '20261215d';
     const bt = $('buildTag');
     if (bt) bt.textContent = 'v' + BUILD;
 
@@ -3220,6 +3220,10 @@
     });
 
     $('btnGenerate').addEventListener('click', runAll);
+    $('openSettings').addEventListener('click', () => {
+      $('sideBar').classList.remove('open'); $('sideMask').classList.remove('show');
+      showPanel(true);
+    });
     $('openGallery').addEventListener('click', () => { openTab('progress'); showPanel(true); loadGallery(); });
     $('galleryRefresh').addEventListener('click', loadGallery);
     $('galleryList').addEventListener('click', (e) => {
