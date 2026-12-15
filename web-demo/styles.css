@@ -894,6 +894,8 @@ body.auth-locked .wb { filter: blur(3px); pointer-events: none; user-select: non
 .role-card { display: flex; align-items: center; gap: 8px; padding: 7px 9px; border: 1px solid var(--line);
   border-radius: 10px; background: var(--side); }
 .role-card-main { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; }
+.role-avas { display: flex; gap: 2px; flex: none; }
+.role-avas img { width: 30px; height: 30px; border-radius: 8px; object-fit: cover; border: 1px solid var(--line); }
 .role-card-main img, .role-ava { width: 34px; height: 34px; border-radius: 9px; object-fit: cover; flex: none;
   display: grid; place-items: center; background: linear-gradient(135deg, var(--accent), var(--accent-2));
   color: #fff; font-size: 13px; font-weight: 700; }

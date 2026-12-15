@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>智绘工坊 · AI 视频创作台</title>
 <script async src="https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-analytics@latest/lib/analytics.global.js"></script>
-<link rel="stylesheet" href="./styles.css?v=20261215d" />
+<link rel="stylesheet" href="./styles.css?v=20261223a" />
 </head>
 <body class="auth-locked">
 <div class="auth-gate" id="authGate">
@@ -245,6 +245,12 @@
             <select id="roleRefAsset"><option value="">不设形象参考图</option></select>
           </label>
         </div>
+        <label class="field"><span>多形象图 + 一致性权重（按住 Ctrl 多选；权重逗号分隔，如 1, 0.7, 0.5）</span>
+          <div class="key-row">
+            <select id="roleRefAssets" multiple size="3" title="选多张形象图，跨镜头保持一致"></select>
+            <input id="roleRefWeights" type="text" placeholder="1, 0.7, 0.5" style="max-width:110px" />
+          </div>
+        </label>
         <label class="field"><span>形象描述（可选，套用时追加到画面提示词）</span>
           <input id="roleDesc" type="text" maxlength="200" placeholder="如：银发少女，蓝色夹克，雨夜霓虹街头" autocomplete="off" />
         </label>
@@ -400,6 +406,6 @@
 <div class="toast hidden" id="toast"></div>
 <script src="./vendor/workbuddy-cloud-sdk.js?v=20261218e"></script>
 <script src="./cloud.js?v=20261218e"></script>
-<script src="./app.js?v=20261215d"></script>
+<script src="./app.js?v=20261223a"></script>
 </body>
 </html>

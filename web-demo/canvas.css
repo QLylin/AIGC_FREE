@@ -310,6 +310,17 @@ a { color: var(--accent); text-decoration: none; }
 .node-ref .node-ref-off { color: var(--muted); }
 .node-ref .mini { padding: 3px 7px; font-size: 10.5px; }
 .node-ref .mini.ghost { background: transparent; color: var(--muted); border: 1px solid var(--line); }
+.node-ref { display: block; }
+.node-ref-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 4px; }
+.node-ref-list { display: flex; flex-direction: column; gap: 4px; max-height: 132px; overflow: auto; }
+.node-ref-row { display: flex; align-items: center; gap: 5px; padding: 3px 4px; border: 1px solid var(--line-soft);
+  border-radius: 7px; background: rgba(124, 108, 240, .05); }
+.node-ref-thumb { width: 26px; height: 26px; border-radius: 5px; object-fit: cover; border: 1px solid var(--line); flex: none; }
+.node-ref-row select { flex: none; width: 56px; font-size: 10px; padding: 2px 3px; border: 1px solid var(--line);
+  border-radius: 5px; background: #fff; color: var(--text); }
+.node-ref-row input[type="range"] { flex: 1 1 auto; min-width: 32px; height: 14px; padding: 0; accent-color: var(--accent); }
+.node-ref-w { font-size: 10px; font-weight: 600; color: var(--accent); min-width: 18px; text-align: right; }
+.node-ref-row .mini { padding: 1px 5px; font-size: 11px; }
 
 /* ---------------------------------------------------------------- 时间线精剪 */
 .cv-btn-main { background: linear-gradient(135deg, var(--accent), var(--accent-2)); color: #fff;

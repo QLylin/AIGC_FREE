@@ -2392,8 +2392,10 @@
       return;
     }
     box.innerHTML = list.map((r) => {
-      const avatar = r.ref
-        ? '<img src="' + esc(r.ref) + '" alt="' + esc(r.name) + '" />'
+      const refs = Array.isArray(r.refs) && r.refs.length ? r.refs : (r.ref ? [{ url: r.ref, weight: 0.8 }] : []);
+      const avatar = refs.length
+        ? '<span class="role-avas">' + refs.slice(0, 3).map((x) =>
+            '<img src="' + esc(x.url || x) + '" alt="' + esc(r.name) + '" title="一致性权重 ' + Number(x.weight || 0.8).toFixed(1) + '" />').join('') + '</span>'
         : '<span class="role-ava">' + esc((r.name || '角').slice(0, 1)) + '</span>';
       return '<div class="role-card" data-rid="' + esc(r.id) + '">' +
         '<div class="role-card-main">' + avatar +
@@ -2421,13 +2423,18 @@
       const d = await getJson('/api/library?media=image&limit=40');
       S.roleAssets = Array.isArray(d.items) ? d.items : [];
     } catch (_) { S.roleAssets = S.roleAssets || []; }
-    const sel = $('roleRefAsset'); if (!sel) return;
-    const cur = sel.value;
-    sel.innerHTML = '<option value="">不设形象参考图</option>' + (S.roleAssets || []).map((a) => {
+    const sel = $('roleRefAsset');
+    const multi = $('roleRefAssets');
+    const optsHtml = (S.roleAssets || []).map((a) => {
       const label = String(a.label || a.prompt || '资产图片').replace(/\s+/g, ' ').slice(0, 22);
       return '<option value="' + esc(a.id) + '">' + esc(label) + '</option>';
     }).join('');
-    if (cur && Array.from(sel.options).some((o) => o.value === cur)) sel.value = cur;
+    if (sel) {
+      const cur = sel.value;
+      sel.innerHTML = '<option value="">不设形象参考图</option>' + optsHtml;
+      if (cur && Array.from(sel.options).some((o) => o.value === cur)) sel.value = cur;
+    }
+    if (multi) multi.innerHTML = optsHtml;
   }
 
   async function saveRoleFromPanel() {
@@ -2438,9 +2445,14 @@
     const speed = Math.max(0.5, Math.min(2, Number(($('roleSpeed') && $('roleSpeed').value) || S.settings.speed || 1) || 1));
     const prompt = (($('roleDesc') && $('roleDesc').value) || '').trim().slice(0, 200);
     const ref_asset = ($('roleRefAsset') && $('roleRefAsset').value) || '';
+    const multiSel = $('roleRefAssets');
+    let ref_assets = [];
+    if (multiSel) ref_assets = Array.from(multiSel.selectedOptions || []).map((o) => o.value).filter(Boolean).slice(0, 4);
+    const wtRaw = (($('roleRefWeights') && $('roleRefWeights').value) || '').trim();
+    const ref_weights = wtRaw ? wtRaw.split(/[,，\s]+/).map((x) => Number(x)).filter((x) => Number.isFinite(x)).slice(0, 4) : [];
     const btn = $('roleSaveBtn'); if (btn) btn.disabled = true;
     try {
-      const d = await postJson('/api/roles/save', { name, voice, speed, prompt, ref_asset });
+      const d = await postJson('/api/roles/save', { name, voice, speed, prompt, ref_asset, ref_assets, ref_weights });
       const item = (d && d.item) || { name, voice, speed, prompt };
       toast('已保存角色「' + item.name + '」：写旁白/配音时可一键套用');
       if ($('roleName')) $('roleName').value = '';
@@ -2970,7 +2982,7 @@
     syncCanvasEntry();
     loadSettings();
     syncProjectTitle();
-    const BUILD = '20261215d';
+    const BUILD = '20261223a';
     const bt = $('buildTag');
     if (bt) bt.textContent = 'v' + BUILD;
 

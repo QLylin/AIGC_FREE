@@ -1122,33 +1122,74 @@
       ${body}`;
   }
 
-  // 图像节点的参考图选择行：从资产库选一张图，下次运行会带进生图请求
-  function refBoxHtml(d) {
-    return '<button class="mini" data-pickref title="从资产库选一张图作为参考图，保持角色/风格一致">' +
-      (d.ref ? '换参考图' : '选参考图') + '</button>' +
-      (d.ref
-        ? '<span class="node-ref-on" title="' + esc(d.ref) + '">' +
-            (d.refUrl ? '<img src="' + esc(d.refUrl) + '" alt="" />' : '') + '已设参考</span>' +
-          '<button class="mini ghost" data-clearref title="清除参考图">清除</button>'
-        : '<span class="node-ref-off">未设参考图</span>');
+  // 多图参考：d.refs = [{file,url,role,weight}]，权重 0.2–1.0，角色图优先。
+  // 兼容旧的单张 d.ref / d.refUrl（首次读取时会自动转成 refs[0]）。
+  const REF_ROLES = [['character', '角色'], ['style', '画风'], ['scene', '场景'], ['pose', '动作']];
+  function nodeRefs(d) {
+    if (Array.isArray(d.refs) && d.refs.length) return d.refs;
+    if (d.ref) return [{ file: d.ref, url: d.refUrl || '', role: 'character', weight: 0.8 }];
+    return [];
   }
-  function bindRef(el, n) {
+  function refBoxHtml(d) {
+    const list = nodeRefs(d);
+    const rows = list.map((r, i) => {
+      const role = REF_ROLES.some((x) => x[0] === r.role) ? r.role : 'character';
+      const wt = Math.max(0.2, Math.min(1, Number(r.weight) || 0.8));
+      return '<div class="node-ref-row" data-refrow="' + i + '">' +
+        (r.url ? '<img class="node-ref-thumb" src="' + esc(r.url) + '" alt="" />' : '') +
+        '<select data-refrole="' + i + '" title="这张图的用途">' +
+          REF_ROLES.map((x) => '<option value="' + x[0] + '"' + (role === x[0] ? ' selected' : '') + '>' + x[1] + '</option>').join('') +
+        '</select>' +
+        '<input type="range" min="0.2" max="1" step="0.1" value="' + wt + '" data-refweight="' + i + '" title="一致性权重 ' + wt.toFixed(1) + '" />' +
+        '<b class="node-ref-w" data-refw="' + i + '">' + wt.toFixed(1) + '</b>' +
+        '<button class="mini ghost" data-refdel="' + i + '" title="移除这张参考图">×</button>' +
+      '</div>';
+    }).join('');
+    return '<div class="node-ref-head"><span>多图参考 ' + (list.length ? '(' + list.length + '/4)' : '') + '</span>' +
+      '<button class="mini" data-pickref title="从资产库选图，可加最多 4 张»">' + (list.length ? '＋ 加图' : '选参考图') + '</button></div>' +
+      (list.length ? '<div class="node-ref-list">' + rows + '</div>' : '<span class="node-ref-off">未设参考图（角色/画风一致）</span>');
+  }
+  function refreshRefBoxes(n) {
+    document.querySelectorAll('[data-node="' + n.id + '"][data-refbox], [data-node="' + n.id + '"] [data-refbox]').forEach((b) => {
+      b.innerHTML = refBoxHtml(n.data);
+    });
+    bindRef(n);
+  }
+  function bindRef(n) {
+    const el = document.querySelector('[data-node="' + n.id + '"]');
+    if (!el) return;
     el.querySelectorAll('[data-refbox]').forEach((box) => {
       const pick = box.querySelector('[data-pickref]');
       if (pick) pick.addEventListener('click', (ev) => {
         ev.stopPropagation(); openCvLib('ref', n);
       });
-      const clr = box.querySelector('[data-clearref]');
-      if (clr) clr.addEventListener('click', (ev) => {
+      box.querySelectorAll('[data-refdel]').forEach((btn) => btn.addEventListener('click', (ev) => {
         ev.stopPropagation();
-        delete n.data.ref; delete n.data.refUrl;
-        box.innerHTML = refBoxHtml(n.data);
-        // 重新绑定该节点里所有参考图区域（图像/视频节点）
-        el.querySelectorAll('[data-refbox]').forEach((b) => { if (b !== box) b.innerHTML = refBoxHtml(n.data); });
-        bindRef(el, n);
-        save();
-        toast('已清除参考图');
-      });
+        const i = Number(btn.dataset.refdel);
+        const list = nodeRefs(n.data);
+        list.splice(i, 1);
+        n.data.refs = list;
+        if (!list.length) { delete n.data.ref; delete n.data.refUrl; }
+        else { n.data.ref = list[0].file; n.data.refUrl = list[0].url || ''; }
+        refreshRefBoxes(n); save(); toast(list.length ? '已移除一张参考图' : '已清除参考图');
+      }));
+      box.querySelectorAll('[data-refrole]').forEach((sel) => sel.addEventListener('change', (ev) => {
+        ev.stopPropagation();
+        const list = nodeRefs(n.data);
+        if (list[Number(sel.dataset.refrole)]) list[Number(sel.dataset.refrole)].role = sel.value;
+        n.data.refs = list; save(); toast('参考图用途已更新：' + (REF_ROLES.find((x) => x[0] === sel.value) || ['', sel.value])[1]);
+      }));
+      box.querySelectorAll('[data-refweight]').forEach((rng) => rng.addEventListener('input', (ev) => {
+        ev.stopPropagation();
+        const i = Number(rng.dataset.refweight);
+        const w = Math.max(0.2, Math.min(1, Number(rng.value) || 0.8));
+        const list = nodeRefs(n.data);
+        if (list[i]) list[i].weight = w;
+        n.data.refs = list;
+        const out = box.querySelector('[data-refw="' + i + '"]'); if (out) out.textContent = w.toFixed(1);
+        rng.title = '一致性权重 ' + w.toFixed(1);
+      }));
+      box.querySelectorAll('[data-refweight]').forEach((rng) => rng.addEventListener('change', () => save()));
     });
   }
 
@@ -1243,7 +1284,7 @@
     if (candBtn) candBtn.addEventListener('click', (ev) => { ev.stopPropagation(); runNode(n, true, 2); });
     const extBtn = el.querySelector('[data-ext]');
     if (extBtn) extBtn.addEventListener('click', (ev) => { ev.stopPropagation(); extendNode(n); });
-    bindRef(el, n);
+    bindRef(n);
 
     // 连线
     const outPort = el.querySelector('[data-out]');
@@ -1607,7 +1648,8 @@
       if (!prompt) throw new Error('请填写提示词，或先接一个文本节点');
       const jb = await submitAndWait(n, {
         ...base, kind: 'image', prompt, model: n.data.model || '', unique: true,
-        ref: n.data.ref || '', seed: null, candidates: cands,
+        ref: n.data.ref || '', refs: nodeRefs(n.data).map((r) => ({ file: r.file, role: r.role, weight: r.weight })),
+        seed: null, candidates: cands,
       });
       const out = outFromJob('image', jb);
       setNodeOut(n, out);
@@ -1628,7 +1670,8 @@
         ...base, kind: 'video', prompt, model: n.data.model || '', unique: true,
         duration: Number(n.data.duration || 5), resolution: n.data.resolution || '720p',
         camera: n.data.camera || '', first: imgs[0] || '', last: imgs[1] || '',
-        ref: n.data.ref || '', candidates: cands,
+        ref: n.data.ref || '', refs: nodeRefs(n.data).map((r) => ({ file: r.file, role: r.role, weight: r.weight })),
+        candidates: cands,
       });
       setNodeOut(n, outFromJob('video', jb));
       n.note = jb.engine === 'free' ? '免费出片' : '模型出片';
@@ -2451,7 +2494,7 @@
         : '资产库里还没有视频：生成一个镜头或在创作台 / 时间线上传视频';
       return '选择视频加入画布';
     }
-    if (CVLIB.mode === 'ref') return '选择一张图作为这个图像节点的参考图：点卡片上的「选为参考图」，下次运行会参考它的角色与风格';
+    if (CVLIB.mode === 'ref') return '给节点加参考图（最多 4 张，可连续选）：第一张默认「角色」权重 0.9，后面默认「画风」0.6，选完可在节点上改用途与权重';
     return CVLIB.items.length
       ? ('共 ' + CVLIB.items.length + ' 张 · 点「加入画布」生成已就绪的图像节点，可接到视频节点当首帧')
       : '生成过的图会存在这里';
@@ -2548,19 +2591,20 @@
 
   async function setNodeRefFromLib(nodeId, id) {
     const n = nodeById(nodeId);
-    if (!n || n.type !== 'image') { toast('节点已不存在，请重新点「选参考图」', true); return; }
+    if (!n || (n.type !== 'image' && n.type !== 'video')) { toast('节点已不存在，请重新点「选参考图」', true); return; }
+    const list = nodeRefs(n.data);
+    if (list.length >= 4) { toast('一个节点最多 4 张参考图，请先移除一张', true); return; }
+    if (list.some((r) => r.id === id || r.file === id)) { toast('这张图已经在参考列表里了', true); return; }
     try {
       const cid = await ensureCanvas();
       const d = await api('/api/library/apply', { id, session_id: cid, kind: 'canvas' });
-      n.data.ref = d.file; n.data.refUrl = d.url;
-      const el = document.querySelector('[data-node="' + n.id + '"]');
-      if (el) {
-        const box = el.querySelector('[data-refbox]');
-        if (box) { box.innerHTML = refBoxHtml(n.data); bindRef(el, n); }
-      }
+      list.push({ id, file: d.file, url: d.url, role: list.length ? 'style' : 'character', weight: list.length ? 0.6 : 0.9 });
+      n.data.refs = list;
+      n.data.ref = list[0].file; n.data.refUrl = list[0].url || '';
+      refreshRefBoxes(n);
       save();
       closeCvLib();
-      toast('已设为参考图：下次运行这个节点会参考它的角色与风格');
+      toast('已加入第 ' + list.length + ' 张参考图：可在节点上改用途与权重');
     } catch (e) {
       toast('设置参考图失败：' + (e.message || '未知错误'), true);
     }

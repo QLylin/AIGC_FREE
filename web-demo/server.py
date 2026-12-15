@@ -933,7 +933,8 @@ async def config():
         "role_limits": {"max": ROLE_MAX, "name_max": 16},
         "canvas_lib": {"history_max": CANVAS_HISTORY_MAX, "jobs_max": 80},
         "features": {"share": True, "roles": True, "storyboard": True, "canvas_jobs": True,
-                     "subtitles_bi": True, "duck": True, "library_sqlite": True},
+                     "subtitles_bi": True, "duck": True, "library_sqlite": True,
+                     "multi_ref": True},
     }
 
 
@@ -1918,6 +1919,12 @@ async def asset(sid: str, name: str):
 
 # ---------------------------------------------------------------- 画布工作流（对标即梦画布）
 # 每个画布一个工作目录 canvas-<id>，节点产物直接落盘，用 /api/asset 同一个路由回放。
+class NodeRefIn(BaseModel):
+    file: str = ""               # 画布目录内的参考图文件名
+    role: str = "character"      # character | style | scene | pose
+    weight: float = 0.8          # 0.2–1.0，越高越强调一致
+
+
 class CanvasNodeIn(BaseModel):
     canvas_id: str = ""
     node_id: str = ""
@@ -1932,7 +1939,8 @@ class CanvasNodeIn(BaseModel):
     camera: str = ""
     first: str = ""              # 首帧文件名（同画布目录内）
     last: str = ""               # 尾帧文件名
-    ref: str = ""                # 参考图文件名（同画布目录内）
+    ref: str = ""                # 参考图文件名（同画布目录内，兼容旧的单张）
+    refs: list[NodeRefIn] = []   # 多图参考：每项含文件/用途/权重（最多 4 张）
     seed: int | None = None
     api_key: str = ""
     unique: bool = False         # 每次生成独立文件名，保留节点历史版本不互相覆盖
@@ -2776,6 +2784,61 @@ def _canvas_local_file(d: Path, name: str) -> Path | None:
     return None
 
 
+def _canvas_ref_plan(d: Path, req: "CanvasNodeIn") -> tuple[Path | None, str]:
+    """多图参考：按权重从高到低挑最多 4 张存在的图，拼成一张参考图。
+
+    返回 (参考图路径, 提示词前缀)。权重越高越靠前，主参考图（角色）排最前，
+    让免费引擎的铺底与厂商的 reference_image 都以主参考为准。
+    """
+    ROLE_LABEL = {"character": "角色形象", "style": "画风风格", "scene": "场景", "pose": "姿势动作"}
+    picked: list[tuple[float, str, Path]] = []
+    for r in (req.refs or [])[:4]:
+        try:
+            w = max(0.2, min(1.0, float(getattr(r, "weight", 0.8) or 0.8)))
+        except (TypeError, ValueError):
+            w = 0.8
+        role = (getattr(r, "role", "") or "character").strip().lower()
+        if role not in ROLE_LABEL:
+            role = "character"
+        p = _canvas_ref_file(d, getattr(r, "file", ""))
+        if p and p.is_file():
+            picked.append((w, role, p))
+    if not picked:
+        single = _canvas_ref_file(d, req.ref)
+        return (single, "")
+    # 主参考（character 且权重高）优先，其余按权重降序
+    picked.sort(key=lambda x: (0 if x[1] == "character" else 1, -x[0]))
+    picked = picked[:4]
+    prefix = "多图参考（权重 0.2–1.0，越高越需保持一致）：" + "；".join(
+        f"{ROLE_LABEL[role]} 权重 {w:.1f}" for w, role, _ in picked) + "。\n"
+    main = picked[0][2]
+    if len(picked) == 1:
+        return main, prefix
+    # 把多张拼成一张：等宽横排，稳定文件名（由文件名与权重决定，可复用）
+    tag = "-".join(f"{p.stem}-{w:.1f}" for w, _, p in picked)
+    tag = re.sub(r"[^A-Za-z0-9_.-]", "", tag)[:100]
+    out = d / f"node-{_canvas_nid(req)}-mref-{tag}.png"
+    try:
+        if not out.is_file():
+            w0, h0 = 512, 288
+            chunks = []
+            for _, _, p in picked:
+                chunks += ["-i", str(p)]
+            scale = ";".join(
+                f"[{i}:v]scale={w0}:{h0}:force_original_aspect_ratio=increase,crop={w0}:{h0}[r{i}]"
+                for i in range(len(picked)))
+            stack = "".join(f"[r{i}]" for i in range(len(picked))) + f"hstack=inputs={len(picked)}[v]"
+            cmd = [media.FFMPEG, "-nostdin", "-y", "-hide_banner", "-loglevel", "error"]
+            cmd += chunks + ["-filter_complex", scale + ";" + stack,
+                             "-map", "[v]", "-frames:v", "1", str(out)]
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            if r.returncode != 0 or not out.is_file():
+                out = main
+    except Exception:  # noqa: BLE001
+        out = main
+    return out, prefix
+
+
 def _canvas_seed(req: "CanvasNodeIn", k: int, total: int) -> int | None:
     if req.seed is not None:
         try:
@@ -2807,7 +2870,9 @@ async def _canvas_exec_node(d: Path, req: "CanvasNodeIn", cfg: PipelineConfig, k
                 pass
 
     if kind == "image":
-        ref_file = _canvas_ref_file(d, req.ref)
+        ref_file, ref_prefix = _canvas_ref_plan(d, req)
+        if ref_prefix:
+            prompt = ref_prefix + (prompt or "")
         base = _node_name(req, "png")
         files: list[Path] = []
         eng = pipeline.engine_of(cfg, "image")
@@ -2869,7 +2934,9 @@ async def _canvas_exec_node(d: Path, req: "CanvasNodeIn", cfg: PipelineConfig, k
     # ---- video
     first = _canvas_local_file(d, req.first)
     last = _canvas_local_file(d, req.last)
-    ref_file = _canvas_ref_file(d, req.ref)
+    ref_file, ref_prefix = _canvas_ref_plan(d, req)
+    if ref_prefix:
+        prompt = ref_prefix + (prompt or "")
     dur = max(1.0, min(15.0, float(req.duration or 5)))
     base = _node_name(req, "mp4")
     files = []
@@ -3253,7 +3320,9 @@ class RoleIn(BaseModel):
     voice: str = ""
     speed: float = 1.0
     prompt: str = ""
-    ref_asset: str = ""          # 可选：资产库图片 id，复制为角色形象参考图
+    ref_asset: str = ""          # 可选：资产库图片 id，复制为角色形象参考图（兼容旧单张）
+    ref_assets: list[str] = []   # 多形象图：资产库图片 id 列表（最多 4 张）
+    ref_weights: list[float] = []  # 与 ref_assets 对应的权重 0.2–1.0
 
 
 class RoleIdIn(BaseModel):
@@ -3287,8 +3356,8 @@ def _roles_write(owner: str, items: list[dict]) -> None:
 def _role_public(r: dict) -> dict:
     return {"id": r.get("id"), "name": r.get("name") or "", "voice": r.get("voice") or "",
             "speed": float(r.get("speed") or 1.0), "prompt": r.get("prompt") or "",
-            "ref": r.get("ref") or "", "created_at": r.get("created_at") or 0,
-            "updated_at": r.get("updated_at") or 0}
+            "ref": r.get("ref") or "", "refs": r.get("refs") or [],
+            "created_at": r.get("created_at") or 0, "updated_at": r.get("updated_at") or 0}
 
 
 @app.get("/api/roles")
@@ -3326,19 +3395,39 @@ async def role_save(req: RoleIn, request: Request):
         elif any(r.get("name") == name and r.get("id") != rid for r in items):
             raise HTTPException(400, f"已有同名角色「{name}」")
         hit.update(name=name, voice=voice, speed=round(speed, 2), prompt=prompt, updated_at=now)
-        # 可选形象参考图：从资产库复制
+        # 可选形象参考图：从资产库复制（兼容旧单张 ref_asset，同时支持多张 ref_assets）
         ra = str(req.ref_asset or "").strip()
-        if ra:
-            asset = next((e for e in _lib_read()
-                          if e.get("id") == ra and e.get("owner") == owner), None)
-            if asset:
+        ids: list[str] = [x for x in (list(req.ref_assets or []) + ([ra] if ra else []))
+                          if isinstance(x, str) and x.strip()][:4]
+        refs_new: list[dict] = []
+        if ids:
+            lib = _lib_read()
+            ROLES_DIR.mkdir(parents=True, exist_ok=True)
+            for i, aid in enumerate(ids):
+                asset = next((e for e in lib if e.get("id") == aid.strip()
+                              and e.get("owner") == owner), None)
+                if not asset:
+                    continue
                 src = LIB_DIR / Path(asset.get("file", "")).name
-                if src.is_file():
-                    ROLES_DIR.mkdir(parents=True, exist_ok=True)
-                    ext = src.suffix.lower() or ".png"
-                    dst = ROLES_DIR / f"{rid}{ext}"
-                    shutil.copyfile(src, dst)
-                    hit["ref"] = f"/api/roles/file/{rid}{ext}"
+                if not src.is_file():
+                    continue
+                ext = src.suffix.lower() or ".png"
+                # 单张沿用旧文件名（向后兼容），多张才带序号
+                suffix = "" if len(ids) == 1 else f"-{i}"
+                dst = ROLES_DIR / f"{rid}{suffix}{ext}"
+                shutil.copyfile(src, dst)
+                try:
+                    wt = max(0.2, min(1.0, float(req.ref_weights[i]))) if i < len(req.ref_weights) else 0.8
+                except (TypeError, ValueError, IndexError):
+                    wt = 0.8
+                refs_new.append({"url": f"/api/roles/file/{rid}{suffix}{ext}",
+                                 "file": dst.name, "weight": round(wt, 2)})
+        if refs_new:
+            refs_new.sort(key=lambda x: -x["weight"])
+            hit["refs"] = refs_new
+            hit["ref"] = refs_new[0]["url"]
+        elif ids:
+            hit["refs"] = []
         # 同名不允许（新建后检查）
         same = [r for r in items if r.get("name") == name]
         if len(same) > 1:
@@ -3360,7 +3449,7 @@ async def role_delete(req: RoleIdIn, request: Request):
             raise HTTPException(404, "角色不存在或已删除")
         items = [r for r in items if r.get("id") != rid]
         _roles_write(owner, items)
-        for fp in ROLES_DIR.glob(rid + ".*"):
+        for fp in list(ROLES_DIR.glob(rid + ".*")) + list(ROLES_DIR.glob(rid + "-*.*")):
             if fp.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
                 try:
                     fp.unlink(missing_ok=True)
@@ -3371,7 +3460,7 @@ async def role_delete(req: RoleIdIn, request: Request):
 
 @app.get("/api/roles/file/{name}")
 async def role_file(name: str):
-    if not re.fullmatch(r"rl-[a-f0-9]{4,16}\.(?:png|jpg|jpeg|webp)", name or ""):
+    if not re.fullmatch(r"rl-[a-f0-9]{4,16}(?:-[0-3])?\.(?:png|jpg|jpeg|webp)", name or ""):
         raise HTTPException(404, "角色形象不存在")
     fp = ROLES_DIR / name
     if not fp.is_file():
