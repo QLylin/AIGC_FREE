@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>智绘工坊 · AI 视频创作台</title>
 <script async src="https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-analytics@latest/lib/analytics.global.js"></script>
-<link rel="stylesheet" href="./styles.css?v=20261223a" />
+<link rel="stylesheet" href="./styles.css?v=20261224a" />
 </head>
 <body class="auth-locked">
 <div class="auth-gate" id="authGate">
@@ -118,8 +118,13 @@
 
     <div class="thread" id="thread" aria-live="polite"></div>
 
-    <div class="composer">
-      <div class="composer-box">
+    <div class="composer" id="composer">
+      <div class="composer-modes">
+        <button class="mode-tab active" id="modeTopic" data-mode="topic" type="button">主题创作</button>
+        <button class="mode-tab" id="modeScript" data-mode="script" type="button">剧本拆解</button>
+        <span class="mode-hint" id="modeHint">一句话创意，团队接力出方案</span>
+      </div>
+      <div class="composer-box" id="topicBox">
         <textarea id="brief" rows="2" maxlength="600"
           placeholder="描述你的创意，例如：一只赛博朋克风格的猫，在雨夜霓虹街道上漫步，电影感"></textarea>
         <div class="composer-foot">
@@ -127,7 +132,18 @@
           <button class="send-btn" id="sendBtn" title="生成方案">↑</button>
         </div>
       </div>
-      <div class="composer-tags">
+      <div class="composer-box script-box hidden" id="scriptBox">
+        <textarea id="scriptText" rows="6" maxlength="8000"
+          placeholder="粘贴剧本 / 小说 / 口播稿，支持「角色：台词」对白。例：&#10;《雨夜》&#10;小雨：你终于来了。&#10;阿明：路上堵车。&#10;雨下得很大，街灯模糊。"></textarea>
+        <div class="composer-foot">
+          <label class="script-auto" title="剧本里出现但角色库没有的人物，自动建成角色卡（带建议音色）">
+            <input type="checkbox" id="scriptAutoRoles" checked /> 自动创建缺失角色卡
+          </label>
+          <span class="composer-hint" id="scriptCount">0 / 8000 · 按右侧分镜数量拆解</span>
+          <button class="send-btn script-go" id="scriptGo" title="拆解剧本">拆解</button>
+        </div>
+      </div>
+      <div class="composer-tags" id="topicTags">
         <button class="tag-btn" data-fill="一只赛博朋克风格的猫，在雨夜霓虹街道上漫步，电影感">赛博猫</button>
         <button class="tag-btn" data-fill="一杯手冲咖啡从清晨到夜晚的时间流转，温暖治愈">咖啡时光</button>
         <button class="tag-btn" data-fill="新能源汽车穿越沙漠公路的科技感大片，史诗感">汽车大片</button>
@@ -406,6 +422,6 @@
 <div class="toast hidden" id="toast"></div>
 <script src="./vendor/workbuddy-cloud-sdk.js?v=20261218e"></script>
 <script src="./cloud.js?v=20261218e"></script>
-<script src="./app.js?v=20261223a"></script>
+<script src="./app.js?v=20261224a"></script>
 </body>
 </html>

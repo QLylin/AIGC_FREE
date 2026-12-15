@@ -929,3 +929,58 @@ body.auth-locked .wb { filter: blur(3px); pointer-events: none; user-select: non
   .role-card { align-items: flex-start; }
   .role-card-ops { flex-direction: column; }
 }
+
+/* ---------------- P13 剧本拆解 ---------------- */
+.composer-modes { max-width: 760px; margin: 0 auto 6px; display: flex; align-items: center; gap: 6px; }
+.mode-tab {
+  font-size: 12px; color: var(--muted); padding: 5px 12px; border-radius: 999px;
+  border: 1px solid transparent; background: transparent;
+}
+.mode-tab:hover { color: var(--accent); }
+.mode-tab.active { color: var(--accent); background: var(--accent-soft); border-color: #d6d8f5; font-weight: 600; }
+.mode-hint { margin-left: auto; font-size: 10.5px; color: var(--muted); }
+.script-box textarea { min-height: 118px; max-height: 240px; }
+.script-auto { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--text-2); }
+.script-go { width: auto; min-width: 54px; padding: 0 12px; font-size: 12px; }
+.user-bubble.script-preview { max-height: 130px; overflow: auto; font-size: 12px; color: var(--text-2); }
+.script-card {
+  background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+  box-shadow: var(--shadow); overflow: hidden;
+}
+.script-head {
+  display: flex; align-items: center; gap: 8px; padding: 10px 14px;
+  border-bottom: 1px solid var(--line-soft); background: #fbfbfe; flex-wrap: wrap;
+}
+.script-title { font-size: 13px; font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.script-meta { padding: 10px 14px 0; font-size: 12px; color: var(--text-2); line-height: 1.6; }
+.script-chars { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 14px 0; }
+.char-chip {
+  display: inline-flex; align-items: center; gap: 5px; font-size: 11px;
+  padding: 3px 8px; border-radius: 999px; border: 1px solid var(--line); background: #fff; color: var(--text-2);
+}
+.char-chip b { font-weight: 600; color: var(--text); }
+.char-chip.matched { border-color: #bfe3cd; background: #f1fbf4; color: #2f7d4f; }
+.char-chip.new { border-color: #e7d6b5; background: #fffaf0; color: #9a6b1f; }
+.char-chip em { font-style: normal; font-size: 10px; opacity: .8; }
+.script-acts { display: flex; gap: 8px; flex-wrap: wrap; padding: 10px 14px; }
+.script-acts .btn { font-size: 12px; padding: 6px 12px; }
+.script-scenes { display: flex; flex-direction: column; gap: 8px; padding: 0 14px 12px; max-height: 380px; overflow: auto; }
+.script-scene { border: 1px solid var(--line); border-radius: 10px; background: #fff; padding: 9px 11px; }
+.script-scene-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-bottom: 5px; }
+.script-scene-no {
+  width: 20px; height: 20px; border-radius: 6px; background: var(--accent-soft); color: var(--accent);
+  font-size: 11px; font-weight: 700; display: grid; place-items: center; flex: none;
+}
+.script-scene-tag { font-size: 11px; color: var(--muted); }
+.script-scene-who { font-size: 10.5px; color: var(--accent); background: var(--accent-soft); padding: 2px 7px; border-radius: 999px; }
+.script-speech { font-size: 12.5px; color: var(--text); white-space: pre-wrap; word-break: break-word; margin: 0 0 5px; }
+.script-prompt {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; line-height: 1.5;
+  color: var(--muted); background: #f8f9fd; border: 1px solid var(--line-soft); border-radius: 7px;
+  padding: 6px 8px; margin: 0; overflow-wrap: anywhere;
+}
+@media (max-width: 860px) {
+  .composer-modes { flex-wrap: wrap; }
+  .mode-hint { width: 100%; margin-left: 0; }
+  .script-scenes { max-height: 300px; }
+}

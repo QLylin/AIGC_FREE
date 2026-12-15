@@ -934,7 +934,7 @@ async def config():
         "canvas_lib": {"history_max": CANVAS_HISTORY_MAX, "jobs_max": 80},
         "features": {"share": True, "roles": True, "storyboard": True, "canvas_jobs": True,
                      "subtitles_bi": True, "duck": True, "library_sqlite": True,
-                     "multi_ref": True},
+                     "multi_ref": True, "script": True},
     }
 
 
@@ -3580,6 +3580,239 @@ async def storyboard_assist(req: StoryboardIn):
     scenes = scenes[:n]
     return {"ok": True, "engine": engine, "scenes": scenes, "total": len(scenes),
             "director": plan.get("director") or {}}
+
+
+
+# ---------------------------------------------------------------- 剧本级 Agent（P13）
+class ScriptIn(BaseModel):
+    script: str = Field(..., min_length=1, max_length=8000)
+    title: str = ""
+    style: str = "cinematic"
+    ratio: str = "16:9"
+    scenes: int = Field(3, ge=1, le=8)
+    tone: str = "warm"
+    auto_roles: bool = False      # 缺失角色自动建角色卡（默认音色）
+    llm: LLMIn | None = None
+    api_key: str = ""
+
+
+class ScriptCanvasIn(BaseModel):
+    title: str = "未命名剧本"
+    style: str = "cinematic"
+    ratio: str = "16:9"
+    scenes: list[dict] = Field(default_factory=list)
+    characters: list[dict] = Field(default_factory=list)
+
+
+def _script_role_match(roles: list[dict], name: str) -> dict | None:
+    nm = str(name or "").strip()
+    if not nm:
+        return None
+    for r in roles:
+        if r.get("name") == nm:
+            return r
+    for r in roles:
+        rn = str(r.get("name") or "")
+        if rn and len(rn) >= 2 and (rn in nm or nm in rn):
+            return r
+    return None
+
+
+def _script_char_public(c: dict, role: dict | None, idx: int) -> dict:
+    out = dict(c)
+    hint = str(out.get("voice_hint") or "")
+    voice = (role or {}).get("voice") or out.get("suggested_voice") or agents._voice_for_hint(hint, idx)
+    out["voice"] = voice
+    out["suggested_voice"] = voice
+    out["matched"] = bool(role)
+    out["created"] = False
+    out["role_id"] = (role or {}).get("id") or ""
+    out["role_name"] = (role or {}).get("name") or ""
+    out["speed"] = float((role or {}).get("speed") or 1.0)
+    out["role_prompt"] = str((role or {}).get("prompt") or "")[:200]
+    refs = []
+    for x in ((role or {}).get("refs") or []):
+        u = str(x.get("url") or "")
+        if u:
+            refs.append({"url": u, "file": str(x.get("file") or Path(u).name),
+                         "weight": float(x.get("weight") or 0.8), "role": "character"})
+    if not refs and (role or {}).get("ref"):
+        refs.append({"url": role["ref"], "file": Path(role["ref"]).name,
+                     "weight": 0.9, "role": "character"})
+    out["refs"] = refs
+    out["ref"] = refs[0]["url"] if refs else ""
+    return out
+
+
+def _script_attach_roles(chars: list[dict], owner: str, auto_create: bool) -> tuple[list[dict], int, int]:
+    """把角色表与角色库对齐；auto_create 时缺的自动建卡（无形象图，用建议音色）。"""
+    with _lib_lock:
+        roles = _roles_read(owner)
+        matched = created = 0
+        out: list[dict] = []
+        for i, c in enumerate(chars or []):
+            nm = str(c.get("name") or "").strip()[:16]
+            if not nm:
+                continue
+            made = False
+            role = _script_role_match(roles, nm)
+            if role is None and auto_create and len(roles) < ROLE_MAX:
+                voice = c.get("suggested_voice") or agents._voice_for_hint(c.get("voice_hint") or "", i)
+                now = time.time()
+                role = {"id": "rl-" + uuid.uuid4().hex[:10], "name": nm, "voice": voice,
+                        "speed": 1.0, "prompt": str(c.get("appearance") or c.get("description") or "")[:400],
+                        "ref": "", "refs": [], "created_at": now, "updated_at": now}
+                roles.append(role)
+                created += 1
+                made = True
+            if role is not None:
+                matched += 1
+            pub = _script_char_public(c, role, i)
+            pub["created"] = made
+            out.append(pub)
+        if created:
+            _roles_write(owner, roles)
+        return out, matched, created
+
+
+@app.post("/api/script/breakdown")
+async def script_breakdown(req: ScriptIn, request: Request):
+    """剧本级 Agent：长文本/脚本 → 标题、人物表、逐幕分镜（对白自动保留角色）。"""
+    text = str(req.script or "").strip()
+    if not text:
+        raise HTTPException(400, "请先粘贴剧本或文案")
+    owner = _owner_id(request)
+    cfg = resolve_llm(req.llm, normalize_api_key(req.api_key))
+    ctx = {"title": req.title.strip()[:20], "style": req.style or "cinematic",
+           "ratio": req.ratio or "16:9", "scenes": req.scenes, "tone": req.tone or "warm"}
+    try:
+        data = await agents.breakdown_script(text, ctx, cfg)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("剧本拆解异常，回退规则拆解：%s", exc)
+        data = agents.fallback_script(text, ctx)
+    chars, matched, created = _script_attach_roles(data.get("characters") or [], owner, bool(req.auto_roles))
+    data["characters"] = chars
+    by_name = {c["name"]: c for c in chars}
+    for sc in data.get("scenes") or []:
+        names = [n for n in (sc.get("characters") or []) if n in by_name]
+        if not names and sc.get("dialogue"):
+            names = []
+            for d in sc["dialogue"]:
+                if d.get("speaker") in by_name and d["speaker"] not in names:
+                    names.append(d["speaker"])
+        sc["characters"] = names[:4]
+        primary = by_name.get(names[0]) if names else None
+        sc["voice"] = (primary or {}).get("voice") or ""
+        sc["role"] = primary["name"] if primary else ""
+    data.update(ok=True, roles_matched=matched, roles_created=created, auto_roles=bool(req.auto_roles),
+                total=len(data.get("scenes") or []))
+    return data
+
+
+@app.post("/api/script/to-canvas")
+async def script_to_canvas(req: ScriptCanvasIn, request: Request):
+    """把剧本拆解结果落成一张新画布：文本 → 画面 → 镜头，旁白配音独立节点，角色参考图自动绑定。"""
+    owner = _owner_id(request)
+    scenes = [s for s in (req.scenes or []) if isinstance(s, dict)]
+    if not scenes:
+        raise HTTPException(400, "缺少分镜，请先拆解剧本")
+    scenes = scenes[:8]
+    cid = "canvas-" + uuid.uuid4().hex[:10]
+    cd = WORK_ROOT / cid
+    cd.mkdir(parents=True, exist_ok=True)
+    # 角色形象参考图复制进画布目录，节点 refs 直接可执行
+    role_refs: dict[str, list[dict]] = {}
+    refs_bound = 0
+    for c in (req.characters or []):
+        if not isinstance(c, dict):
+            continue
+        nm = str(c.get("name") or "").strip()
+        rid = re.sub(r"[^A-Za-z0-9_-]", "", str(c.get("role_id") or ""))[:24]
+        if not nm or not rid:
+            continue
+        role = next((r for r in _roles_read(owner) if r.get("id") == rid), None)
+        if not role:
+            continue
+        items = []
+        for i, x in enumerate((role.get("refs") or [])[:4]):
+            fname = Path(str(x.get("file") or "")).name
+            src = ROLES_DIR / fname
+            if not fname or not src.is_file():
+                continue
+            ext = src.suffix.lower() if src.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") else ".png"
+            dst = cd / f"ref-{rid}-{i}{ext}"
+            try:
+                shutil.copyfile(src, dst)
+            except Exception:  # noqa: BLE001
+                continue
+            items.append({"file": dst.name, "url": f"/api/asset/{cid}/{dst.name}",
+                          "role": "character", "weight": float(x.get("weight") or 0.8)})
+        if not items and role.get("ref"):
+            fname = Path(role["ref"]).name
+            src = ROLES_DIR / fname
+            if src.is_file():
+                dst = cd / f"ref-{rid}{src.suffix.lower() or '.png'}"
+                try:
+                    shutil.copyfile(src, dst)
+                    items.append({"file": dst.name, "url": f"/api/asset/{cid}/{dst.name}",
+                                  "role": "character", "weight": 0.9})
+                except Exception:  # noqa: BLE001
+                    pass
+        if items:
+            role_refs[nm] = items
+            refs_bound += len(items)
+
+    default_data = {"prompt": "", "text": "", "model": "", "ratio": req.ratio or "16:9",
+                    "duration": 5, "resolution": "720p", "voice": "", "camera": "push",
+                    "speed": 1, "refs": []}
+    nodes: list[dict] = []
+    edges: list[dict] = []
+    for i, sc in enumerate(scenes):
+        x = 70 + i * 380
+        speech = str(sc.get("narration") or "").strip()[:300]
+        dlg = [d for d in (sc.get("dialogue") or []) if isinstance(d, dict)]
+        if not speech and dlg:
+            speech = "\n".join(f"{d.get('speaker', '')}：{d.get('line', '')}" for d in dlg)
+        prompt = str(sc.get("image_prompt") or speech or req.title)[:600]
+        motion = str(sc.get("motion_prompt") or "slow push in, gentle light, quiet ending")[:600]
+        names = [n for n in (sc.get("characters") or []) if n in role_refs]
+        refs: list[dict] = []
+        for nm in names[:2]:
+            refs.extend(role_refs[nm])
+        refs = refs[:4]
+        cam = str(sc.get("camera_key") or "")
+        if cam not in pipeline.CAMERAS:
+            cam = {"缓慢推近": "push", "缓慢拉远": "pull", "横向跟拍": "pan_r", "向右横摇": "pan_r",
+                   "环绕主体": "orbit", "轻微环绕": "orbit", "跟随": "follow", "手持轻晃": "handheld",
+                   "上摇跟拍": "tilt_up", "下摇": "tilt_down", "固定机位": "static"}.get(str(sc.get("camera") or ""), "push")
+        dur = max(1.0, min(15.0, float(sc.get("duration_seconds") or 5)))
+        tid, iid, vid, aid = f"t{i + 1}", f"i{i + 1}", f"v{i + 1}", f"a{i + 1}"
+        nodes.append({"id": tid, "type": "text", "x": x, "y": 30,
+                      "data": dict(default_data, text=speech or prompt),
+                      "out": {"kind": "text", "text": speech or prompt}, "status": "ok",
+                      "note": f"剧本 · 第 {i + 1} 幕 台词"})
+        nodes.append({"id": iid, "type": "image", "x": x, "y": 200,
+                      "data": dict(default_data, prompt=prompt, ratio=req.ratio or "16:9", refs=refs),
+                      "out": None, "status": "idle", "note": f"剧本 · 第 {i + 1} 幕 画面"})
+        nodes.append({"id": vid, "type": "video", "x": x, "y": 540,
+                      "data": dict(default_data, prompt=motion, camera=cam, duration=dur,
+                                   resolution="720p", refs=refs),
+                      "out": None, "status": "idle", "note": f"剧本 · 第 {i + 1} 幕 镜头"})
+        nodes.append({"id": aid, "type": "audio", "x": x + 200, "y": 40,
+                      "data": dict(default_data, text=speech, voice=str(sc.get("voice") or ""), speed=1),
+                      "out": None, "status": "idle", "note": f"剧本 · 第 {i + 1} 幕 配音"})
+        edges.append({"id": "e" + uuid.uuid4().hex[:6], "from": tid, "to": aid})
+        edges.append({"id": "e" + uuid.uuid4().hex[:6], "from": iid, "to": vid})
+        edges.append({"id": "e" + uuid.uuid4().hex[:6], "from": vid, "to": "out0"})
+    out_x = 70 + len(scenes) * 380 + 40
+    nodes.append({"id": "out0", "type": "out", "x": out_x, "y": 560,
+                  "data": dict(default_data), "out": None, "status": "idle", "note": ""})
+    state = {"canvas_id": cid, "owner": owner, "title": (req.title or "剧本分镜").strip()[:40],
+             "nodes": nodes, "edges": edges, "seq": len(nodes) + 10, "view": {},
+             "timeline": {}, "updated_at": time.time()}
+    (cd / "canvas.json").write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    return {"ok": True, "canvas_id": cid, "url": f"/canvas?c={cid}", "nodes": len(nodes),
+            "edges": len(edges), "scenes": len(scenes), "refs_bound": refs_bound}
 
 
 # ---------------------------------------------------------------- BGM / 音效素材库

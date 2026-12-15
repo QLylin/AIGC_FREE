@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from typing import Callable
 
@@ -490,3 +491,331 @@ def fallback_plan(ctx: dict) -> dict:
         {"role": "audio", "title": "音频设计", "text": f"音色：{VOICES[0]['label']}\n字幕：{plan['audio']['subtitle']}", "data": plan["audio"]},
     ]
     return plan
+
+
+# ------------------------------------------------------------------ 剧本级拆解（P13）
+# 输入一段小说/脚本/口播稿，输出可直接用于创作台与画布的：标题、人物表、逐幕分镜。
+# 配了模型走模型拆解；没配或模型失败时走下方规则拆解，保证离线也能用。
+SCRIPT_SYS = "你是短剧剧本统筹与分镜师，负责把长文本拆成可拍摄的分镜。只输出 JSON，不要任何解释文字。"
+SCRIPT_USER = """{ctx}
+
+剧本原文（可能包含旁白与「角色：台词」对白）：
+\"\"\"
+{script}
+\"\"\"
+
+请把剧本拆成 {n} 幕（可少于 {n} 幕，但不要硬凑空镜），只输出 JSON：
+{{"title":"短片标题，12 字内","logline":"一句话故事内核","characters":[{{"name":"角色名","description":"性格与身份，40 字内","appearance":"外貌与服装，英文或中文均可","voice_hint":"男/女/童/旁白"}}],"scenes":[{{"index":1,"narration":"这一幕的旁白与对白，每句对白单独一行写成『角色名：台词』；没有旁白可留空","dialogue":[{{"speaker":"角色名","line":"台词"}}],"characters":["本幕出场角色"],"image_prompt":"english prompt: subject, action, setting, composition, lighting, color temperature, style keywords","motion_prompt":"english prompt: subject motion + one camera move + lighting + ending state","duration_seconds":5,"shot":"远景/全景/中景/近景/特写","camera":"运镜中文简述","emotion":"情绪"}}]}}
+要求：
+1. 最大限度保留原文的对白与关键情节，不要自行改写人物关系。
+2. 对白必须进入 narration，格式严格为「角色名：台词」，角色名与 characters 里一致；旁白可直接写。
+3. 画面风格统一为 {style}，同一角色每幕的外貌关键词保持一致。
+4. image_prompt 只写静态画面，motion_prompt 必须含一个明确运镜；共不超过 {n} 幕，index 从 1 连续编号。"""
+
+_SCRIPT_LABELS = {
+    "旁白", "画面", "镜头", "场景", "时间", "地点", "备注", "标题", "字幕", "人物",
+    "角色", "内容", "简介", "梗概", "片名", "出品", "画外音", "独白", "音效", "音乐",
+    "背景", "转场", "道具", "服装", "动作", "提示", "说明", "作者", "来源",
+}
+_DIALOGUE_RE = re.compile(r"^\s*([\u4e00-\u9fa5A-Za-z][\u4e00-\u9fa5A-Za-z0-9·._-]{0,9})\s*[:：]\s*(.+?)\s*$")
+_STAGE_RE = re.compile(r"^\s*[（(\[【].*?[）)\]】]\s*$")
+_SENT_END_RE = re.compile(r"(?<=[。！？!?…；;])")
+_NAME_CUE_RE = re.compile(r"([\u4e00-\u9fa5]{2,3})(?:说|问|答|喊|叫|笑|哭|道|低声道|轻声说)")
+
+_STYLE_EN_SCRIPT = {
+    "cinematic": "cinematic film still, anamorphic lens, shallow depth of field",
+    "realistic": "photorealistic, natural lighting, 50mm lens",
+    "anime": "anime key visual, clean line art, vibrant colors",
+    "ink": "chinese ink wash painting, rice paper texture",
+    "3d": "stylized 3D render, soft global illumination, octane",
+    "product": "commercial product photography, seamless studio backdrop, rim light",
+    "pixel": "pixel art, 8-bit palette, crisp pixels",
+    "watercolor": "watercolor painting, wet-on-wet, paper grain",
+}
+_SCRIPT_MOTIONS = [
+    "slow push in, subject steady, light gradually revealing the scene, ends on a medium hold",
+    "lateral tracking shot, subject moving naturally, soft highlights, ends on a balanced frame",
+    "slow orbit around the subject, gentle parallax, warm light, ends on a close detail",
+    "handheld-style drift, subtle camera shake, cool atmosphere, ends on a balanced frame",
+    "upward tilt following the motion, crisp focus, ends on a wide composition",
+    "static frame with slight zoom out, quiet ending, soft light, ends on the final still",
+]
+_SCRIPT_CAMS = [("缓慢推近", "push"), ("横向跟拍", "pan_r"), ("环绕主体", "orbit"),
+                ("手持轻晃", "handheld"), ("上摇跟拍", "tilt_up"), ("缓慢拉远", "pull")]
+
+
+def _clean_script_text(script: str) -> str:
+    s = str(script or "").replace("\r\n", "\n").replace("\r", "\n").replace("\u3000", " ")
+    s = re.sub(r"[\u200b-\u200f\ufeff]", "", s)
+    return s.strip()
+
+
+def _speaker_of(line: str) -> tuple[str, str]:
+    m = _DIALOGUE_RE.match(line or "")
+    if not m:
+        return "", ""
+    name, text = m.group(1).strip("　 .、"), m.group(2).strip()
+    if not name or not text or name in _SCRIPT_LABELS:
+        return "", ""
+    return name[:12], text[:200]
+
+
+def _voice_for_hint(hint: str, idx: int) -> str:
+    females = [v["id"] for v in VOICES if v.get("gender") == "女"]
+    males = [v["id"] for v in VOICES if v.get("gender") == "男"]
+    h = str(hint or "")
+    if "女" in h or "童" in h:
+        return females[idx % max(1, len(females))]
+    if "男" in h:
+        return males[idx % max(1, len(males))]
+    if "旁白" in h:
+        return VOICES[0]["id"]
+    return (females if idx % 2 == 0 else males)[idx % max(1, len(females if idx % 2 == 0 else males))]
+
+
+def fallback_script(script: str, ctx: dict) -> dict:
+    """无模型时的剧本拆解：识别「角色：台词」、按文本节奏切幕、生成统一风格提示词。"""
+    text = _clean_script_text(script)
+    raw_lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
+    # 长段落（没有换行的一整段小说/口播稿）按句末标点再切成句群，保证能拆成多幕
+    lines: list[str] = []
+    for ln in raw_lines:
+        if not _speaker_of(ln)[0] and len(ln) > 48:
+            parts = [p.strip() for p in _SENT_END_RE.split(ln) if p.strip()]
+            lines.extend(parts if len(parts) > 1 else [ln])
+        else:
+            lines.append(ln)
+    want = max(1, min(8, int(ctx.get("scenes") or 3)))
+    style_key = ctx.get("style", "cinematic")
+    style_en = _STYLE_EN_SCRIPT.get(style_key, style_key)
+
+    title = str(ctx.get("title") or "").strip()[:20]
+    # 首行是短标题（没有对白冒号、长度不超过 20）时当作片名，且不参与分镜；
+    # 即使调用方传了 title，也把原文首行片名剥掉，避免片名被念进旁白。
+    detected = ""
+    if lines:
+        first = lines[0].strip("《》 ")
+        if 2 <= len(first) <= 20 and not _speaker_of(first)[0] and not re.search(r"[。！？!?，,;；]", first):
+            if len(lines) > 1:
+                detected = first
+                lines = lines[1:]
+            elif len(lines) == 1 and len(text) <= 20:
+                detected = first
+    if not title:
+        if detected:
+            title = detected
+        else:
+            cand = re.split(r"[。！？!?\n]", lines[0] if lines else text)[0].strip()
+            title = (cand or "未命名剧本")[:16]
+
+    # 角色统计：对白说话人 + 叙述中「某某说」提示
+    speakers: dict[str, int] = {}
+    dialogue_lines: list[tuple[str, str]] = []
+    for ln in lines:
+        sp, tx = _speaker_of(ln)
+        if sp:
+            speakers[sp] = speakers.get(sp, 0) + 1
+            dialogue_lines.append((sp, tx))
+    if not speakers:
+        for m in _NAME_CUE_RE.finditer(text):
+            nm = m.group(1)
+            if nm not in _SCRIPT_LABELS:
+                speakers[nm] = speakers.get(nm, 0) + 1
+
+    # 角色表（最多 6 个）
+    names = [n for n, _ in sorted(speakers.items(), key=lambda kv: (-kv[1], kv[0]))][:6]
+    chars: list[dict] = []
+    for i, nm in enumerate(names):
+        desc = ""
+        for ln in lines:
+            if nm in ln and not _speaker_of(ln)[0]:
+                desc = re.sub(r"\s+", " ", ln)[:60]
+                break
+        if not desc:
+            desc = "剧本中的主要角色，负责推动对白与情节。"
+        female = ("她" in desc or "女" in desc or "姐" in desc or "妹" in desc or "妈" in desc
+                  or "少女" in desc or "姑" in desc or "妻" in desc)
+        male = ("他" in desc or "男" in desc or "哥" in desc or "弟" in desc or "爸" in desc
+                or "叔" in desc or "少年" in desc)
+        hint = "女" if female and not male else ("男" if male and not female else ("女" if i % 2 == 0 else "男"))
+        chars.append({"name": nm, "description": desc, "appearance": desc,
+                      "voice_hint": hint, "suggested_voice": _voice_for_hint(hint, i),
+                      "lines": speakers.get(nm, 0)})
+
+    # 切幕：按行权重（字数 + 对白加成）均匀切成 want 组，保留整行与对白归属
+    units = [(ln, max(6, len(ln) + (18 if _speaker_of(ln)[0] else 0))) for ln in lines]
+    n = min(want, max(1, len(units)))
+    total_w = sum(w for _, w in units)
+    groups: list[list[str]] = []
+    cur: list[str] = []
+    acc = 0
+    for i, (ln, w) in enumerate(units):
+        cur.append(ln)
+        acc += w
+        left_lines = len(units) - i - 1
+        left_groups = n - len(groups) - 1
+        if left_groups > 0 and acc >= total_w / n * (len(groups) + 1) - total_w / n * 0.25:
+            if left_lines >= left_groups:
+                groups.append(cur)
+                cur = []
+    if cur:
+        groups.append(cur)
+    while len(groups) > n:
+        groups[-2].extend(groups.pop())
+    while len(groups) < n:
+        groups.append([])
+
+    scenes: list[dict] = []
+    for gi, glines in enumerate(groups):
+        dlg: list[dict] = []
+        narr_parts: list[str] = []
+        for ln in glines:
+            sp, tx = _speaker_of(ln)
+            if sp:
+                dlg.append({"speaker": sp, "line": tx})
+            elif not _STAGE_RE.match(ln):
+                narr_parts.append(ln[:180])
+        narr_only = " ".join(narr_parts).strip()[:240]
+        speech_parts: list[str] = []
+        if narr_only:
+            speech_parts.append(narr_only)
+        for d in dlg:
+            speech_parts.append(f"{d['speaker']}：{d['line']}")
+        speech = "\n".join(speech_parts).strip()[:300]
+        present = []
+        for d in dlg:
+            if d["speaker"] not in present:
+                present.append(d["speaker"])
+        for c in chars:
+            if c["name"] in speech and c["name"] not in present:
+                present.append(c["name"])
+        cam_cn, cam_key = _SCRIPT_CAMS[gi % len(_SCRIPT_CAMS)]
+        summary = (narr_only or "；".join(d["line"] for d in dlg) or title)[:120]
+        who_en = (" Characters: " + ", ".join(present) + ".") if present else ""
+        scenes.append({
+            "index": gi + 1,
+            "narration": speech,
+            "dialogue": dlg,
+            "characters": present[:4],
+            "image_prompt": (f"{style_en}, {summary}, {('wide establishing shot' if gi == 0 else ('close-up detail' if gi == len(groups) - 1 else 'medium cinematic shot'))}, "
+                             f"dramatic lighting, rich color grade, highly detailed, no text.{who_en}")[:600],
+            "motion_prompt": _SCRIPT_MOTIONS[gi % len(_SCRIPT_MOTIONS)],
+            "duration_seconds": 5,
+            "shot": ["全景", "中景", "近景", "特写"][gi % 4],
+            "camera": cam_cn,
+            "camera_key": cam_key,
+            "emotion": "开场铺垫" if gi == 0 else ("情绪递进" if gi < len(groups) - 1 else "收束余韵"),
+        })
+
+    logline = re.split(r"[。！？!?\n]", next((ln for ln in lines if not _speaker_of(ln)[0]), text))[0].strip()[:40]
+    return {
+        "title": title or "未命名剧本",
+        "logline": logline or f"把《{title or '剧本'}》拆成 {len(scenes)} 幕短片",
+        "characters": chars,
+        "scenes": scenes,
+        "style": style_key,
+        "ratio": ctx.get("ratio", "16:9"),
+        "engine": "内置模板",
+        "chars": len(text),
+    }
+
+
+def _clean_breakdown(raw: dict, ctx: dict, script: str) -> dict:
+    """把模型输出归一化成前端可直接消费的结构；字段缺失时能补则补。"""
+    text = _clean_script_text(script)
+    style_key = ctx.get("style", "cinematic")
+    style_en = _STYLE_EN_SCRIPT.get(style_key, style_key)
+    want = max(1, min(8, int(ctx.get("scenes") or 3)))
+    raw = raw if isinstance(raw, dict) else {}
+    chars_out: list[dict] = []
+    seen: set[str] = set()
+    for c in _as_list(raw.get("characters")):
+        if isinstance(c, dict):
+            nm = str(c.get("name") or "").strip()[:12]
+            desc = str(c.get("description") or c.get("desc") or "")[:120]
+            appearance = str(c.get("appearance") or c.get("look") or desc)[:160]
+            hint = str(c.get("voice_hint") or c.get("gender") or "")
+        else:
+            nm, desc, appearance, hint = str(c or "").strip()[:12], "", "", ""
+        if not nm or nm in seen or nm in _SCRIPT_LABELS:
+            continue
+        seen.add(nm)
+        chars_out.append({"name": nm, "description": desc, "appearance": appearance,
+                          "voice_hint": hint, "suggested_voice": _voice_for_hint(hint, len(chars_out))})
+        if len(chars_out) >= 6:
+            break
+    scenes_out: list[dict] = []
+    for i, s in enumerate(_as_list(raw.get("scenes"))):
+        if not isinstance(s, dict):
+            continue
+        dlg: list[dict] = []
+        for d in _as_list(s.get("dialogue")):
+            if isinstance(d, dict):
+                sp = str(d.get("speaker") or d.get("name") or "").strip()[:12]
+                ln = str(d.get("line") or d.get("text") or "").strip()[:200]
+                if sp and ln:
+                    dlg.append({"speaker": sp, "line": ln})
+        narration = str(s.get("narration") or s.get("speech") or "").strip()
+        if not narration and dlg:
+            narration = "\n".join(f"{d['speaker']}：{d['line']}" for d in dlg)
+        elif dlg:
+            have = {_speaker_of(x)[1] for x in narration.split("\n") if _speaker_of(x)[0]}
+            for d in dlg:
+                if d["line"] not in have and f"{d['speaker']}：{d['line']}" not in narration:
+                    narration = (narration + "\n" if narration else "") + f"{d['speaker']}：{d['line']}"
+        cam_cn, cam_key = _SCRIPT_CAMS[i % len(_SCRIPT_CAMS)]
+        scenes_out.append({
+            "index": len(scenes_out) + 1,
+            "narration": narration[:300],
+            "dialogue": dlg[:8],
+            "characters": [str(x)[:12] for x in _as_list(s.get("characters")) if str(x).strip()][:4],
+            "image_prompt": str(s.get("image_prompt") or f"{style_en}, {narration or 'scene'}, cinematic lighting, no text")[:600],
+            "motion_prompt": str(s.get("motion_prompt") or _SCRIPT_MOTIONS[i % len(_SCRIPT_MOTIONS)])[:600],
+            "duration_seconds": float(s.get("duration_seconds") or s.get("duration") or 5),
+            "shot": str(s.get("shot") or "中景")[:20],
+            "camera": str(s.get("camera") or cam_cn)[:40],
+            "camera_key": str(s.get("camera_key") or cam_key)[:20],
+            "emotion": str(s.get("emotion") or "")[:40],
+        })
+        if len(scenes_out) >= want:
+            break
+    if not scenes_out:
+        raise AgentError("screenwriter", "剧本拆解结果为空")
+    # 补齐角色表：模型漏掉的人物从对白说话人里补
+    for s in scenes_out:
+        for d in s["dialogue"]:
+            nm = d["speaker"]
+            if nm and nm not in seen and nm not in _SCRIPT_LABELS:
+                seen.add(nm)
+                hint = "女" if len(chars_out) % 2 == 0 else "男"
+                chars_out.append({"name": nm, "description": "剧本对白角色", "appearance": "剧本对白角色",
+                                  "voice_hint": hint, "suggested_voice": _voice_for_hint(hint, len(chars_out))})
+    title = str(raw.get("title") or ctx.get("title") or "").strip()[:20]
+    if not title:
+        first = next((ln for ln in text.split("\n") if ln.strip() and not _speaker_of(ln)[0]), "")
+        title = (re.split(r"[。！？!?\n]", first)[0].strip() or "未命名剧本")[:16]
+    return {
+        "title": title, "logline": str(raw.get("logline") or "")[:120],
+        "characters": chars_out[:6], "scenes": scenes_out, "style": style_key,
+        "ratio": ctx.get("ratio", "16:9"), "engine": "模型拆解", "chars": len(text),
+    }
+
+
+async def breakdown_script(script: str, ctx: dict, cfg: LLMConfig | None) -> dict:
+    """剧本拆解入口：有模型走模型，失败/无模型走规则拆解，永不因缺 Key 阻断。"""
+    text = _clean_script_text(script)
+    ctx = dict(ctx or {})
+    ctx.setdefault("scenes", 3)
+    ctx.setdefault("style", "cinematic")
+    n = max(1, min(8, int(ctx.get("scenes") or 3)))
+    base = dict(ctx=ctx, n=n, script=text[:5000],
+                style=STYLE_EN_SCRIPT.get(ctx.get("style", ""), ctx.get("style", "cinematic")))
+    if cfg is not None:
+        try:
+            raw = await chat_json(cfg, SCRIPT_SYS, SCRIPT_USER.format(**base))
+            out = _clean_breakdown(raw, ctx, text)
+            if out["scenes"]:
+                return out
+        except Exception:  # noqa: BLE001
+            pass
+    return fallback_script(text, ctx)

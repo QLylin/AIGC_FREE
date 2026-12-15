@@ -72,6 +72,7 @@
     ui: { running: false, stop: false, status: {}, logs: [], lastJobMsg: '',
           stageNote: '', advOpen: {}, saveTimer: null },
     rolesLib: [], roleAssets: [], sb: { topic: '', scenes: [], busy: false, rewriteIdx: 0 },
+    mode: 'topic', script: null, scriptText: '', scriptBusy: false,
     audioLib: { bgm: [], sfx: [] }, sfxSel: 'ding', langLines: null, langTarget: 'en',
     settings: {
       preset: 'siliconflow', base: '', model: '', llmKey: '', mediaKey: '',
@@ -964,7 +965,10 @@
     let html = '<div class="thread-inner">';
     if (!S.topic) html += welcomeCard();
     if (S.topic) {
-      html += '<div class="msg user"><div class="avatar">你</div><div class="bubble"><div class="user-bubble">' + esc(S.brief) + '</div></div></div>';
+      const isScript = !!(S.scriptText && S.brief === S.scriptText);
+      const preview = isScript && S.brief.length > 700 ? S.brief.slice(0, 700) + '…' : S.brief;
+      html += '<div class="msg user"><div class="avatar">你</div><div class="bubble"><div class="user-bubble' +
+        (isScript ? ' script-preview' : '') + '">' + esc(preview) + '</div></div></div>';
     }
     if (S.planStatus === 'running') {
       const meta = ROLE_META[S.activeRole] || {};
@@ -973,6 +977,7 @@
         '<span id="planSpin"></span></div></div></div>';
     }
     (S.steps || []).forEach((e) => { html += agentCard(e); });
+    if (S.script && !S.plan) html += scriptCard(S.script);
     if (S.plan) html += productionBoard();
     html += '</div>';
     thread.innerHTML = html;
@@ -983,6 +988,10 @@
         else rerunRole(b.dataset.rerun);
       });
     });
+    if ($('scriptApplyRun')) $('scriptApplyRun').addEventListener('click', () => scriptApply(true));
+    if ($('scriptApply')) $('scriptApply').addEventListener('click', () => scriptApply(false));
+    if ($('scriptToCanvas')) $('scriptToCanvas').addEventListener('click', scriptToCanvas);
+    if ($('scriptRetry')) $('scriptRetry').addEventListener('click', () => { setComposerMode('script'); runScriptBreakdown(); });
 
     if (S.plan) {
       paintBar();
@@ -1762,6 +1771,7 @@
 
   async function startPlan() {
     if (!S.brief.trim()) { toast('先写一句创意描述', true); return; }
+    S.script = null; S.scriptText = '';
     if (S.backendOk === false) { toast(OFFLINE_MSG, true); return; }
     stopTimers();
     S.topic = S.brief.trim();
@@ -2521,6 +2531,245 @@
     } catch (e) { toast('删除角色失败：' + humanError(e), true); }
   }
 
+  // ---------------------------------------------------------------- P13 剧本级 Agent
+  function scriptCard(d) {
+    if (!d) return '';
+    const chars = d.characters || [];
+    const scenes = d.scenes || [];
+    const chips = chars.map((c) => {
+      const st = c.matched ? '<em>' + (c.created ? '已建卡' : '已匹配角色卡') + (c.ref ? ' · 带形象图' : '') + '</em>'
+        : '<em>未建卡</em>';
+      return '<span class="char-chip ' + (c.matched ? 'matched' : 'new') + '" title="' + esc(c.description || c.appearance || '') + '">' +
+        '<b>' + esc(c.name) + '</b>' + esc(c.voice_hint || '') + st + '</span>';
+    }).join('');
+    const items = scenes.map((sc, i) => {
+      const who = (sc.characters || []).map((n) => '<span class="script-scene-who">' + esc(n) + '</span>').join('');
+      return '<div class="script-scene" data-script-scene="' + (i + 1) + '">' +
+        '<div class="script-scene-head"><span class="script-scene-no">' + (i + 1) + '</span>' +
+        '<span class="script-scene-tag">' + esc(sc.shot || '中景') + ' · ' + esc(sc.camera || '') + ' · ' + Number(sc.duration_seconds || 5) + 's</span>' + who + '</div>' +
+        '<p class="script-speech">' + esc(sc.narration || '（无台词，按画面叙事）') + '</p>' +
+        '<p class="script-prompt">' + esc(sc.image_prompt || '') + '</p></div>';
+    }).join('');
+    return '<div class="msg bot"><div class="avatar">剧</div><div class="bubble"><div class="script-card" id="scriptCard">' +
+      '<div class="script-head"><span class="agent-tag">SCRIPT</span>' +
+      '<span class="script-title">' + esc(d.title || '剧本拆解') + '</span>' +
+      '<span class="pill ok">' + esc(d.engine || '内置模板') + '</span>' +
+      '<span class="agent-cost">' + scenes.length + ' 幕 · ' + chars.length + ' 角色</span></div>' +
+      '<div class="script-meta"><b>内核：</b>' + esc(d.logline || '—') + '<br>' +
+      '<b>风格 / 画幅：</b>' + esc(d.style || '') + ' · ' + esc(d.ratio || '') +
+      '　<b>对白：</b>' + scenes.reduce((n, x) => n + ((x.dialogue || []).length), 0) + ' 句</div>' +
+      '<div class="script-chars">' + (chips || '<span class="pnote">未识别到明确角色，将按旁白叙事处理</span>') + '</div>' +
+      '<div class="script-acts">' +
+        '<button class="btn primary" id="scriptApplyRun" type="button">套用并开始生成</button>' +
+        '<button class="btn ghost" id="scriptApply" type="button">仅套用分镜</button>' +
+        '<button class="btn ghost" id="scriptToCanvas" type="button">生成到画布</button>' +
+        '<button class="btn ghost" id="scriptRetry" type="button">重新拆解</button>' +
+      '</div>' +
+      '<div class="script-scenes">' + items + '</div>' +
+      '</div></div></div>';
+  }
+
+  function setComposerMode(mode) {
+    S.mode = mode === 'script' ? 'script' : 'topic';
+    const comp = $('composer');
+    if (comp) comp.classList.toggle('script-mode', S.mode === 'script');
+    const tb = $('topicBox'), sb = $('scriptBox'), tags = $('topicTags');
+    if (tb) tb.classList.toggle('hidden', S.mode === 'script');
+    if (sb) sb.classList.toggle('hidden', S.mode !== 'script');
+    if (tags) tags.classList.toggle('hidden', S.mode === 'script');
+    document.querySelectorAll('.mode-tab').forEach((b) => b.classList.toggle('active', b.dataset.mode === S.mode));
+    const hint = $('modeHint');
+    if (hint) hint.textContent = S.mode === 'script' ? '长文本 → 自动拆幕 · 识别角色 · 保留对白' : '一句话创意，团队接力出方案';
+    if (S.mode === 'script') {
+      const st = $('scriptText');
+      if (st) { st.dispatchEvent(new Event('input')); st.focus(); }
+    } else {
+      const br = $('brief');
+      if (br) br.dispatchEvent(new Event('input'));
+    }
+  }
+
+  async function runScriptBreakdown() {
+    const ta = $('scriptText');
+    const text = ((ta && ta.value) || '').trim();
+    if (!text) { toast('先粘贴剧本或文案', true); if (ta) ta.focus(); return; }
+    if (S.scriptBusy) return;
+    if (S.backendOk === false) { toast(OFFLINE_MSG, true); return; }
+    S.scriptBusy = true;
+    stopTimers();
+    S.scriptText = text; S.brief = text; S.topic = text.replace(/\s+/g, ' ').slice(0, 18) || '剧本拆解';
+    S.script = null; S.plan = null; S.planId = null; S.steps = []; S.planStatus = 'idle';
+    S.taskId = null; S.taskStatus = 'idle'; S.sessionId = null;
+    const btn = $('scriptGo');
+    if (btn) { btn.disabled = true; btn.textContent = '拆解中'; }
+    $('mainSub').textContent = '剧本 Agent 正在拆幕、提取角色与对白…';
+    renderThread(true);
+    try {
+      const d = await postJson('/api/script/breakdown', {
+        script: text, title: '', style: S.settings.style, ratio: S.settings.ratio,
+        scenes: S.settings.scenes, tone: S.settings.tone,
+        auto_roles: !!($('scriptAutoRoles') && $('scriptAutoRoles').checked),
+        api_key: S.settings.mediaKey,
+        llm: { preset: S.settings.preset, base_url: S.settings.base, model: S.settings.model, api_key: S.settings.llmKey },
+      });
+      S.script = d;
+      S.topic = d.title || '剧本创作';
+      S.planStatus = 'idle';
+      $('mainSub').textContent = '剧本已拆成 ' + (d.scenes || []).length + ' 幕：确认后套用到创作台或画布';
+      renderThread(true);
+      logLine('剧本拆解完成：' + (d.scenes || []).length + ' 幕 · ' + (d.characters || []).length + ' 角色（' + (d.engine || '内置模板') + '）', 'ok');
+      toast('已拆解 ' + (d.scenes || []).length + ' 幕' + (d.roles_created ? '，自动新建 ' + d.roles_created + ' 个角色卡' : ''));
+      if (d.roles_created) { loadRolesLib(); loadRoleAssets(); }
+    } catch (e) {
+      $('mainSub').textContent = '剧本拆解失败';
+      toast('剧本拆解失败：' + humanError(e), true);
+    } finally {
+      S.scriptBusy = false;
+      if (btn) { btn.disabled = false; btn.textContent = '拆解'; }
+    }
+  }
+
+  async function uploadScriptRoleRefs(d, scenes) {
+    const byName = {};
+    (d.characters || []).forEach((c) => { if (c && c.name) byName[c.name] = c; });
+    const uploads = scenes.filter((s) => s.role && byName[s.role] && byName[s.role].ref);
+    for (const s of uploads) {
+      const c = byName[s.role];
+      try {
+        const res = await fetch(c.ref, { cache: 'no-store' });
+        if (!res.ok) continue;
+        const blob = await res.blob();
+        const fd = new FormData();
+        fd.append('file', blob, 'role-' + String(c.role_id || 'x') + '.png');
+        const up = await fetch('/api/upload/' + encodeURIComponent(S.sessionId) + '?kind=ref&scene=' + s.index, {
+          method: 'POST', body: fd, headers: apiHeaders(),
+        });
+        const out = await readJson(up, '角色参考图上传失败');
+        if (out && out.file) {
+          S.shots.refs = Object.assign({}, S.shots.refs, { ['s' + s.index]: Object.assign({}, out.file, { t: Date.now() }) });
+        }
+      } catch (_) { /* 单个角色参考图失败不影响套用 */ }
+    }
+  }
+
+  function scriptToPlan(d) {
+    const camMap = { '缓慢推近': 'push', '缓慢拉远': 'pull', '横向跟拍': 'pan_r', '向右横摇': 'pan_r',
+      '左摇': 'pan_l', '环绕主体': 'orbit', '轻微环绕': 'orbit', '跟随': 'follow', '手持轻晃': 'handheld',
+      '上摇跟拍': 'tilt_up', '下摇': 'tilt_down', '固定机位': 'static', '升降': 'crane' };
+    const byName = {};
+    (d.characters || []).forEach((c) => { if (c && c.name) byName[c.name] = c; });
+    const scenes = (d.scenes || []).map((sc, i) => {
+      const roleName = sc.role || ((sc.characters || [])[0] || '');
+      const ch = byName[roleName] || null;
+      let prompt = String(sc.image_prompt || '').trim();
+      if (ch && ch.role_prompt) {
+        const tag = String(ch.role_prompt).slice(0, 12);
+        if (tag && prompt.indexOf(tag) < 0) prompt = (prompt ? prompt + ', ' : '') + ch.role_prompt;
+      }
+      return {
+        index: i + 1, narration: sc.narration || '', image_prompt: prompt,
+        motion_prompt: sc.motion_prompt || '', duration_seconds: Number(sc.duration_seconds) || 5,
+        camera: sc.camera_key || camMap[sc.camera] || 'push', motion: 0, shot: sc.shot || '',
+        emotion: sc.emotion || '', role: roleName || '', voice: sc.voice || ((ch || {}).voice) || '',
+        speed: 1, characters: sc.characters || [], dialogue: sc.dialogue || [], variants: [], variant: 0,
+      };
+    });
+    return { scenes, byName };
+  }
+
+  async function scriptApply(andRun) {
+    const d = S.script;
+    if (!d) { toast('先生成一份剧本拆解结果', true); return; }
+    stopTimers();
+    const title = String(d.title || '剧本创作').slice(0, 40);
+    const built = scriptToPlan(d);
+    const scenes = built.scenes;
+    S.topic = title; S.brief = S.scriptText || S.brief;
+    // 已有别的项目且不是刚新建的空项目时，另起一个云端项目，避免覆盖旧作品
+    if (!S.projectJustCreated && S.cloudProjectId && S.projectTitle && S.projectTitle !== title) {
+      S.cloudProjectId = null; S.cloudProjectPromise = null;
+    }
+    S.projectTitle = title;
+    store.set('aigc.project.title', title);
+    syncProjectTitle();
+    S.planStatus = 'completed'; S.planT0 = Date.now(); S.fallback = d.engine !== '模型拆解';
+    S.sessionId = null; S.taskId = null; S.taskStatus = 'idle';
+    S.shots = { images: {}, candidates: {}, audios: {}, videos: {}, endframes: {}, refs: {},
+                parts: {}, final: null, finalClean: null, picked: {}, srt: null, meta: {} };
+    S.ui = { running: false, stop: false, status: {}, logs: [], lastJobMsg: '',
+             stageNote: '', advOpen: {}, saveTimer: null };
+    const primaryVoice = (scenes.find((s) => s.voice) || {}).voice || S.settings.voice || '';
+    S.plan = {
+      topic: title, brief: S.brief, style: d.style || S.settings.style, ratio: d.ratio || S.settings.ratio,
+      scenes,
+      director: { logline: d.logline || '', visual_tone: d.style || '',
+        structure: scenes.map((s, i) => '第 ' + (i + 1) + ' 幕：' + (s.shot || '')), audience_hook: '' },
+      screenwriter: { scenes: scenes.map((s) => ({ index: s.index, narration: s.narration, emotion: s.emotion })) },
+      casting: {}, audio: { voice_id: primaryVoice },
+      script: { title, logline: d.logline || '', characters: d.characters || [], engine: d.engine || '内置模板' },
+      trace: [],
+    };
+    const cast = (d.characters || []).filter((c) => c && c.name && c.voice).slice(0, 4)
+      .map((c) => ({ name: String(c.name).slice(0, 12), voice: c.voice }));
+    if (cast.length) { S.settings.cast = cast; saveSetting('cast', cast); renderCastRows(); }
+    S.steps = [
+      { role: 'screenwriter', title: '剧本拆解（' + (d.engine || '内置模板') + '）',
+        text: '片名：' + title + '\n内核：' + (d.logline || '—') + '\n角色：' +
+          ((d.characters || []).map((c) => c.name + (c.matched ? '（角色卡）' : '')).join('、') || '无') +
+          '\n共 ' + scenes.length + ' 幕，对白已按「角色名：台词」保留。', data: d },
+      { role: 'storyboard', title: '分镜设计（' + scenes.length + ' 幕）',
+        text: scenes.map((s) => s.index + '. [' + (s.shot || '') + ' · ' + (s.camera || '') + '] ' +
+          (s.image_prompt || '').slice(0, 90) + '…').join('\n'), data: { scenes } },
+    ];
+    renderRoles(); renderThread(true); updatePills(); paintBar();
+    $('mainSub').textContent = '剧本已拆成 ' + scenes.length + ' 幕：可逐幕调整，也可一键生成';
+    $('taskPill').textContent = '待生成'; $('taskPill').className = 'pill';
+    $('videoBlock').classList.add('hidden');
+    try { await ensureSession(true); await reloadSession(); } catch (_) {}
+    await uploadScriptRoleRefs(d, scenes);
+    scheduleSaveScene();
+    try { await ensureCloudProject(); } catch (_) {}
+    if (S.cloudProjectId && cloudOn()) {
+      try {
+        await Cloud.saveProject({ id: S.cloudProjectId, topic: projectTitleText(), brief: S.brief,
+                                  settings: S.settings, plan: S.plan });
+      } catch (_) { /* 留痕失败不影响出片 */ }
+    }
+    S.projectJustCreated = false;
+    updateGenerateBtn();
+    reRenderBoard();
+    const refCount = scenes.filter((s) => S.shots.refs && S.shots.refs['s' + s.index]).length;
+    logLine('剧本「' + title + '」套用到创作台：' + scenes.length + ' 幕' +
+      (cast.length ? '，' + cast.length + ' 个角色音色' : '') + (refCount ? '，' + refCount + ' 幕绑定角色形象图' : ''), 'ok');
+    toast('已套用剧本分镜：' + scenes.length + ' 幕' + (cast.length ? '，' + cast.length + ' 个角色已同步配音' : ''));
+    if (andRun) setTimeout(() => { if (!S.ui.running) runAll(); }, 350);
+  }
+
+  async function scriptToCanvas() {
+    const d = S.script;
+    if (!d) { toast('先生成一份剧本拆解结果', true); return; }
+    const btn = $('scriptToCanvas');
+    if (btn) { btn.disabled = true; btn.textContent = '正在生成画布…'; }
+    let win = null;
+    try { win = window.open('', '_blank'); } catch (_) {}
+    try {
+      const r = await postJson('/api/script/to-canvas', {
+        title: d.title || '剧本分镜', style: d.style || S.settings.style, ratio: d.ratio || S.settings.ratio,
+        scenes: d.scenes || [], characters: d.characters || [],
+      });
+      window.__lastScriptCanvas = r;
+      if (win && r.url) { try { win.location.href = r.url; } catch (_) {} }
+      else if (r.url) { try { window.open(r.url, '_blank'); } catch (_) {} }
+      toast('已生成剧本画布：' + r.scenes + ' 幕 / ' + r.nodes + ' 个节点' + (r.refs_bound ? ' / 绑定 ' + r.refs_bound + ' 张角色图' : ''));
+      logLine('剧本已落到画布：' + r.nodes + ' 个节点，' + r.refs_bound + ' 张角色参考图', 'ok');
+    } catch (e) {
+      if (win) { try { win.close(); } catch (_) {} }
+      toast('生成画布失败：' + humanError(e), true);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '生成到画布'; }
+    }
+  }
+
   // 分镜 AI 助手
   function sbRender() {
     const box = $('sbResult'); if (!box) return;
@@ -2982,7 +3231,7 @@
     syncCanvasEntry();
     loadSettings();
     syncProjectTitle();
-    const BUILD = '20261223a';
+    const BUILD = '20261224a';
     const bt = $('buildTag');
     if (bt) bt.textContent = 'v' + BUILD;
 
@@ -3174,12 +3423,16 @@
       S.sessionId = null; S.taskId = null; S.taskStatus = 'idle';
       S.cloudProjectId = null; S.cloudProjectPromise = null;
       S.projectTitle = ''; S.projectJustCreated = false;
+      S.script = null; S.scriptText = ''; S.scriptBusy = false;
       store.set('aigc.project.title', '');
       S.shots = { images: {}, candidates: {}, audios: {}, videos: {}, endframes: {}, refs: {},
                   parts: {}, final: null, finalClean: null, picked: {}, srt: null, meta: {} };
       S.ui = { running: false, stop: false, status: {}, logs: [], lastJobMsg: '',
                stageNote: '', advOpen: {}, saveTimer: null };
       $('brief').value = '';
+      if ($('scriptText')) $('scriptText').value = '';
+      if ($('scriptCount')) $('scriptCount').textContent = '0 / 8000 · 按右侧分镜数量拆解';
+      if ($('scriptGo')) $('scriptGo').disabled = true;
       syncProjectTitle();
       $('mainSub').textContent = '描述创意，让导演、编剧、分镜、抽卡、音频一起把它做成视频';
       $('videoBlock').classList.add('hidden');
@@ -3223,6 +3476,30 @@
     });
     $('sendBtn').addEventListener('click', () => startPlan());
     $('sendBtn').disabled = true;
+
+    // 剧本拆解模式
+    document.querySelectorAll('.mode-tab').forEach((b) => {
+      b.addEventListener('click', () => setComposerMode(b.dataset.mode));
+    });
+    const sTa = $('scriptText');
+    const sCount = () => {
+      const n = ((sTa && sTa.value) || '').length;
+      if ($('scriptCount')) $('scriptCount').textContent = n + ' / 8000 · ' + (n > 6000 ? '较长，建议分次拆解' : '按右侧分镜数量拆解');
+      if ($('scriptGo')) $('scriptGo').disabled = !n;
+    };
+    if (sTa) {
+      sTa.addEventListener('input', sCount);
+      sTa.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) {
+          e.preventDefault();
+          if (sTa.value.trim()) runScriptBreakdown();
+        }
+      });
+    }
+    if ($('scriptGo')) {
+      $('scriptGo').disabled = true;
+      $('scriptGo').addEventListener('click', runScriptBreakdown);
+    }
     document.querySelectorAll('.tag-btn').forEach((b) => {
       b.addEventListener('click', () => {
         brief.value = b.dataset.fill;
