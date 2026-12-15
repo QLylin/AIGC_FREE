@@ -989,10 +989,7 @@
         else rerunRole(b.dataset.rerun);
       });
     });
-    if ($('scriptApplyRun')) $('scriptApplyRun').addEventListener('click', () => scriptApply(true));
-    if ($('scriptApply')) $('scriptApply').addEventListener('click', () => scriptApply(false));
-    if ($('scriptToCanvas')) $('scriptToCanvas').addEventListener('click', scriptToCanvas);
-    if ($('scriptRetry')) $('scriptRetry').addEventListener('click', () => { setComposerMode('script'); runScriptBreakdown(); });
+    bindScriptCard();
 
     if (S.plan) {
       paintBar();
@@ -2545,17 +2542,21 @@
     }).join('');
     const items = scenes.map((sc, i) => {
       const who = (sc.characters || []).map((n) => '<span class="script-scene-who">' + esc(n) + '</span>').join('');
+      const tuned = (sc._tuned || 0) > 0 ? '<span class="script-scene-tuned" title="本幕已精修">精修 ×' + sc._tuned + '</span>' : '';
       return '<div class="script-scene" data-script-scene="' + (i + 1) + '">' +
         '<div class="script-scene-head"><span class="script-scene-no">' + (i + 1) + '</span>' +
-        '<span class="script-scene-tag">' + esc(sc.shot || '中景') + ' · ' + esc(sc.camera || '') + ' · ' + Number(sc.duration_seconds || 5) + 's</span>' + who + '</div>' +
+        '<span class="script-scene-tag">' + esc(sc.shot || '中景') + ' · ' + esc(sc.camera || '') + ' · ' + Number(sc.duration_seconds || 5) + 's</span>' + who + tuned +
+        '<button class="btn ghost mini-btn script-scene-alt" type="button" data-script-alt="' + i + '" title="保留台词与角色，只换一套构图与运镜">换个画面</button></div>' +
         '<p class="script-speech">' + esc(sc.narration || '（无台词，按画面叙事）') + '</p>' +
-        '<p class="script-prompt">' + esc(sc.image_prompt || '') + '</p></div>';
+        '<div class="script-prompt" contenteditable="true" spellcheck="false" data-script-prompt="' + i + '" title="点击直接编辑画面提示词">' + esc(sc.image_prompt || '') + '</div></div>';
     }).join('');
+    const tunedCount = scenes.reduce((n, x) => n + ((x._tuned || 0) > 0 ? 1 : 0), 0);
     return '<div class="msg bot"><div class="avatar">剧</div><div class="bubble"><div class="script-card" id="scriptCard">' +
       '<div class="script-head"><span class="agent-tag">SCRIPT</span>' +
       '<span class="script-title">' + esc(d.title || '剧本拆解') + '</span>' +
       '<span class="pill ok">' + esc(d.engine || '内置模板') + '</span>' +
-      '<span class="agent-cost">' + scenes.length + ' 幕 · ' + chars.length + ' 角色</span></div>' +
+      '<span class="agent-cost">' + scenes.length + ' 幕 · ' + chars.length + ' 角色' +
+        (tunedCount ? ' · 已精修 ' + tunedCount + ' 幕' : '') + '</span></div>' +
       '<div class="script-meta"><b>内核：</b>' + esc(d.logline || '—') + '<br>' +
       '<b>风格 / 画幅：</b>' + esc(d.style || '') + ' · ' + esc(d.ratio || '') +
       '　<b>对白：</b>' + scenes.reduce((n, x) => n + ((x.dialogue || []).length), 0) + ' 句</div>' +
@@ -2568,6 +2569,136 @@
       '</div>' +
       '<div class="script-scenes">' + items + '</div>' +
       '</div></div></div>';
+  }
+
+  // P15 剧本分镜逐幕精修：换个画面（保留台词/角色，只换构图与运镜）+ 直接编辑画面提示词
+  function bindScriptCard() {
+    const card = $('scriptCard');
+    if (!card) return;
+    if ($('scriptApplyRun')) $('scriptApplyRun').addEventListener('click', () => scriptApply(true));
+    if ($('scriptApply')) $('scriptApply').addEventListener('click', () => scriptApply(false));
+    if ($('scriptToCanvas')) $('scriptToCanvas').addEventListener('click', scriptToCanvas);
+    if ($('scriptRetry')) $('scriptRetry').addEventListener('click', () => { setComposerMode('script'); runScriptBreakdown(); });
+    card.querySelectorAll('[data-script-alt]').forEach((b) => {
+      b.addEventListener('click', () => rewriteScriptScene(Number(b.dataset.scriptAlt), b));
+    });
+    card.querySelectorAll('[data-script-prompt]').forEach((el) => {
+      const i = Number(el.dataset.scriptPrompt);
+      el.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); el.blur(); }
+      });
+      const markTuned = () => {
+        const d = S.script;
+        const sc = d && d.scenes && d.scenes[i];
+        if (!sc) return;
+        sc._tuned = (sc._tuned || 0) + 1;
+        const box = el.closest('.script-scene');
+        if (box) {
+          box.classList.add('tuned', 'flash');
+          box.dataset.tuned = String(sc._tuned);
+          setTimeout(() => box.classList.remove('flash'), 900);
+          const head = box.querySelector('.script-scene-head');
+          const altBtn = head && head.querySelector('[data-script-alt]');
+          if (head) {
+            let tag = head.querySelector('.script-scene-tuned');
+            if (!tag) {
+              tag = document.createElement('span');
+              tag.className = 'script-scene-tuned';
+              tag.title = '本幕已精修';
+              head.insertBefore(tag, altBtn || null);
+            }
+            tag.textContent = '精修 ×' + sc._tuned;
+          }
+        }
+        updateScriptCost();
+      };
+      const commit = (silent) => {
+        const d = S.script;
+        const sc = d && d.scenes && d.scenes[i];
+        if (!sc) return;
+        const val = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!val || val === String(sc.image_prompt || '').trim()) return;
+        sc.image_prompt = val;
+        if (!el.dataset.counted) {
+          el.dataset.counted = '1';
+          markTuned();
+          logLine('第 ' + (i + 1) + ' 幕画面提示词已手动修改', 'ok');
+          if (!silent) toast('第 ' + (i + 1) + ' 幕提示词已更新');
+        }
+      };
+      el.addEventListener('focus', () => {
+        el.dataset.orig = (el.textContent || '').trim();
+        el.dataset.counted = '';
+      });
+      el.addEventListener('input', () => { commit(false); });
+      el.addEventListener('blur', () => {
+        const d = S.script;
+        const sc = d && d.scenes && d.scenes[i];
+        if (!sc) return;
+        const val = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!val) { el.textContent = String(sc.image_prompt || el.dataset.orig || ''); return; }
+        el.textContent = val;
+        commit(true);
+      });
+    });
+  }
+
+  function updateScriptCost() {
+    const d = S.script;
+    const card = $('scriptCard');
+    if (!d || !card) return;
+    const scenes = d.scenes || [];
+    const tuned = scenes.reduce((n, x) => n + ((x._tuned || 0) > 0 ? 1 : 0), 0);
+    const cost = card.querySelector('.agent-cost');
+    if (cost) {
+      cost.textContent = scenes.length + ' 幕 · ' + (d.characters || []).length + ' 角色' +
+        (tuned ? ' · 已精修 ' + tuned + ' 幕' : '');
+    }
+  }
+
+  function reRenderScriptCard(focusIdx) {
+    const old = $('scriptCard');
+    if (!old || !S.script) return;
+    const tmp = document.createElement('div');
+    tmp.innerHTML = scriptCard(S.script);
+    const node = tmp.querySelector('#scriptCard');
+    if (!node) return;
+    old.replaceWith(node);
+    bindScriptCard();
+    if (typeof focusIdx === 'number') {
+      const box = node.querySelector('[data-script-scene="' + (focusIdx + 1) + '"]');
+      if (box) {
+        box.classList.add('flash');
+        try { box.scrollIntoView({ block: 'nearest' }); } catch (_) {}
+        setTimeout(() => box.classList.remove('flash'), 900);
+      }
+    }
+  }
+
+  async function rewriteScriptScene(i, btn) {
+    const d = S.script;
+    const sc = d && d.scenes && d.scenes[i];
+    if (!sc || (btn && btn.disabled)) return;
+    if (S.backendOk === false) { toast(OFFLINE_MSG, true); return; }
+    const label = btn ? btn.textContent : '';
+    if (btn) { btn.disabled = true; btn.textContent = '换画面中…'; }
+    try {
+      const r = await postJson('/api/script/rewrite-scene', {
+        scene: sc, script: S.scriptText || '', style: d.style || S.settings.style,
+        ratio: d.ratio || S.settings.ratio, tone: S.settings.tone || 'warm', instruction: '',
+        api_key: S.settings.mediaKey,
+        llm: { preset: S.settings.preset, base_url: S.settings.base, model: S.settings.model, api_key: S.settings.llmKey },
+      });
+      const next = (r && r.scene) || {};
+      if (!next.image_prompt) throw new Error('未返回新的画面方案');
+      d.scenes[i] = Object.assign({}, sc, next, { _tuned: (sc._tuned || 0) + 1 });
+      reRenderScriptCard(i);
+      logLine('第 ' + (i + 1) + ' 幕已换画面：' + (next.shot || '') + ' · ' + (next.camera || '') + '（' + ((r && r.engine) || '内置模板') + '）', 'ok');
+      toast('第 ' + (i + 1) + ' 幕已换画面：' + (next.shot || '') + ' · ' + (next.camera || ''));
+    } catch (e) {
+      if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = label || '换个画面'; }
+      toast('换画面失败：' + humanError(e), true);
+    }
   }
 
   function setComposerMode(mode) {
@@ -3361,7 +3492,7 @@
     syncCanvasEntry();
     loadSettings();
     syncProjectTitle();
-    const BUILD = '20261225a';
+    const BUILD = '20261226a';
     const bt = $('buildTag');
     if (bt) bt.textContent = 'v' + BUILD;
 

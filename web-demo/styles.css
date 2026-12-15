@@ -1031,3 +1031,25 @@ body.auth-locked .wb { filter: blur(3px); pointer-events: none; user-select: non
   .qc-top { align-items: flex-start; }
   .qc-score { width: 50px; height: 50px; }
 }
+
+/* ---------------- P15 剧本分镜逐幕精修 ---------------- */
+.script-scene-alt { margin-left: auto; padding: 3px 9px !important; font-size: 10.5px !important; flex: none; }
+.script-scene-tuned {
+  font-size: 10px; color: #2f7d4f; background: #eaf7ef; border: 1px solid #bfe3cd;
+  border-radius: 999px; padding: 1px 7px; flex: none;
+}
+.script-scene.tuned { border-color: #bfe3cd; }
+.script-prompt[contenteditable="true"] { cursor: text; transition: border-color .15s, background .15s, box-shadow .15s; }
+.script-prompt[contenteditable="true"]:hover { border-color: #c9d4ee; background: #f4f7ff; }
+.script-prompt[contenteditable="true"]:focus {
+  outline: none; border-color: var(--accent); background: #fff;
+  box-shadow: 0 0 0 2px rgba(61, 107, 179, .12); color: var(--text);
+}
+.script-scene.flash { animation: scriptFlash 0.9s ease; }
+@keyframes scriptFlash {
+  0% { background: #fff6d9; border-color: #e7c97a; }
+  100% { background: #fff; border-color: var(--line); }
+}
+@media (max-width: 860px) {
+  .script-scene-alt { margin-left: 0; }
+}

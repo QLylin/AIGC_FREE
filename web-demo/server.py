@@ -935,7 +935,7 @@ async def config():
         "canvas_lib": {"history_max": CANVAS_HISTORY_MAX, "jobs_max": 80},
         "features": {"share": True, "roles": True, "storyboard": True, "canvas_jobs": True,
                      "subtitles_bi": True, "duck": True, "library_sqlite": True,
-                     "multi_ref": True, "script": True, "qc": True},
+                     "multi_ref": True, "script": True, "qc": True, "script_edit": True},
     }
 
 
@@ -3723,6 +3723,88 @@ async def script_breakdown(req: ScriptIn, request: Request):
     data.update(ok=True, roles_matched=matched, roles_created=created, auto_roles=bool(req.auto_roles),
                 total=len(data.get("scenes") or []))
     return data
+
+
+class ScriptSceneRewriteIn(BaseModel):
+    scene: dict = Field(default_factory=dict)
+    script: str = ""
+    style: str = "cinematic"
+    ratio: str = "16:9"
+    tone: str = "warm"
+    instruction: str = ""
+    llm: LLMIn | None = None
+    api_key: str = ""
+
+
+_SCRIPT_ALT_LOOKS = [
+    ("dramatic rim light, low angle composition, stronger depth", "slow orbit around the subject, rim light shifting, ends on a heroic low angle"),
+    ("soft diffused daylight, close-up framing, shallow focus", "slow push in toward the subject, soft light bloom, ends on a tight close-up"),
+    ("over-the-shoulder view, warm golden tones, layered foreground", "lateral tracking shot, warm highlights drifting, ends on a balanced two-shot"),
+    ("high angle wide shot, cool cinematic palette, negative space", "camera tilts up slowly revealing the environment, cool haze, ends on a wide hold"),
+    ("mirror reflection composition, neon accent light, moody contrast", "handheld drift around the subject, neon reflections flicker, ends on a steady medium frame"),
+    ("backlit silhouette, volumetric haze, epic scale", "crane shot rising from low to high, backlight flaring, ends on a distant wide frame"),
+]
+_SCRIPT_ALT_CAMS = [("环绕主体", "orbit"), ("缓慢推近", "push"), ("向右横摇", "pan_r"), ("上摇跟拍", "tilt_up"), ("手持轻晃", "handheld"), ("升降", "crane")]
+
+
+@app.post("/api/script/rewrite-scene")
+async def script_rewrite_scene(req: ScriptSceneRewriteIn):
+    """剧本分镜精修：只换这一幕的画面方案（构图/光线/运镜），保留台词、对白与出场角色。"""
+    src = req.scene if isinstance(req.scene, dict) else {}
+    narration = str(src.get("narration") or "").strip()
+    old_prompt = str(src.get("image_prompt") or "").strip()
+    old_motion = str(src.get("motion_prompt") or "").strip()
+    if not narration and not old_prompt:
+        raise HTTPException(400, "这一幕缺少旁白与画面提示词，无法重写")
+    base_prompt = re.split(r", alternate take \d+:", old_prompt)[0].strip(" ,") or "cinematic film still"
+    result = None
+    engine = "内置模板"
+    cfg = resolve_llm(req.llm, normalize_api_key(req.api_key))
+    if cfg is not None:
+        try:
+            sysmsg = "你是电影分镜师，只输出 JSON，不要解释。保留原台词与出场角色，只给同一幕换一个明显不同的画面方案。"
+            user = (f"风格：{req.style}；画幅：{req.ratio}。\n原画面提示词：{base_prompt}\n"
+                    f"原运镜：{old_motion}\n补充要求：{req.instruction or '（无）'}\n"
+                    "只输出 JSON：{\"image_prompt\":\"english prompt\",\"motion_prompt\":\"english prompt with one camera move\","
+                    "\"shot\":\"远景/全景/中景/近景/特写\",\"camera\":\"运镜中文简述\",\"camera_key\":\"push/pull/pan_l/pan_r/tilt_up/tilt_down/orbit/follow/handheld/zoom_in/crane/static 之一\",\"emotion\":\"情绪\"}")
+            raw = await llm_chat(cfg, [{"role": "system", "content": sysmsg}, {"role": "user", "content": user}],
+                                 temperature=0.8, max_tokens=900)
+            m = re.search(r"\{[\s\S]*\}", str(raw or ""))
+            j = json.loads(m.group(0)) if m else None
+            if isinstance(j, dict) and str(j.get("image_prompt") or "").strip():
+                result = j
+                engine = "模型重写"
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("单幕重写模型失败，回退模板：%s", exc)
+    if result is None:
+        # 从当前 alternate take 序号换成另一个，保证每次点「换个画面」都不一样
+        m = re.search(r", alternate take (\d+):", old_prompt)
+        cur = int(m.group(1)) if m else -1
+        idx = (cur + 1 + (int(time.time() * 1000) % (len(_SCRIPT_ALT_LOOKS) - 1))) % len(_SCRIPT_ALT_LOOKS)
+        if idx == cur:
+            idx = (idx + 1) % len(_SCRIPT_ALT_LOOKS)
+        look, motion = _SCRIPT_ALT_LOOKS[idx]
+        cam_cn, cam_key = _SCRIPT_ALT_CAMS[idx]
+        result = {
+            "image_prompt": f"{base_prompt}, alternate take {idx + 1}: {look}",
+            "motion_prompt": motion,
+            "shot": ["中景", "近景", "全景", "远景", "特写", "中景"][idx],
+            "camera": cam_cn, "camera_key": cam_key, "emotion": "换一种画面方案",
+        }
+    out = dict(src)
+    out.update({
+        "image_prompt": str(result.get("image_prompt") or base_prompt)[:600],
+        "motion_prompt": str(result.get("motion_prompt") or old_motion or "slow push in, gentle light, quiet ending")[:600],
+        "shot": str(result.get("shot") or src.get("shot") or "中景")[:20],
+        "camera": str(result.get("camera") or src.get("camera") or "缓慢推近")[:40],
+        "camera_key": str(result.get("camera_key") or src.get("camera_key") or "push")[:20],
+        "emotion": str(result.get("emotion") or src.get("emotion") or "")[:40],
+        "narration": narration,
+        "dialogue": src.get("dialogue") or [],
+        "characters": src.get("characters") or [],
+        "index": src.get("index") or 1,
+    })
+    return {"ok": True, "scene": out, "engine": engine, "rewritten": True}
 
 
 @app.post("/api/script/to-canvas")
