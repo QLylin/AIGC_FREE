@@ -263,3 +263,24 @@ a { color: var(--accent); text-decoration: none; }
   .cv-lib-grid { grid-template-columns: repeat(auto-fill, minmax(144px, 1fr)); gap: 10px; padding: 12px; }
   .cv-lib-tools input { width: 128px; }
 }
+
+/* 我的画布（云端列表）与成片导出结果 */
+.cv-board-sheet { width: min(760px, 100%); height: min(620px, 86vh); }
+.cv-board-list { flex: 1; overflow: auto; padding: 14px 18px 20px; display: flex; flex-direction: column; gap: 10px; }
+.cv-board-item { display: flex; align-items: center; gap: 12px; text-align: left; width: 100%;
+  border: 1px solid var(--line); border-radius: 12px; background: #fff; padding: 10px 12px; cursor: pointer;
+  transition: border-color .15s, box-shadow .15s; }
+.cv-board-item:hover { border-color: #c9cdf0; box-shadow: 0 6px 18px rgba(20, 24, 40, .07); }
+.cv-board-thumb { width: 92px; height: 60px; border-radius: 8px; overflow: hidden; background: #f1f2f8;
+  flex: 0 0 auto; display: grid; place-items: center; color: var(--muted); font-size: 11px; }
+.cv-board-thumb img, .cv-board-thumb video { width: 100%; height: 100%; object-fit: cover; display: block; }
+.cv-board-info { min-width: 0; flex: 1; }
+.cv-board-info b { display: block; font-size: 13.5px; color: var(--text); overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; margin-bottom: 4px; }
+.cv-board-info span { font-size: 11.5px; color: var(--muted); }
+.cv-board-cur { font-size: 10.5px; color: var(--accent); background: var(--accent-soft); border-radius: 6px;
+  padding: 2px 7px; white-space: nowrap; }
+.cv-export-sheet { width: min(860px, 100%); height: auto; max-height: 90vh; }
+.cv-export-body { padding: 16px 18px 20px; display: grid; place-items: center; background: #0e1220; }
+.cv-export-body video { max-width: 100%; max-height: 62vh; border-radius: 10px; display: block; background: #000; }
+.cv-dl { text-decoration: none; display: inline-flex; align-items: center; }

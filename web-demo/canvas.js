@@ -30,6 +30,7 @@
     undoStack: [], redoStack: [],
     cfg: null,
     seq: 1,
+    savedAt: 0,
   };
 
   // ---------------------------------------------------------------- 工具
@@ -94,18 +95,66 @@
   }
 
   // ---------------------------------------------------------------- 存储
-  function save(now) {
-    const payload = {
+  function statePayload() {
+    return {
       canvasId: S.canvasId, title: S.title, view: S.view,
-      nodes: S.nodes.map((n) => ({ id: n.id, type: n.type, x: n.x, y: n.y, data: n.data, out: n.out })),
-      edges: S.edges, seq: S.seq,
+      nodes: S.nodes.map((n) => ({ id: n.id, type: n.type, x: n.x, y: n.y, data: n.data, out: n.out,
+                                   status: n.status || 'idle', note: n.note || '' })),
+      edges: S.edges, seq: S.seq, savedAt: Date.now(),
     };
-    try { localStorage.setItem(LS_KEY, JSON.stringify(payload)); } catch (_) { /* 配额满忽略 */ }
+  }
+
+  function writeLocal() {
+    try { localStorage.setItem(LS_KEY, JSON.stringify(statePayload())); } catch (_) { /* 配额满忽略 */ }
+  }
+
+  // 服务端按账号保存（换设备/换浏览器/清缓存后仍可恢复）；失败自动降级为只存本地
+  let cloudTimer = null;
+  async function pushCloud(retried) {
+    if (!S.canvasId) return;
+    const p = statePayload();
+    const body = JSON.stringify({ canvas_id: S.canvasId, title: S.title, nodes: p.nodes,
+                                  edges: p.edges, seq: p.seq, view: p.view });
     const tag = $('cvSaved');
-    if (now) { tag.textContent = '已保存'; return; }
+    try {
+      const res = await cvFetch('/api/canvas/save', {
+        method: 'POST', headers: libHeaders({ 'Content-Type': 'application/json' }), body, keepalive: true,
+      }, 1);
+      if (res && res.ok) {
+        if (tag) { tag.textContent = '已保存 · 云端'; tag.title = '已保存到云端：可在「我的画布」或换设备继续'; }
+        return;
+      }
+      if (res && res.status === 404 && !retried) {
+        // 云端目录丢了（比如工作目录被清理）：重建一个画布再存，至少把节点保住
+        try {
+          const nd = await api('/api/canvas/new', {});
+          S.canvasId = nd.canvas_id;
+          writeLocal();
+          return pushCloud(true);
+        } catch (_) { /* 落到下面按本地处理 */ }
+      }
+      if (tag) tag.textContent = '已保存 · 本地';
+    } catch (_) {
+      if (tag) tag.textContent = '已保存 · 本地';
+    }
+  }
+  function scheduleCloud(now) {
+    clearTimeout(cloudTimer);
+    if (now && S.canvasId) { pushCloud(); return; }
+    cloudTimer = setTimeout(() => {
+      if (!S.canvasId) { ensureCanvas().then(() => pushCloud()).catch(() => {}); return; }
+      pushCloud();
+    }, now ? 0 : 900);
+  }
+
+  function save(now) {
+    writeLocal();
+    const tag = $('cvSaved');
+    if (now) { tag.textContent = '已保存'; scheduleCloud(true); return; }
     tag.textContent = '保存中…';
     clearTimeout(save._t);
-    save._t = setTimeout(() => { tag.textContent = '已保存'; }, 300);
+    save._t = setTimeout(() => { if (tag.textContent === '保存中…') tag.textContent = '已保存'; }, 300);
+    scheduleCloud();
   }
 
   function load() {
@@ -120,8 +169,150 @@
       S.edges = d.edges || [];
       S.view = d.view || S.view;
       S.seq = d.seq || S.nodes.length + 1;
+      S.savedAt = Number(d.savedAt) || 0;
       return S.nodes.length > 0;
     } catch (_) { return false; }
+  }
+
+  // 把云端/导入的画布状态接管到当前页面
+  function adoptState(st) {
+    S.canvasId = st.canvas_id || '';
+    S.title = String(st.title || '未命名画布').slice(0, 40) || '未命名画布';
+    S.nodes = (st.nodes || []).filter((n) => n && TYPES[n.type]);
+    S.edges = (st.edges || []).filter((e) => e && e.from && e.to);
+    S.view = (st.view && typeof st.view.k === 'number') ? st.view : { x: 80, y: 60, k: 1 };
+    S.seq = Number(st.seq) || S.nodes.length + 1;
+    S.undoStack = []; S.redoStack = []; S.sel = null; S.selEdge = null;
+    S.savedAt = Math.round(Number(st.updated_at || 0) * 1000) || Date.now();
+    writeLocal();
+    renderAll();
+    fitsSoon();
+  }
+
+  async function loadCloudCanvas(cid) {
+    try {
+      const res = await cvFetch('/api/canvas/state/' + encodeURIComponent(cid), { cache: 'no-store', headers: libHeaders() }, 2);
+      if (!res.ok) return false;
+      const st = await res.json();
+      if (!st || !Array.isArray(st.nodes)) return false;
+      adoptState(st);
+      const tag = $('cvSaved'); if (tag) { tag.textContent = '已保存 · 云端'; tag.title = '已保存到云端'; }
+      return true;
+    } catch (_) { return false; }
+  }
+
+  async function loadLatestCloud() {
+    try {
+      const res = await cvFetch('/api/canvas/list', { cache: 'no-store', headers: libHeaders() }, 2);
+      if (!res.ok) return false;
+      const d = await res.json();
+      const first = (d.items || [])[0];
+      if (!first) return false;
+      return await loadCloudCanvas(first.canvas_id);
+    } catch (_) { return false; }
+  }
+
+  function syncCanvasUrl() {
+    const sc = new URLSearchParams(location.search).get('sharecode') || '';
+    const q = 'c=' + encodeURIComponent(S.canvasId) + (sc ? '&sharecode=' + encodeURIComponent(sc) : '');
+    try { history.replaceState(null, '', '/canvas?' + q); } catch (_) { /* 忽略 */ }
+  }
+
+  async function newBlankCanvas() {
+    try {
+      const d = await api('/api/canvas/new', {});
+      S.canvasId = d.canvas_id; S.nodes = []; S.edges = []; S.title = '未命名画布';
+      S.undoStack = []; S.redoStack = []; S.sel = null; S.selEdge = null; S.seq = 1;
+      S.view = { x: 80, y: 60, k: 1 };
+      writeLocal(); renderAll(); syncHint(); syncCanvasUrl();
+      await pushCloud();
+      closeBoardModal();
+      toast('已新建空白画布');
+    } catch (e) { toast('新建画布失败：' + (e.message || '未知错误'), true); }
+  }
+
+  async function openBoardModal() {
+    const m = $('cvBoardModal'); if (!m) return;
+    m.classList.remove('hidden');
+    const list = $('cvBoardList');
+    list.innerHTML = '<div class="cv-lib-empty">加载中…</div>';
+    try {
+      if (S.canvasId) await pushCloud();
+      const res = await cvFetch('/api/canvas/list', { cache: 'no-store', headers: libHeaders() }, 2);
+      let d = {};
+      try { d = await res.json(); } catch (_) { d = {}; }
+      if (!res.ok) throw new Error(d.detail || ('读取失败 ' + res.status));
+      const items = d.items || [];
+      if (!items.length) { list.innerHTML = '<div class="cv-lib-empty">还没有云端画布。搭好后会自动保存到这里，换设备也能继续。</div>'; return; }
+      list.innerHTML = items.map((it) => {
+        const when = it.updated_at ? new Date(Number(it.updated_at) * 1000).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+        const cover = it.cover
+          ? (/\.(mp4|webm)(\?|$)/i.test(it.cover)
+              ? '<video src="' + esc(it.cover) + '" muted preload="metadata"></video>'
+              : '<img src="' + esc(it.cover) + '" alt="" loading="lazy" />')
+          : '空画布';
+        return '<button class="cv-board-item" data-bid="' + esc(it.canvas_id) + '">' +
+          '<span class="cv-board-thumb">' + cover + '</span>' +
+          '<span class="cv-board-info"><b>' + esc(it.title || '未命名画布') + '</b>' +
+          '<span>' + Number(it.node_count || 0) + ' 个节点 · ' + esc(when) + '</span></span>' +
+          (it.canvas_id === S.canvasId ? '<span class="cv-board-cur">当前</span>' : '') +
+          '</button>';
+      }).join('');
+    } catch (e) {
+      list.innerHTML = '<div class="cv-lib-empty">读取云端画布失败：' + esc(e.message || '未知错误') +
+        '<br><button class="cv-lib-add" id="cvBoardRetry" style="margin-top:8px;display:inline-block">重新加载</button></div>';
+      const r = $('cvBoardRetry'); if (r) r.addEventListener('click', openBoardModal);
+    }
+  }
+  function closeBoardModal() { const m = $('cvBoardModal'); if (m) m.classList.add('hidden'); }
+
+  async function exportCanvas() {
+    const btn = $('cvExportBtn');
+    if (S.running) { toast('工作流正在运行，等跑完再导出'); return; }
+    const oldText = btn ? btn.textContent : '';
+    try {
+      if (btn) { btn.disabled = true; btn.textContent = '导出中…'; }
+      const cid = await ensureCanvas();
+      await pushCloud();
+      const d = await api('/api/canvas/compose', { canvas_id: cid });
+      const m = $('cvExportModal');
+      $('cvExportVideo').src = d.url;
+      $('cvExportDl').href = d.url;
+      $('cvExportDl').setAttribute('download', (S.title || 'canvas') + '.mp4');
+      $('cvExportMeta').textContent = '已拼接 ' + d.count + ' 段镜头 · 约 ' + Number(d.duration || 0).toFixed(1) + ' 秒 · 按从左到右顺序';
+      m.classList.remove('hidden');
+      toast('成片已导出：' + d.count + ' 段镜头已拼接');
+    } catch (e) {
+      toast('导出成片失败：' + (e.message || '未知错误'), true);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = oldText || '导出成片'; }
+    }
+  }
+
+  function bindCloudUI() {
+    const bb = $('cvBoardBtn'); if (bb) bb.addEventListener('click', openBoardModal);
+    const bc = $('cvBoardClose'); if (bc) bc.addEventListener('click', closeBoardModal);
+    const bm = $('cvBoardModal');
+    if (bm) bm.addEventListener('click', (e) => {
+      if (e.target.closest('[data-bclose]')) { closeBoardModal(); return; }
+      const it = e.target.closest('[data-bid]');
+      if (!it) return;
+      (async () => {
+        const ok = await loadCloudCanvas(it.dataset.bid);
+        if (!ok) { toast('打开失败：画布不存在或属于其他账号', true); return; }
+        syncCanvasUrl();
+        closeBoardModal();
+        toast('已打开：' + S.title);
+      })();
+    });
+    const bn = $('cvBoardNew'); if (bn) bn.addEventListener('click', newBlankCanvas);
+    const eb = $('cvExportBtn'); if (eb) eb.addEventListener('click', exportCanvas);
+    const ec = $('cvExportClose');
+    if (ec) ec.addEventListener('click', () => { $('cvExportModal').classList.add('hidden'); $('cvExportVideo').pause(); });
+    const em = $('cvExportModal');
+    if (em) em.addEventListener('click', (e) => {
+      if (e.target.closest('[data-eclose]')) { em.classList.add('hidden'); $('cvExportVideo').pause(); }
+    });
   }
 
   function snapshot() {
@@ -967,27 +1158,53 @@
 
   async function boot() {
     // 从分享链接进来时保留 sharecode：返回创作台 / 刷新都还能过门禁
-    const SC = new URLSearchParams(location.search).get('sharecode') || '';
+    const params = new URLSearchParams(location.search);
+    const SC = params.get('sharecode') || '';
+    const wantCid = params.get('c') || '';
     if (SC) {
       const back = document.querySelector('.cv-back');
       if (back) back.href = '/?sharecode=' + encodeURIComponent(SC);
     }
     bindToolbar();
     bindLibUI();
+    bindCloudUI();
     panZoom();
     await loadConfig();
     try { $('cvKey').value = localStorage.getItem(KEY_STORE) || ''; } catch (_) { /* 无痕 */ }
     if ($('cvKey').value) $('cvEngineHint').textContent = '已填密钥 → 走真实模型出图出片';
 
-    const restored = load();
-    renderAll();
-    if (restored) {
-      fitsSoon();
-    } else {
+    // 恢复顺序：链接指定 ?c= → 本机缓存 → 云端最近一张画布 → 模板
+    let restored = false;
+    let fromCloud = false;
+    if (wantCid) { restored = await loadCloudCanvas(wantCid); fromCloud = restored; }
+    if (!restored) restored = load();
+    if (restored && !fromCloud && S.canvasId) {
+      // 本机有缓存时对比云端：别的设备更新过就取云端
+      try {
+        const res = await cvFetch('/api/canvas/state/' + encodeURIComponent(S.canvasId), { cache: 'no-store', headers: libHeaders() }, 0);
+        if (res.ok) {
+          const st = await res.json();
+          if (Number(st.updated_at || 0) * 1000 > (S.savedAt || 0) + 1500) {
+            adoptState(st);
+            restored = true; fromCloud = true;
+          }
+        }
+      } catch (_) { /* 离线或旧后端：用本地缓存继续 */ }
+    }
+    if (!restored) {
+      restored = await loadLatestCloud();
+      fromCloud = restored;
+    }
+
+    if (!restored) {
+      renderAll();
       applyTemplate('t2v');
       toast('已放好一个「文生视频」模板，点右上角运行就能出片');
+    } else if (!fromCloud) {
+      renderAll();
+      fitsSoon();
     }
-    // 首次启动确保画布目录存在
+    // 首次启动确保画布目录存在，并把当前状态同步到云端
     ensureCanvas().catch(() => {});
     window.addEventListener('resize', onResize);
     // 离开页面保存

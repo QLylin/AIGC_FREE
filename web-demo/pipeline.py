@@ -330,18 +330,35 @@ def image_size_for(model: str, ratio: str) -> str:
 
 
 async def _fetch_image(client: httpx.AsyncClient, cfg: PipelineConfig, prompt: str,
-                       dest: Path, stage: str = "GENERATING_IMAGES", **extra) -> Path:
+                       dest: Path, stage: str = "GENERATING_IMAGES",
+                       ref: Path | None = None, **extra) -> Path:
     if use_free(cfg.api_key, cfg.image_model):
         w, h = free_media.pixel_size(cfg.ratio, cfg.resolution)
         seed = str(extra.get("seed") or "")
-        await asyncio.to_thread(free_media.make_image, dest, w, h, prompt, seed)
+        await asyncio.to_thread(free_media.make_image, dest, w, h, prompt, seed, ref)
         return dest
     payload = {"model": cfg.image_model, "prompt": prompt,
                "image_size": image_size_for(cfg.image_model, cfg.ratio)}
     for k, v in extra.items():
         if v not in (None, "", 0):
             payload[k] = v
-    data = await _post_json(client, "/images/generations", cfg.api_key, payload, stage)
+    data = None
+    if ref and Path(ref).is_file():
+        # 参考图（角色/风格一致）：支持图生图的模型直接吃 image=dataURI；
+        # 厂商若不支持该参数会回 400/404/422 —— 自动回退纯文生图，避免整幕失败
+        try:
+            with_ref = dict(payload)
+            with_ref["image"] = _to_data_uri(Path(ref), "image/png")
+            data = await _post_json(client, "/images/generations", cfg.api_key, with_ref, stage)
+        except PipelineError as first:
+            msg = str(first)
+            if any(code in msg for code in ("（400）", "（404）", "（422）")):
+                logger.info("参考图参数被模型拒绝，回退纯文生图：%s", msg[:120])
+                data = None
+            else:
+                raise
+    if data is None:
+        data = await _post_json(client, "/images/generations", cfg.api_key, payload, stage)
     images = data.get("images") or data.get("data") or []
     url = ""
     if images and isinstance(images[0], dict):
@@ -379,7 +396,8 @@ async def gen_images(client: httpx.AsyncClient, cfg: PipelineConfig, scenes: lis
         async with sem:
             dest = workdir / f"img-{scene.index}.png"
             await _fetch_image(client, cfg, _decorate(cfg, scene), dest,
-                               negative_prompt=scene.negative_prompt, seed=scene.seed)
+                               negative_prompt=scene.negative_prompt, seed=scene.seed,
+                               ref=scene.ref_image)
             scene.image_path = dest
             done += 1
             cb("GENERATING_IMAGES", f"已出 {done}/{total} 张分镜画面")
@@ -388,7 +406,8 @@ async def gen_images(client: httpx.AsyncClient, cfg: PipelineConfig, scenes: lis
 
 
 async def gen_image_candidates(client: httpx.AsyncClient, cfg: PipelineConfig, scene: Scene,
-                               prompts: list[str], workdir: Path) -> list[Path]:
+                               prompts: list[str], workdir: Path,
+                               ref: Path | None = None) -> list[Path]:
     """抽卡：同一幕一次出多张，落 img-N-cK.png，互不覆盖。"""
     outs: list[Path] = []
 
@@ -396,7 +415,8 @@ async def gen_image_candidates(client: httpx.AsyncClient, cfg: PipelineConfig, s
         dest = workdir / f"img-{scene.index}-c{k}.png"
         seed = (scene.seed + k) if scene.seed else None
         await _fetch_image(client, cfg, prompt[:1800], dest,
-                           negative_prompt=scene.negative_prompt, seed=seed)
+                           negative_prompt=scene.negative_prompt, seed=seed,
+                           ref=ref or scene.ref_image)
         outs.append(dest)
 
     await asyncio.gather(*[one(k, p) for k, p in enumerate(prompts)])

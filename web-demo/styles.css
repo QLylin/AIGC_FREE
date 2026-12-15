@@ -635,6 +635,11 @@ a { color: var(--accent); text-decoration: none; }
   font-size: 9.5px; color: var(--muted); background: #f2f3fa;
   border-radius: 6px; padding: 1px 6px; white-space: nowrap;
 }
+.tag-soft.off { opacity: .62; }
+.tag-soft .ref-dot {
+  width: 15px; height: 15px; object-fit: cover; border-radius: 4px;
+  margin-right: 4px; vertical-align: -3px; border: 1px solid #dfe2f0;
+}
 
 /* 成片时间轴：按幕宽度展示，能看出节奏是否失衡 */
 .timeline {

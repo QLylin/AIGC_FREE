@@ -649,6 +649,7 @@
       return a + Number((v && v.duration) || (asset('audios', i + 1) || {}).duration || s.duration_seconds || 5);
     }, 0);
     const tail = vids === n ? '全片 <b>' : '约 <b>';
+    const anyReady = vids > 0 || scenes.some((_, i) => asset('images', i + 1));
     bar.innerHTML =
       '<span class="bar-info">' + n + ' 幕 · ' + tail + Math.round(secs) + ' 秒</b> · ' +
       esc(S.settings.ratio) + ' · ' + esc(S.settings.resolution) + '</span>' +
@@ -659,6 +660,7 @@
         ? '<button class="btn" data-act="stop">暂停</button>'
         : '<button class="btn primary" data-act="run-all"' + (n ? '' : ' disabled') + '>一键跑完</button>') +
       '<button class="btn" data-act="compose"' + (n && vids === n ? '' : ' disabled') + '>合成成片</button>' +
+      '<button class="btn" data-act="to-canvas" title="把当前会话的镜头/首帧导入画布，继续拼接、精修或重生成"' + (anyReady ? '' : ' disabled') + '>导入画布 →</button>' +
       '</div>';
     paintBoardProgress();
     paintTimeline();
@@ -686,7 +688,8 @@
 
   function imageCell(idx, s, img) {
     const end = asset('endframes', idx);
-    const refs = (S.shots.refs || {}).main;
+    const own = ((S.shots.refs || {})['s' + idx]) || null;
+    const ref = own || ((S.shots.refs || {}).main) || null;
     return '<div class="cell" data-kind="image">' +
       '<div class="cell-head"><b>画面</b><span class="st">未生成</span></div>' +
       '<div class="thumb">' + (img
@@ -703,7 +706,13 @@
       '<textarea class="fld" data-f="image_prompt" rows="3" spellcheck="false" placeholder="画面提示词（英文更稳）">' +
       esc(s.image_prompt || '') + '</textarea>' +
       '<div class="cell-ops"><button class="mini" data-act="enhance" data-kind="image">扩写提示词</button>' +
-      (refs ? '<span class="tag-soft">已带参考图</span>' : '') + '</div>' +
+      '<button class="mini" data-act="ref">' + (own ? '换本幕参考图' : '参考图') + '</button>' +
+      (ref
+        ? (own
+            ? '<span class="tag-soft" title="该幕独立绑定的参考图，出首帧/尾帧会参考它"><img class="ref-dot" src="' + esc(ref.url) + '?t=' + ref.t + '" alt="">本幕参考图</span><button class="mini" data-act="ref-clear" title="取消本幕独立参考图">取消</button>'
+            : '<span class="tag-soft" title="全局参考图，所有未单独设置的幕都会使用">全局参考图</span>')
+        : '<span class="tag-soft off">未设参考图</span>') +
+      '</div>' +
       '</div>';
   }
 
@@ -964,8 +973,11 @@
     if (act === 'clear-log') { S.ui.logs = []; paintLog(); return; }
     if (act === 'stop') { S.ui.stop = true; logLine('已请求暂停，当前这一步完成后停下', 'warn'); return; }
     if (act === 'compose') { composeFinal(false); return; }
+    if (act === 'to-canvas') { importToCanvas(); return; }
     if (act === 'adv') { const i = b.dataset.i; S.ui.advOpen[i] = !S.ui.advOpen[i]; reRenderBoard(); return; }
     const idx = Number(b.closest('.shot').dataset.idx);
+    if (act === 'ref') { openRefPicker(idx); return; }
+    if (act === 'ref-clear') { clearSceneRef(idx); return; }
     const s = sceneByIndex(idx);
     if (!s) return;
     if (act === 'image') genImage(idx, 1);
@@ -1056,6 +1068,45 @@
     });
   }
 
+  // 参考图生效顺序：本幕单独绑定的 ref-sN → 全局参考图 ref.png（都没有则为空）
+  function sceneRef(idx) {
+    const refs = (S.shots && S.shots.refs) || {};
+    return refs['s' + idx] || refs.main || null;
+  }
+  function refFor(idx) { const r = sceneRef(idx); return r && r.name ? r.name : ''; }
+
+  async function openRefPicker(idx) {
+    if (!S.sessionId) { try { await ensureSession(); } catch (_) {} }
+    if (!S.sessionId) { toast('先点「生成方案」创建创作会话，再来绑定参考图', true); return; }
+    if (S.plan && !sceneByIndex(idx)) return;
+    openAssets(idx);
+  }
+
+  async function clearSceneRef(idx) {
+    try {
+      await postJson('/api/session/' + encodeURIComponent(S.sessionId) + '/ref/clear', { scene: idx });
+      const refs = Object.assign({}, S.shots.refs || {});
+      delete refs['s' + idx];
+      S.shots.refs = refs;
+      toast('已取消第 ' + idx + ' 幕的独立参考图' + (refs.main ? '，自动回落到全局参考图' : ''));
+      reRenderBoard();
+    } catch (e) { toast('取消参考图失败：' + humanError(e), true); }
+  }
+
+  async function importToCanvas() {
+    if (!S.sessionId) { toast('还没有可导入的会话，先生成方案和几幕画面', true); return; }
+    try {
+      const d = await postJson('/api/canvas/import-session', {
+        session_id: S.sessionId, title: (S.topic || '创作台').slice(0, 20) || '创作台',
+      });
+      const sc = new URLSearchParams(location.search).get('sharecode') || '';
+      const url = d.url + (sc ? '&sharecode=' + encodeURIComponent(sc) : '');
+      window.open(url, '_blank');
+      toast('已导入画布（' + d.videos + ' 段镜头）：新标签页打开，可拼接成片 / 精修 / 重生成');
+      logLine('已把当前会话导入画布：' + d.canvas_id, 'ok');
+    } catch (e) { toast('导入画布失败：' + humanError(e), true); }
+  }
+
   function shotPayload(idx, extra) {
     const s = sceneByIndex(idx);
     return Object.assign({
@@ -1069,6 +1120,7 @@
       seed: s && s.seed ? Number(s.seed) : null,
       negative_prompt: (s && s.negative_prompt) || '',
       voice: (s && s.voice) || S.settings.voice || '',
+      ref_image: refFor(idx),
     }, extra || {});
   }
 
@@ -1776,7 +1828,7 @@
   // ---------------------------------------------------------------- 资产库（生成图沉淀）
   const ASSET_FILTERS = [['all', '全部'], ['image', '分镜首帧'], ['card', '抽卡候选'],
     ['endframe', '分镜尾帧'], ['canvas', '画布出图'], ['upload', '手动上传']];
-  const AST = { items: [], total: 0, counts: {}, cat: 'all', q: '', timer: null, confirmDel: '' };
+  const AST = { items: [], total: 0, counts: {}, cat: 'all', q: '', timer: null, confirmDel: '', pickScene: null };
 
   async function refreshAssetBadge() {
     try {
@@ -1803,7 +1855,8 @@
         '<div class="asset-meta"><span>' + esc(a.source || '') + (a.scene_index ? ' · 第 ' + a.scene_index + ' 幕' : '') +
           '</span><span>' + esc(fmtTime(a.created_at)) + '</span></div>' +
         '<div class="asset-acts">' +
-          '<button class="asset-act primary" data-aact="ref" title="复制到当前创作当参考图，之后出图会参考它的风格/角色">设为参考图</button>' +
+          '<button class="asset-act primary" data-aact="ref" title="' + (AST.pickScene ? '只绑定给第 ' + AST.pickScene + ' 幕，再出图/尾帧会参考它的角色与风格' : '设为全局参考图，之后出图会参考它的角色与风格') + '">' +
+          (AST.pickScene ? '设为第 ' + AST.pickScene + ' 幕参考图' : '设为参考图') + '</button>' +
           '<a class="asset-act" href="' + esc(a.url) + '" download="' + esc((a.label || 'asset') + '-' + a.id + '.png') + '">下载</a>' +
           '<button class="asset-act" data-aact="copy">复制词</button>' +
           '<button class="asset-act" data-aact="fav" title="收藏后不会被自动清理">' + (a.favorite ? '取消收藏' : '收藏') + '</button>' +
@@ -1827,9 +1880,11 @@
     const grid = $('assetGrid');
     if (!grid) return;
     const sum = $('assetSummary');
-    if (sum) sum.textContent = AST.total
-      ? ('共 ' + AST.total + ' 张，跨会话 / 重启后仍在，可设参考图、下载或删除')
-      : '生成过的图会自动储存在这里，跨会话、重启后仍在';
+    if (sum) sum.textContent = AST.pickScene
+      ? '为第 ' + AST.pickScene + ' 幕选择参考图：点任意图片上的「设为第 ' + AST.pickScene + ' 幕参考图」'
+      : (AST.total
+        ? ('共 ' + AST.total + ' 张，跨会话 / 重启后仍在，可设参考图、下载或删除')
+        : '生成过的图会自动储存在这里，跨会话、重启后仍在');
     if (!AST.items.length) {
       grid.innerHTML = '<div class="asset-empty">' + (AST.q || AST.cat !== 'all'
         ? '这个筛选下没有图，换个分类或关键词试试'
@@ -1862,23 +1917,41 @@
     }
   }
 
-  function openAssets() {
+  function openAssets(pickScene) {
     const m = $('assetModal'); if (!m) return;
+    AST.pickScene = pickScene || null;
     m.classList.remove('hidden');
     const a = $('assetAuto'); if (a) a.checked = libAutoOn();
     const imp = $('assetImport'); if (imp) imp.classList.toggle('hidden', !S.sessionId);
+    if (pickScene) {
+      const sum = $('assetSummary');
+      if (sum) sum.textContent = '为第 ' + pickScene + ' 幕选择参考图：点任意图片上的「设为第 ' + pickScene + ' 幕参考图」';
+    }
     loadAssets();
   }
-  function closeAssets() { const m = $('assetModal'); if (m) m.classList.add('hidden'); }
+  function closeAssets() {
+    const m = $('assetModal'); if (m) m.classList.add('hidden');
+    AST.pickScene = null;
+  }
 
   async function assetApplyRef(id) {
     try {
       if (!S.sessionId) await ensureSession();
-      const d = await postJson('/api/library/apply', { id, session_id: S.sessionId, kind: 'ref' });
+      const idx = AST.pickScene || 0;
+      const d = await postJson('/api/library/apply', { id, session_id: S.sessionId, kind: 'ref', scene: idx });
+      if (idx) {
+        S.shots.refs = Object.assign({}, S.shots.refs, { ['s' + idx]: { name: d.file, url: d.url, t: Date.now() } });
+        toast('第 ' + idx + ' 幕已绑定参考图：再出首帧 / 尾帧都会参考它，跨镜头不换脸');
+        logLine('第 ' + idx + ' 幕绑定参考图（来自资产库）');
+        closeAssets();
+        if (typeof reRenderBoard === 'function') reRenderBoard();
+        return;
+      }
       S.shots.refs = Object.assign({}, S.shots.refs, { main: { name: d.file, url: d.url, t: Date.now() } });
       if (typeof reRenderBoard === 'function') reRenderBoard();
-      toast('已设为参考图：之后生成的画面会参考这张图');
-      logLine('从资产库设为参考图');
+      toast('已设为全局参考图：之后生成的每一幕都会参考这张图（单幕可再单独覆盖）');
+      logLine('从资产库设为全局参考图');
+      loadAssets(false);
     } catch (e) { toast('设为参考图失败：' + humanError(e), true); }
   }
 
@@ -1942,7 +2015,7 @@
 
   function bindAssets() {
     if (!$('assetModal')) return;
-    $('openAssets').addEventListener('click', openAssets);
+    $('openAssets').addEventListener('click', () => openAssets());
     $('assetClose').addEventListener('click', closeAssets);
     $('assetModal').addEventListener('click', (e) => { if (e.target.closest('[data-aclose]')) closeAssets(); });
     $('assetFilters').addEventListener('click', (e) => {

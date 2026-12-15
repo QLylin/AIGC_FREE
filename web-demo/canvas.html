@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>画布工作流 · 智绘工坊</title>
-<link rel="stylesheet" href="./canvas.css?v=20261218e" />
+<link rel="stylesheet" href="./canvas.css?v=20261219a" />
 </head>
 <body>
 <header class="cv-top">
@@ -24,6 +24,8 @@
       <button id="cvZoomIn" title="放大">+</button>
     </div>
     <span class="cv-sep"></span>
+    <button class="cv-btn" id="cvBoardBtn" title="云端画布：换设备/换浏览器也能继续做">我的画布</button>
+    <button class="cv-btn" id="cvExportBtn" title="把画布里的视频节点按从左到右拼接导出成片">导出成片</button>
     <button class="cv-btn" id="cvClear" title="清空画布">清空</button>
     <button class="cv-run" id="cvRun"><span>▶</span> 运行工作流</button>
   </div>
@@ -79,8 +81,36 @@
   </div>
 </div>
 
+<div class="cv-lib hidden" id="cvBoardModal" role="dialog" aria-modal="true" aria-label="我的画布">
+  <div class="cv-lib-mask" data-bclose="1"></div>
+  <div class="cv-lib-sheet cv-board-sheet">
+    <header class="cv-lib-head">
+      <div class="cv-lib-title"><b>我的画布</b><span>已保存到云端，换设备打开同一账号即可继续</span></div>
+      <div class="cv-lib-tools">
+        <button class="cv-btn" id="cvBoardNew" title="新建一张空白画布">＋ 新建空白画布</button>
+        <button class="cv-btn" id="cvBoardClose" title="关闭">关闭</button>
+      </div>
+    </header>
+    <div class="cv-board-list" id="cvBoardList"><div class="cv-lib-empty">加载中…</div></div>
+  </div>
+</div>
+
+<div class="cv-lib hidden" id="cvExportModal" role="dialog" aria-modal="true" aria-label="画布成片">
+  <div class="cv-lib-mask" data-eclose="1"></div>
+  <div class="cv-lib-sheet cv-export-sheet">
+    <header class="cv-lib-head">
+      <div class="cv-lib-title"><b>画布成片已导出</b><span id="cvExportMeta">按画布中视频节点从左到右拼接</span></div>
+      <div class="cv-lib-tools">
+        <a class="cv-btn cv-dl" id="cvExportDl" href="#" download="canvas-final.mp4">下载成片 ↓</a>
+        <button class="cv-btn" id="cvExportClose" title="关闭">关闭</button>
+      </div>
+    </header>
+    <div class="cv-export-body"><video id="cvExportVideo" controls playsinline preload="metadata"></video></div>
+  </div>
+</div>
+
 <div class="cv-toast" id="cvToast"></div>
 
-<script src="./canvas.js?v=20261218f"></script>
+<script src="./canvas.js?v=20261219a"></script>
 </body>
 </html>

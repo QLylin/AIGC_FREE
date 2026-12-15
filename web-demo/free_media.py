@@ -43,18 +43,33 @@ def _label(text: str) -> str:
     return media._graph_safe(str(text or ""))[:120]
 
 
-def make_image(dest: Path, w: int, h: int, label: str, seed: str = "") -> Path:
-    """渐变底 + 提示词/种子文字，作为这一幕的首帧。"""
+def make_image(dest: Path, w: int, h: int, label: str, seed: str = "",
+               ref: Path | None = None) -> Path:
+    """渐变底 + 提示词/种子文字，作为这一幕的首帧。
+
+    传了参考图 ref 时：用它铺底并保留主体，叠一层暗渐变与文字——本地免费引擎也能肉眼看出
+    「参考图生效了」（角色/风格一致性在免费档的近似实现）。
+    """
     seed = str(seed or hashlib.md5(str(label).encode("utf-8")).hexdigest()[:8])
     hue = int(hashlib.md5(seed.encode("utf-8")).hexdigest()[:2], 16) % 224
-    src = f"gradients=s={w}x{h}:c0=0x{hue:02x}4020:c1=0x103060:x0=0:y0=0:x1={w}:y1={h}:d=1"
-    vf = (f"drawtext=fontfile='{_font()}':text='{_label(label)}':fontsize={max(18, h // 14)}:"
-          f"fontcolor=white@0.92:x=(w-tw)/2:y=(h-th)/2,"
-          f"drawtext=fontfile='{_font()}':text='{_label(seed)}':fontsize={max(12, h // 30)}:"
-          f"fontcolor=white@0.7:x=(w-tw)/2:y=h*0.72")
+    draw = (f"drawtext=fontfile='{_font()}':text='{_label(label)}':fontsize={max(18, h // 14)}:"
+            f"fontcolor=white@0.95:borderw=2:bordercolor=black@0.55:x=(w-tw)/2:y=(h-th)/2,"
+            f"drawtext=fontfile='{_font()}':text='{_label(seed)}':fontsize={max(12, h // 30)}:"
+            f"fontcolor=white@0.75:x=(w-tw)/2:y=h*0.72")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    r = _run([FF, "-nostdin", "-y", "-hide_banner", "-f", "lavfi", "-i", src,
-              "-vf", vf, "-frames:v", "1", str(dest)])
+    if ref and Path(ref).is_file():
+        grad = f"gradients=s={w}x{h}:c0=0x{hue:02x}4020:c1=0x103060:x0=0:y0=0:x1={w}:y1={h}:d=1"
+        vf = (f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
+              f"eq=brightness=-0.06:saturation=1.04[bg];"
+              f"[bg][1:v]blend=all_mode=screen:all_opacity=0.22[bl];"
+              f"[bl]{draw}[v]")
+        r = _run([FF, "-nostdin", "-y", "-hide_banner", "-i", str(ref),
+                  "-f", "lavfi", "-i", grad, "-filter_complex", vf, "-map", "[v]",
+                  "-frames:v", "1", str(dest)])
+    else:
+        src = f"gradients=s={w}x{h}:c0=0x{hue:02x}4020:c1=0x103060:x0=0:y0=0:x1={w}:y1={h}:d=1"
+        r = _run([FF, "-nostdin", "-y", "-hide_banner", "-f", "lavfi", "-i", src,
+                  "-vf", draw, "-frames:v", "1", str(dest)])
     if r.returncode != 0 or not dest.is_file():
         raise RuntimeError((r.stderr or "")[-400:])
     return dest
