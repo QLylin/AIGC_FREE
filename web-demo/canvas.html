@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>画布工作流 · 智绘工坊</title>
-<link rel="stylesheet" href="./canvas.css?v=20261219c" />
+<link rel="stylesheet" href="./canvas.css?v=20261220b" />
 </head>
 <body>
 <header class="cv-top">
@@ -25,7 +25,7 @@
     </div>
     <span class="cv-sep"></span>
     <button class="cv-btn" id="cvBoardBtn" title="云端画布：换设备/换浏览器也能继续做">我的画布</button>
-    <button class="cv-btn" id="cvExportBtn" title="把画布里的视频节点按从左到右拼接导出成片">导出成片</button>
+    <button class="cv-btn cv-btn-main" id="cvExportBtn" title="时间线精剪：裁剪、排序、替换镜头，加配音/BGM/字幕后导出成片">时间线导出</button>
     <button class="cv-btn" id="cvClear" title="清空画布">清空</button>
     <button class="cv-run" id="cvRun"><span>▶</span> 运行工作流</button>
   </div>
@@ -95,22 +95,74 @@
   </div>
 </div>
 
+<div class="cv-lib hidden" id="cvTimelineModal" role="dialog" aria-modal="true" aria-label="时间线精剪">
+  <div class="cv-lib-mask" data-tlclose="1"></div>
+  <div class="cv-lib-sheet cv-tl-sheet">
+    <header class="cv-lib-head">
+      <div class="cv-lib-title"><b>时间线精剪</b><span id="cvTlSum">裁剪 / 排序 / 替换镜头，加配音、BGM、逐句字幕后导出成片</span></div>
+      <div class="cv-lib-tools">
+        <button class="cv-btn" id="cvTlAddClip" title="从资产库选视频追加到时间线">＋ 资产库镜头</button>
+        <button class="cv-btn" id="cvTlUploadClip" title="上传本地视频追加到时间线">＋ 上传视频</button>
+        <button class="cv-btn cv-btn-main" id="cvTlExportBtn">导出成片</button>
+        <button class="cv-btn" id="cvTlClose">关闭</button>
+      </div>
+    </header>
+    <div class="cv-tl-body">
+      <section class="cv-tl-clips">
+        <div class="cv-tl-sec-head"><b>镜头片段</b><span>↑↓ 调整顺序 · 改起止秒数裁剪 · 「替换」换镜头素材</span></div>
+        <div class="cv-tl-list" id="cvTlClips"><div class="cv-lib-empty">加载中…</div></div>
+      </section>
+      <aside class="cv-tl-side">
+        <div class="cv-tl-sec-head"><b>成片设置</b></div>
+        <div class="cv-tl-opts">
+          <label class="tl-field"><span>画幅</span><select id="cvTlRatio"></select></label>
+          <label class="tl-field"><span>清晰度</span><select id="cvTlRes"><option value="720p">720p</option><option value="1080p">1080p</option></select></label>
+          <label class="tl-field"><span>转场</span><select id="cvTlTrans"><option value="cut">硬切</option><option value="fade">淡入淡出</option></select></label>
+          <label class="tl-field"><span>字幕样式</span><select id="cvTlSubStyle"></select></label>
+          <label class="tl-check"><input type="checkbox" id="cvTlLabel" checked /><span>烧录「AI生成」标识</span></label>
+          <div class="tl-field"><span>背景音乐 BGM</span>
+            <div class="tl-bgm-row">
+              <select id="cvTlBgm"></select>
+              <label class="cv-btn tiny" title="上传本地音频作为 BGM">上传<input type="file" id="cvTlBgmFile" accept="audio/*" hidden /></label>
+            </div>
+          </div>
+          <label class="tl-field"><span>BGM 音量 <b id="cvTlBgmVolVal">22%</b></span>
+            <input type="range" id="cvTlBgmVol" min="0" max="100" value="22" />
+          </label>
+          <label class="tl-check"><input type="checkbox" id="cvTlClean" /><span>另出无损版（不烧字幕 / 标识）</span></label>
+        </div>
+        <div class="cv-tl-sec-head"><b>字幕时间轴</b><span>逐句可改起止与文案，时间相对成片（秒）</span></div>
+        <div class="cv-tl-subs" id="cvTlSubs"></div>
+        <div class="cv-tl-subbar">
+          <button class="cv-btn tiny" id="cvTlSubRegen" title="按每段旁白重新拆句并估算时间">按旁白重新生成</button>
+          <button class="cv-btn tiny" id="cvTlSubAdd">＋ 加一句字幕</button>
+        </div>
+      </aside>
+    </div>
+  </div>
+</div>
+
 <div class="cv-lib hidden" id="cvExportModal" role="dialog" aria-modal="true" aria-label="画布成片">
   <div class="cv-lib-mask" data-eclose="1"></div>
   <div class="cv-lib-sheet cv-export-sheet">
     <header class="cv-lib-head">
-      <div class="cv-lib-title"><b>画布成片已导出</b><span id="cvExportMeta">按画布中视频节点从左到右拼接</span></div>
+      <div class="cv-lib-title"><b>成片已导出</b><span id="cvExportMeta">时间线精剪完成</span></div>
       <div class="cv-lib-tools">
         <a class="cv-btn cv-dl" id="cvExportDl" href="#" download="canvas-final.mp4">下载成片 ↓</a>
+        <a class="cv-btn cv-dl hidden" id="cvExportSrt" href="#" download="canvas-subs.srt">字幕 SRT ↓</a>
+        <a class="cv-btn cv-dl hidden" id="cvExportClean" href="#" download="canvas-final-clean.mp4">无损版 ↓</a>
         <button class="cv-btn" id="cvExportClose" title="关闭">关闭</button>
       </div>
     </header>
     <div class="cv-export-body"><video id="cvExportVideo" controls playsinline preload="metadata"></video></div>
+    <div class="cv-export-note" id="cvExportNote"></div>
   </div>
 </div>
 
+<input type="file" id="cvTlClipFile" accept="video/*" hidden />
+
 <div class="cv-toast" id="cvToast"></div>
 
-<script src="./canvas.js?v=20261219c"></script>
+<script src="./canvas.js?v=20261220b"></script>
 </body>
 </html>

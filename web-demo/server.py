@@ -810,16 +810,24 @@ async def library_apply(req: LibApplyIn, request: Request):
     d = _lib_source_dir(req.session_id)
     if not d:
         raise HTTPException(404, "会话不存在或已过期，请先新建创作/画布")
-    media = hit.get("media") or _lib_media_of(src)
+    mtype = hit.get("media") or _lib_media_of(src)
     kind = (req.kind or "ref").lower()
     if kind == "audio":
-        if media != "audio":
+        if mtype != "audio":
             raise HTTPException(400, "只有音频资产可以设为背景音乐")
         dest = d / "bgm.mp3"
         shutil.copyfile(src, dest)
         _remember(d, 0, bgm=dest.name)
         return {"ok": True, "kind": "audio", "file": dest.name, "url": _asset_url(d.name, dest.name)}
-    if media != "image":
+    if kind == "canvas_asset":
+        # 时间线精剪：把资产库里的视频/音频复制进画布目录（保留原扩展名），用作镜头/配音/BGM
+        ext = src.suffix.lower() or (".mp4" if mtype == "video" else ".mp3" if mtype == "audio" else ".png")
+        dest = d / f"lib-{hit['id']}{ext}"
+        shutil.copyfile(src, dest)
+        return {"ok": True, "kind": "canvas_asset", "file": dest.name, "url": _asset_url(d.name, dest.name),
+                "media": mtype, "prompt": hit.get("prompt") or "",
+                "duration": round(media.duration_of(dest, 0.0), 2)}
+    if mtype != "image":
         raise HTTPException(400, "只有图片资产可以用作参考图 / 加入画布")
     if kind == "canvas":
         dest = d / f"lib-{hit['id']}.png"
@@ -1767,6 +1775,7 @@ class CanvasSaveIn(BaseModel):
     edges: list = Field(default_factory=list)
     seq: int = 0
     view: dict = Field(default_factory=dict)
+    timeline: dict | None = None   # 时间线精剪配置（片段裁剪/顺序/字幕/BGM 等）
 
 
 def _canvas_state_path(cid: str) -> tuple[Path | None, Path | None]:
@@ -1788,7 +1797,7 @@ async def canvas_save(req: CanvasSaveIn, request: Request):
         "canvas_id": req.canvas_id, "owner": _owner_id(request),
         "title": (req.title or "未命名画布").strip()[:40] or "未命名画布",
         "nodes": req.nodes, "edges": req.edges, "seq": int(req.seq or 0),
-        "view": req.view or {}, "updated_at": time.time(),
+        "view": req.view or {}, "timeline": req.timeline or {}, "updated_at": time.time(),
     }
     raw = json.dumps(state, ensure_ascii=False)
     if len(raw.encode("utf-8")) > 2 * 1024 * 1024:
@@ -1841,9 +1850,130 @@ async def canvas_list(request: Request):
     return {"items": items[:60], "total": len(items)}
 
 
+class CanvasSubIn(BaseModel):
+    start: float = 0.0
+    end: float = 0.0
+    text: str = ""
+
+
+class CanvasClipIn(BaseModel):
+    node_id: str = ""
+    file: str = ""               # 画布目录内的文件名（可用 node_id 兜底解析）
+    start: float = 0.0           # 裁剪起点（秒）
+    end: float = 0.0             # 裁剪终点（秒，0 = 到结尾）
+    audio: str = ""              # 这一段的配音/旁白文件（画布目录内）
+    narration: str = ""          # 旁白文案（未给自定义字幕时自动生成字幕）
+
+
 class CanvasComposeIn(BaseModel):
     canvas_id: str = ""
     node_ids: list[str] | None = None
+    clips: list[CanvasClipIn] | None = None   # 时间线精剪：给了就按它合成
+    ratio: str = "16:9"
+    resolution: str = "720p"
+    transition: str = "cut"      # cut / fade
+    subtitle: str = "zh"         # zh / none
+    subtitle_style: str = "classic"
+    subtitle_items: list[CanvasSubIn] | None = None  # 自定义逐句字幕时间轴
+    bgm: str = ""                # 背景音乐（画布目录内）
+    bgm_volume: float = 0.22
+    label: bool = True
+    clean_export: bool = False
+
+
+def _canvas_compose_timeline(d: Path, req: "CanvasComposeIn") -> dict:
+    """时间线精剪导出：按 clips 顺序拼接，支持裁剪/配音/BGM/转场/字幕样式/自定义字幕。"""
+    by_id: dict[str, dict] = {}
+    sp = d / "canvas.json"
+    if sp.is_file():
+        try:
+            for n in (json.loads(sp.read_text(encoding="utf-8")).get("nodes") or []):
+                if isinstance(n, dict) and n.get("id"):
+                    by_id[str(n["id"])] = n
+        except Exception:
+            by_id = {}
+    clips: list[media.Clip] = []
+    skipped = 0
+    for item in (req.clips or []):
+        fname = Path(item.file or "").name
+        if not fname and item.node_id and item.node_id in by_id:
+            out = by_id[item.node_id].get("out") or {}
+            fname = Path(str(out.get("file") or "")).name
+        fp = (d / fname) if fname else None
+        if not fp or not fp.is_file():
+            skipped += 1
+            continue
+        info = media.probe(fp)
+        dur = float(info.get("duration") or 0)
+        if dur <= 0.05:
+            skipped += 1
+            continue
+        st = max(0.0, min(float(item.start or 0), max(0.0, dur - 0.2)))
+        en = float(item.end or 0)
+        if en <= 0:
+            en = dur
+        en = min(en, dur)
+        if en - st < 0.15:
+            skipped += 1
+            continue
+        audio = None
+        if item.audio:
+            af = d / Path(item.audio).name
+            if af.is_file():
+                audio = af
+        clips.append(media.Clip(
+            video=fp, audio=audio, narration=(item.narration or "").strip()[:300],
+            duration=round(en - st, 3), index=len(clips) + 1,
+            trim_start=round(st, 3), trim_end=round(en, 3),
+        ))
+    if not clips:
+        raise media.MediaError("COMPOSING", "时间线上没有可导出的镜头：先运行出视频节点，或替换/恢复片段")
+    bgm = None
+    if req.bgm:
+        bf = d / Path(req.bgm).name
+        if bf.is_file():
+            bgm = bf
+    subs = None
+    if req.subtitle_items is not None:
+        subs = [(float(x.start or 0), float(x.end or 0), (x.text or "").strip())
+                for x in req.subtitle_items]
+        subs = [x for x in subs if x[2]]
+    opts = media.ComposeOptions(
+        ratio=req.ratio if req.ratio in media.TARGET else "16:9",
+        resolution="1080p" if (req.resolution or "").lower() == "1080p" else "720p",
+        subtitle="zh" if (req.subtitle or "zh") != "none" else "none",
+        subtitle_style=req.subtitle_style if req.subtitle_style in media.SUBTITLE_THEMES else "classic",
+        label=bool(req.label),
+        transition="fade" if (req.transition or "").lower() == "fade" else "cut",
+        fit_audio=True,
+        bgm=bgm,
+        bgm_volume=max(0.0, min(1.0, float(req.bgm_volume))),
+        clean_export=bool(req.clean_export),
+        subtitle_items=subs,
+    )
+    wd = d / "_timeline"
+    # 每次导出用干净工作目录，避免上次残留的 final-clean / subs.srt 被当成本次产物
+    shutil.rmtree(wd, ignore_errors=True)
+    out = media.compose(clips, opts, wd, FONT)
+    final = d / "canvas-final.mp4"
+    shutil.copyfile(Path(out["path"]), final)
+    srt_dst = d / "canvas-subs.srt"
+    srt_src = Path(out.get("srt") or "")
+    has_srt = False
+    if srt_src.is_file() and srt_src.stat().st_size > 0:
+        shutil.copyfile(srt_src, srt_dst)
+        has_srt = True
+    else:
+        srt_dst.unlink(missing_ok=True)
+    clean_name = None
+    clean_dst = d / "canvas-final-clean.mp4"
+    if out.get("clean") and Path(out["clean"]).is_file():
+        shutil.copyfile(Path(out["clean"]), clean_dst)
+        clean_name = "canvas-final-clean.mp4"
+    else:
+        clean_dst.unlink(missing_ok=True)
+    return {"out": out, "final": final, "srt": (srt_dst if has_srt else None),
+            "clean": clean_name, "skipped": skipped, "clip_count": len(clips), "bgm": bgm is not None}
 
 
 def _canvas_compose_sync(d: Path, vids: list[Path], out: Path) -> float:
@@ -1881,11 +2011,33 @@ def _canvas_compose_sync(d: Path, vids: list[Path], out: Path) -> float:
 
 
 @app.post("/api/canvas/compose")
-async def canvas_compose(req: CanvasComposeIn):
-    """导出画布成片：把画面里已就绪的视频节点按 从左到右 的顺序拼接成一条 MP4。"""
+async def canvas_compose(req: CanvasComposeIn, request: Request):
+    """导出画布成片：带 clips 走时间线精剪（裁剪/排序/配音/BGM/字幕）；否则按视频节点从左到右直拼。"""
     d, p = _canvas_state_path(req.canvas_id)
     if not d:
         raise HTTPException(404, "画布不存在或已过期，请新建画布")
+    if req.clips is not None:
+        try:
+            r = await asyncio.to_thread(_canvas_compose_timeline, d, req)
+        except media.MediaError as exc:
+            raise HTTPException(400, str(exc)[:400])
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("画布时间线导出失败：%s", exc, exc_info=True)
+            raise HTTPException(400, ("导出失败：" + str(exc))[:300])
+        out = r["out"]
+        try:
+            _lib_save_generated(d, request, r["final"], prompt="画布时间线成片", category="final",
+                                label="画布成片", source="画布时间线", engine="ffmpeg", model="",
+                                ratio=req.ratio, media="video")
+        except Exception:  # noqa: BLE001
+            logger.warning("画布成片入库失败", exc_info=True)
+        return {"ok": True, "url": _asset_url(d.name, "canvas-final.mp4"),
+                "file": "canvas-final.mp4", "count": r["clip_count"], "skipped": r["skipped"],
+                "duration": out["duration"], "mode": out["mode"], "note": out["note"],
+                "size": out["size"], "width": out["width"], "height": out["height"],
+                "bgm": r["bgm"],
+                "srt_url": (_asset_url(d.name, r["srt"].name) if r["srt"] else None),
+                "clean_url": (_asset_url(d.name, r["clean"]) if r["clean"] else None)}
     nodes: list = []
     if p and p.is_file():
         try:
@@ -1927,6 +2079,37 @@ async def canvas_compose(req: CanvasComposeIn):
         raise HTTPException(400, str(exc)[:300])
     return {"ok": True, "url": f"/api/asset/{d.name}/{out.name}?v={int(time.time())}",
             "file": out.name, "count": len(vids), "duration": dur}
+
+
+_CANVAS_UPLOAD_EXTS = {
+    "video": {".mp4", ".webm", ".mov", ".m4v"},
+    "audio": {".mp3", ".wav", ".m4a", ".aac", ".ogg"},
+}
+
+
+@app.post("/api/canvas/upload")
+async def canvas_upload(request: Request, file: UploadFile = File(...), canvas_id: str = "",
+                        kind: str = "video"):
+    """时间线精剪：上传素材视频（替换镜头）或音频（配音/BGM）到画布目录。"""
+    d = _session_dir(canvas_id)
+    if not d:
+        raise HTTPException(404, "画布不存在或已过期，请先新建画布")
+    kind = "audio" if (kind or "").lower() == "audio" else "video"
+    data = await file.read()
+    limit = 40 * 1024 * 1024 if kind == "audio" else 150 * 1024 * 1024
+    if not data:
+        raise HTTPException(400, "文件是空的")
+    if len(data) > limit:
+        raise HTTPException(400, f"文件过大（上限 {limit // 1048576}MB）")
+    ext = Path(file.filename or "").suffix.lower()
+    allowed = _CANVAS_UPLOAD_EXTS[kind]
+    if ext not in allowed:
+        raise HTTPException(400, "只支持 " + " / ".join(sorted(allowed)) + (" 视频" if kind == "video" else " 音频"))
+    name = f"up-{uuid.uuid4().hex[:10]}{ext}"
+    dest = d / name
+    dest.write_bytes(data)
+    return {"ok": True, "file": name, "url": _asset_url(d.name, name), "kind": kind,
+            "media": kind, "duration": round(media.duration_of(dest, 0.0), 2)}
 
 
 class CanvasImportIn(BaseModel):

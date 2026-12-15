@@ -31,6 +31,7 @@
     cfg: null,
     seq: 1,
     savedAt: 0,
+    timeline: null,
   };
 
   // ---------------------------------------------------------------- 工具
@@ -102,6 +103,7 @@
                                    vers: n.vers || [], vidx: n.vidx || 0,
                                    status: n.status || 'idle', note: n.note || '' })),
       edges: S.edges, seq: S.seq, savedAt: Date.now(),
+      timeline: S.timeline || null,
     };
   }
 
@@ -130,7 +132,7 @@
     if (!S.canvasId) return;
     const p = statePayload();
     const body = JSON.stringify({ canvas_id: S.canvasId, title: S.title, nodes: p.nodes,
-                                  edges: p.edges, seq: p.seq, view: p.view });
+                                  edges: p.edges, seq: p.seq, view: p.view, timeline: p.timeline });
     const tag = $('cvSaved');
     try {
       const res = await cvFetch('/api/canvas/save', {
@@ -186,6 +188,7 @@
       S.view = d.view || S.view;
       S.seq = d.seq || S.nodes.length + 1;
       S.savedAt = Number(d.savedAt) || 0;
+      S.timeline = d.timeline || null;
       return S.nodes.length > 0;
     } catch (_) { return false; }
   }
@@ -198,6 +201,7 @@
     S.edges = (st.edges || []).filter((e) => e && e.from && e.to);
     S.view = (st.view && typeof st.view.k === 'number') ? st.view : { x: 80, y: 60, k: 1 };
     S.seq = Number(st.seq) || S.nodes.length + 1;
+    S.timeline = st.timeline || null;
     S.undoStack = []; S.redoStack = []; S.sel = null; S.selEdge = null;
     S.savedAt = Math.round(Number(st.updated_at || 0) * 1000) || Date.now();
     writeLocal();
@@ -239,6 +243,7 @@
       const d = await api('/api/canvas/new', {});
       S.canvasId = d.canvas_id; S.nodes = []; S.edges = []; S.title = '未命名画布';
       S.undoStack = []; S.redoStack = []; S.sel = null; S.selEdge = null; S.seq = 1;
+      S.timeline = null;
       S.view = { x: 80, y: 60, k: 1 };
       writeLocal(); renderAll(); syncHint(); syncCanvasUrl();
       await pushCloud();
@@ -282,29 +287,6 @@
   }
   function closeBoardModal() { const m = $('cvBoardModal'); if (m) m.classList.add('hidden'); }
 
-  async function exportCanvas() {
-    const btn = $('cvExportBtn');
-    if (S.running) { toast('工作流正在运行，等跑完再导出'); return; }
-    const oldText = btn ? btn.textContent : '';
-    try {
-      if (btn) { btn.disabled = true; btn.textContent = '导出中…'; }
-      const cid = await ensureCanvas();
-      await pushCloud();
-      const d = await api('/api/canvas/compose', { canvas_id: cid });
-      const m = $('cvExportModal');
-      $('cvExportVideo').src = d.url;
-      $('cvExportDl').href = d.url;
-      $('cvExportDl').setAttribute('download', (S.title || 'canvas') + '.mp4');
-      $('cvExportMeta').textContent = '已拼接 ' + d.count + ' 段镜头 · 约 ' + Number(d.duration || 0).toFixed(1) + ' 秒 · 按从左到右顺序';
-      m.classList.remove('hidden');
-      toast('成片已导出：' + d.count + ' 段镜头已拼接');
-    } catch (e) {
-      toast('导出成片失败：' + (e.message || '未知错误'), true);
-    } finally {
-      if (btn) { btn.disabled = false; btn.textContent = oldText || '导出成片'; }
-    }
-  }
-
   function bindCloudUI() {
     const bb = $('cvBoardBtn'); if (bb) bb.addEventListener('click', openBoardModal);
     const bc = $('cvBoardClose'); if (bc) bc.addEventListener('click', closeBoardModal);
@@ -322,7 +304,6 @@
       })();
     });
     const bn = $('cvBoardNew'); if (bn) bn.addEventListener('click', newBlankCanvas);
-    const eb = $('cvExportBtn'); if (eb) eb.addEventListener('click', exportCanvas);
     const ec = $('cvExportClose');
     if (ec) ec.addEventListener('click', () => { $('cvExportModal').classList.add('hidden'); $('cvExportVideo').pause(); });
     const em = $('cvExportModal');
@@ -1100,47 +1081,73 @@
   function fitsSoon() { setTimeout(fitView, 30); }
 
   // ---------------------------------------------------------------- 资产库
-  const CVLIB = { items: [], q: '', mode: 'add', target: '' };
+  const CVLIB = { items: [], q: '', mode: 'add', target: '', media: 'image' };
 
-  async function openCvLib(mode, node) {
-    CVLIB.mode = (mode === 'ref' && node) ? 'ref' : 'add';
+  async function openCvLib(mode, node, media) {
+    CVLIB.mode = (mode === 'ref' || mode === 'clip' || mode === 'replace') ? mode : 'add';
     CVLIB.target = node ? node.id : '';
+    CVLIB.media = media || ((CVLIB.mode === 'clip' || CVLIB.mode === 'replace') ? 'video' : 'image');
+    CVLIB.q = '';
+    const si = $('cvLibSearch'); if (si) { si.value = ''; si.placeholder = CVLIB.media === 'video' ? '搜视频提示词 / 模型…' : '搜提示词 / 模型…'; }
     $('cvLib').classList.remove('hidden');
-    const sum = $('cvLibSum');
-    if (sum && CVLIB.mode === 'ref') {
-      sum.textContent = '选择一张图作为这个图像节点的参考图：点卡片上的「选为参考图」，下次运行会参考它的角色与风格';
-    }
     await loadCvLib();
   }
   function closeCvLib() {
     $('cvLib').classList.add('hidden');
-    CVLIB.mode = 'add'; CVLIB.target = '';
+    CVLIB.mode = 'add'; CVLIB.target = ''; CVLIB.media = 'image';
+  }
+
+  function cvLibSumText() {
+    if (CVLIB.media === 'video') {
+      if (CVLIB.mode === 'replace') return '选择一段视频替换时间线上的这个镜头（原片起止会重置，旁白与配音保留）';
+      if (CVLIB.mode === 'clip') return CVLIB.items.length
+        ? ('共 ' + CVLIB.items.length + ' 段视频 · 点「加入时间线」追加为镜头，再裁剪 / 排序 / 配字幕')
+        : '资产库里还没有视频：生成一个镜头或在创作台 / 时间线上传视频';
+      return '选择视频加入画布';
+    }
+    if (CVLIB.mode === 'ref') return '选择一张图作为这个图像节点的参考图：点卡片上的「选为参考图」，下次运行会参考它的角色与风格';
+    return CVLIB.items.length
+      ? ('共 ' + CVLIB.items.length + ' 张 · 点「加入画布」生成已就绪的图像节点，可接到视频节点当首帧')
+      : '生成过的图会存在这里';
   }
 
   function renderCvLib() {
     const grid = $('cvLibGrid');
     const sum = $('cvLibSum');
-    if (CVLIB.mode !== 'ref' && sum) sum.textContent = CVLIB.items.length
-      ? ('共 ' + CVLIB.items.length + ' 张 · 点「加入画布」生成已就绪的图像节点，可接到视频节点当首帧')
-      : '生成过的图会存在这里';
+    if (sum) sum.textContent = cvLibSumText();
     if (!CVLIB.items.length) {
+      const what = CVLIB.media === 'video' ? '视频' : '图';
       grid.innerHTML = '<div class="cv-lib-empty">' + (CVLIB.q
-        ? '没有匹配「' + esc(CVLIB.q) + '」的图'
-        : '资产库还是空的：在画布或创作台生成一张图，就会自动存进来') + '</div>';
+        ? '没有匹配「' + esc(CVLIB.q) + '」的' + what
+        : '资产库还是空的：生成一个' + (CVLIB.media === 'video' ? '镜头' : '图') + '，或直接点右上角上传，就会存进来') + '</div>';
       return;
     }
+    const isVid = CVLIB.media === 'video';
+    const addTxt = CVLIB.mode === 'ref' ? '选为参考图' : CVLIB.mode === 'clip' ? '＋ 加入时间线'
+      : CVLIB.mode === 'replace' ? '替换这一段' : '＋ 加入画布';
     grid.innerHTML = CVLIB.items.map((a) => {
-      const tags = [a.category_name || '图片'];
+      const tags = [a.category_name || (isVid ? '视频' : '图片')];
       if (a.engine === 'free') tags.push('免费引擎'); else if (a.model) tags.push(a.model);
+      const thumb = isVid
+        ? '<video src="' + esc(a.url) + '" muted loop playsinline preload="metadata"></video><span class="cv-lib-badge">视频</span>'
+        : '<img src="' + esc(a.url) + '" alt="" loading="lazy" />';
       return '<article class="cv-lib-card" data-id="' + esc(a.id) + '">' +
-        '<div class="cv-lib-thumb"><img src="' + esc(a.url) + '" alt="" loading="lazy" />' +
+        '<div class="cv-lib-thumb">' + thumb +
           (a.favorite ? '<span class="cv-lib-star" title="已收藏">★</span>' : '') + '</div>' +
-        '<p class="cv-lib-prompt" title="' + esc(a.prompt || '') + '">' + esc(a.prompt || a.label || '无提示词') + '</p>' +
+        '<p class="cv-lib-prompt" title="' + esc(a.prompt || '') + '">' + esc(a.prompt || a.label || (isVid ? '无提示词' : '无提示词')) + '</p>' +
         '<div class="cv-lib-tags">' + tags.map((t) => '<span>' + esc(t) + '</span>').join('') + '</div>' +
-        '<button class="cv-lib-add" data-ladd="' + esc(a.id) + '">' +
-          (CVLIB.mode === 'ref' ? '选为参考图' : '＋ 加入画布') + '</button>' +
+        '<button class="cv-lib-add" data-ladd="' + esc(a.id) + '">' + addTxt + '</button>' +
         '</article>';
     }).join('');
+    if (isVid) {
+      // 视频卡片悬停预览：不自动播放带声音，只静音看运镜
+      grid.querySelectorAll('.cv-lib-thumb video').forEach((v) => {
+        const card = v.closest('.cv-lib-card');
+        if (!card) return;
+        card.addEventListener('mouseenter', () => { try { v.currentTime = 0; v.play().catch(() => {}); } catch (_) {} });
+        card.addEventListener('mouseleave', () => { try { v.pause(); } catch (_) {} });
+      });
+    }
   }
 
   async function loadCvLib() {
@@ -1148,7 +1155,7 @@
     if (!grid) return;
     grid.innerHTML = '<div class="cv-lib-empty">加载中…</div>';
     try {
-      const qs = new URLSearchParams({ q: CVLIB.q || '', media: 'image', limit: '120' });
+      const qs = new URLSearchParams({ q: CVLIB.q || '', media: CVLIB.media || 'image', limit: '120' });
       const res = await cvFetch('/api/library?' + qs.toString(), { cache: 'no-store', headers: libHeaders() }, 3);
       let d = {};
       try { d = await res.json(); } catch (_) { d = {}; }
@@ -1218,11 +1225,13 @@
     $('cvLibBtn').addEventListener('click', () => openCvLib('add'));
     $('cvLibClose').addEventListener('click', closeCvLib);
     $('cvLib').addEventListener('click', (e) => {
-      if (e.target.closest('[data-lclose]')) closeCvLib();
+      if (e.target.closest('[data-lclose]')) { closeCvLib(); return; }
       if (e.target.closest('[data-lretry]')) { loadCvLib(); return; }
       const b = e.target.closest('[data-ladd]');
       if (b && !b.disabled) {
         if (CVLIB.mode === 'ref') setNodeRefFromLib(CVLIB.target, b.dataset.ladd);
+        else if (CVLIB.mode === 'clip') addTimelineClipFromLib(b.dataset.ladd);
+        else if (CVLIB.mode === 'replace') replaceTimelineClipFromLib(CVLIB.target, b.dataset.ladd);
         else addAssetToCanvas(b.dataset.ladd);
       }
     });
@@ -1232,8 +1241,761 @@
       libT = setTimeout(() => { CVLIB.q = e.target.value.trim(); loadCvLib(); }, 260);
     });
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && !$('cvLib').classList.contains('hidden')) closeCvLib();
+      if (e.key === 'Escape' && !$('cvLib').classList.contains('hidden')) { e.preventDefault(); closeCvLib(); }
     });
+  }
+
+  // ---------------------------------------------------------------- 时间线精剪
+  // S.timeline 随画布一起存云端：{ clips, subs, opts, inited }
+  // clips: [{ id, node_id, file, url, name, start, end, dur, audio, audioName, audio_id, narration }]
+  // opts:  { ratio, resolution, transition, subtitle_style, label, bgm, bgm_id, bgm_name, bgm_volume(0..1), clean_export }
+  const TL = { audio: [], audioLoaded: false, busy: false };
+  const TL_RATIO_LABEL = { '16:9': '16:9 横屏', '9:16': '9:16 竖屏', '1:1': '1:1 方形', '4:3': '4:3 横屏', '3:4': '3:4 竖屏' };
+  const TL_STYLE_FALLBACK = [{ v: 'classic', t: '经典白字' }, { v: 'bar', t: '电影底栏' }, { v: 'yellow', t: '醒目黄字' }, { v: 'card', t: '白底黑字' }];
+  let tlSaveT = null;
+
+  const tlUid = () => 'tc' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  const tlRound = (n) => Math.round((Number(n) || 0) * 100) / 100;
+
+  function tlDefaultOpts() {
+    return { ratio: '16:9', resolution: '720p', transition: 'cut', subtitle_style: 'classic',
+             label: true, bgm: '', bgm_id: '', bgm_name: '', bgm_volume: 0.22, clean_export: false };
+  }
+
+  function tlEnsure() {
+    if (!S.timeline || typeof S.timeline !== 'object') S.timeline = {};
+    const t = S.timeline;
+    if (!Array.isArray(t.clips)) t.clips = [];
+    if (!Array.isArray(t.subs)) t.subs = [];
+    t.opts = Object.assign(tlDefaultOpts(), t.opts || {});
+    t.clips.forEach((c, i) => {
+      if (!c.id) c.id = tlUid() + i;
+      c.node_id = c.node_id || ''; c.file = c.file || ''; c.url = c.url || ''; c.name = c.name || '';
+      c.dur = Math.max(0, Number(c.dur) || 0);
+      c.start = Math.max(0, Number(c.start) || 0);
+      if (c.end == null || !(Number(c.end) > 0)) c.end = c.dur || 0;
+      c.end = Math.max(0, Number(c.end) || 0);
+      c.audio = c.audio || ''; c.audioName = c.audioName || ''; c.audio_id = c.audio_id || '';
+      c.narration = c.narration || '';
+    });
+    return t;
+  }
+
+  function tlDur(c) { return c && c.dur > 0 ? c.dur : 0; }
+
+  function tlSpan(c) {
+    const dur = tlDur(c);
+    let s = Math.max(0, Number(c.start) || 0);
+    let e = Number(c.end) || 0;
+    if (dur > 0) {
+      s = Math.min(s, dur);
+      e = e > 0 ? Math.min(e, dur) : dur;
+      return Math.max(0.15, e - s);
+    }
+    if (e > s && e > 0) return Math.max(0.15, e - s);
+    return 3;
+  }
+
+  function tlTotal() { return tlEnsure().clips.reduce((sum, c) => sum + tlSpan(c), 0); }
+
+  function tlUrl(c) {
+    if (c.url) return c.url;
+    if (!c.file) return '';
+    return '/api/asset/' + encodeURIComponent(S.canvasId) + '/' + encodeURIComponent(c.file);
+  }
+
+  function tlFillFromNodes(t) {
+    const vids = S.nodes.filter((n) => n.out && n.out.kind === 'video' && n.out.file)
+      .sort((a, b) => (a.x - b.x) || (a.y - b.y));
+    t.clips = vids.map((n, i) => {
+      const d = tlRound(n.out.duration);
+      return { id: tlUid() + i, node_id: n.id, file: n.out.file, url: n.out.url || '', 
+               name: ((n.data && n.data.prompt) || '').trim().slice(0, 26) || ('画布镜头 ' + (i + 1)),
+               start: 0, end: d, dur: d, audio: '', audioName: '', audio_id: '', narration: '' };
+    });
+    t.inited = true;
+  }
+
+  function tlSaveSoon() {
+    clearTimeout(tlSaveT);
+    tlSaveT = setTimeout(() => { tlSaveT = null; save(); }, 320);
+  }
+
+  function tlUpdateSum() {
+    const t = tlEnsure();
+    const el = $('cvTlSum');
+    if (el) el.textContent = t.clips.length
+      ? ('时间线 ' + t.clips.length + ' 段镜头 · 约 ' + tlTotal().toFixed(1) + ' 秒 · 可裁剪 / 排序 / 换镜头 / 加配音 BGM / 逐句字幕')
+      : '裁剪 / 排序 / 替换镜头，加配音、BGM、逐句字幕后导出成片';
+  }
+
+  function tlRenderStatic() {
+    const o = tlEnsure().opts, cfg = S.cfg || {};
+    const rsel = $('cvTlRatio');
+    if (rsel) {
+      const list = (Array.isArray(cfg.ratios) && cfg.ratios.length ? cfg.ratios : ['16:9', '9:16', '1:1'])
+        .map((v) => (typeof v === 'string' ? { v, t: TL_RATIO_LABEL[v] || v } : v));
+      rsel.innerHTML = list.map((x) => '<option value="' + esc(x.v) + '">' + esc(x.t || x.v) + '</option>').join('');
+      rsel.value = list.some((x) => x.v === o.ratio) ? o.ratio : '16:9';
+      if (!list.some((x) => x.v === o.ratio)) o.ratio = '16:9';
+    }
+    const rres = $('cvTlRes'); if (rres) rres.value = o.resolution === '1080p' ? '1080p' : '720p';
+    const tr = $('cvTlTrans'); if (tr) tr.value = o.transition === 'fade' ? 'fade' : 'cut';
+    const st = $('cvTlSubStyle');
+    if (st) {
+      const themes = (Array.isArray(cfg.subtitle_themes) && cfg.subtitle_themes.length) ? cfg.subtitle_themes : TL_STYLE_FALLBACK;
+      st.innerHTML = themes.map((x) => '<option value="' + esc(x.v) + '">' + esc(x.t || x.v) + '</option>').join('');
+      st.value = themes.some((x) => x.v === o.subtitle_style) ? o.subtitle_style : 'classic';
+      if (!themes.some((x) => x.v === o.subtitle_style)) o.subtitle_style = 'classic';
+    }
+    const lb = $('cvTlLabel'); if (lb) lb.checked = !!o.label;
+    const cl = $('cvTlClean'); if (cl) cl.checked = !!o.clean_export;
+    const vol = Math.round(Math.max(0, Math.min(1, Number(o.bgm_volume) || 0)) * 100);
+    const vr = $('cvTlBgmVol'); if (vr) vr.value = String(vol);
+    const vv = $('cvTlBgmVolVal'); if (vv) vv.textContent = vol + '%';
+    tlRenderBgmOptions();
+  }
+
+  function tlRenderBgmOptions() {
+    const sel = $('cvTlBgm'); if (!sel) return;
+    const o = tlEnsure().opts;
+    const list = TL.audio || [];
+    const cur = o.bgm || '';
+    const hit = cur ? list.find((a) => cur.indexOf('lib-' + a.id) === 0) : null;
+    let html = '<option value="">无 BGM</option>';
+    if (cur && !hit) html += '<option value="__cur">' + esc((o.bgm_name || '当前 BGM').slice(0, 24)) + '</option>';
+    list.forEach((a) => {
+      const label = (a.prompt || a.label || '资产库音频').slice(0, 24);
+      html += '<option value="' + esc(a.id) + '">' + esc(label) + '</option>';
+    });
+    sel.innerHTML = html;
+    sel.value = cur ? (hit ? hit.id : '__cur') : '';
+    if (sel.value !== (cur ? (hit ? hit.id : '__cur') : '')) sel.value = '';
+  }
+
+  function tlAudioOptionsHtml(c) {
+    const list = TL.audio || [];
+    const cur = c.audio || '';
+    const hit = cur ? list.find((a) => cur.indexOf('lib-' + a.id) === 0) : null;
+    let html = '<option value="">无配音</option>';
+    if (cur && !hit) html += '<option value="__cur">' + esc((c.audioName || '当前配音').slice(0, 20)) + '</option>';
+    list.forEach((a) => {
+      const label = (a.prompt || a.label || '资产库音频').slice(0, 20);
+      html += '<option value="' + esc(a.id) + '">' + esc(label) + '</option>';
+    });
+    return html;
+  }
+
+  function tlAudioSelectValue(c) {
+    const list = TL.audio || [];
+    const cur = c.audio || '';
+    if (!cur) return '';
+    const hit = list.find((a) => cur.indexOf('lib-' + a.id) === 0);
+    return hit ? hit.id : '__cur';
+  }
+
+  function renderTlClips() {
+    const box = $('cvTlClips'); if (!box) return;
+    const t = tlEnsure();
+    if (!t.clips.length) {
+      box.innerHTML = '<div class="cv-lib-empty">时间线还没有镜头<br>先在画布运行「视频生成」节点，或点右上角「＋ 资产库镜头」「＋ 上传视频」<br>之后就能在这里裁剪、排序、换镜头、加配音和字幕</div>';
+      tlUpdateSum();
+      return;
+    }
+    box.innerHTML = t.clips.map((c, i) => {
+      const dur = tlDur(c);
+      const endVal = c.end > 0 ? c.end : (dur || 0);
+      const span = tlSpan(c);
+      const url = tlUrl(c);
+      return '<div class="tl-clip" data-clip="' + esc(c.id) + '">' +
+        '<div class="tl-clip-thumb"><video src="' + esc(url) + '" muted loop playsinline preload="metadata" data-tlvid></video>' +
+          '<span class="tl-clip-idx">' + (i + 1) + '</span></div>' +
+        '<div class="tl-clip-main">' +
+          '<div class="tl-clip-top"><b title="' + esc(c.name || c.file || '') + '">' + esc(c.name || c.file || '未命名镜头') + '</b>' +
+            '<span class="tl-dur" data-tldur>' + (dur > 0 ? '原片 ' + dur.toFixed(1) + 's · ' : '') + '取 ' + span.toFixed(1) + 's</span>' +
+            '<div class="tl-clip-btns">' +
+              '<button class="tl-ic" data-tlmove="-1" title="上移"' + (i === 0 ? ' disabled' : '') + '>↑</button>' +
+              '<button class="tl-ic" data-tlmove="1" title="下移"' + (i === t.clips.length - 1 ? ' disabled' : '') + '>↓</button>' +
+              '<button class="tl-ic wide" data-tlrep title="从资产库换一段视频素材">替换</button>' +
+              '<button class="tl-ic danger" data-tldel title="从时间线移除（不删画布节点）">×</button>' +
+            '</div></div>' +
+          '<div class="tl-clip-row">' +
+            '<label class="tl-mini">起点<input type="number" data-tlstart min="0" step="0.1" value="' + c.start.toFixed(1) + '" />s</label>' +
+            '<label class="tl-mini">终点<input type="number" data-tlend min="0" step="0.1" value="' + Number(endVal).toFixed(1) + '"' + (dur > 0 ? ' max="' + dur.toFixed(2) + '"' : '') + ' />s</label>' +
+            '<span class="tl-dur" data-tlspan>' + span.toFixed(1) + 's</span>' +
+          '</div>' +
+          '<div class="tl-clip-row">' +
+            '<label class="tl-mini grow"><span>配音</span><select data-tlaudio>' + tlAudioOptionsHtml(c) + '</select></label>' +
+          '</div>' +
+          '<textarea class="tl-narr" data-tlnarr rows="1" placeholder="这一段旁白文案（按旁白重新生成字幕时用；留空则这段不出字幕）">' + esc(c.narration) + '</textarea>' +
+        '</div></div>';
+    }).join('');
+    t.clips.forEach((c, i) => {
+      const card = box.querySelector('[data-clip="' + c.id + '"]');
+      if (!card) return;
+      const sel = card.querySelector('[data-tlaudio]');
+      if (sel) sel.value = tlAudioSelectValue(c);
+    });
+    tlUpdateSum();
+  }
+
+  function tlUpdateSpan(card, c) {
+    if (!card) return;
+    const dur = tlDur(c), span = tlSpan(c);
+    const sp = card.querySelector('[data-tlspan]'); if (sp) sp.textContent = span.toFixed(1) + 's';
+    const dd = card.querySelector('[data-tldur]');
+    if (dd) dd.textContent = (dur > 0 ? '原片 ' + dur.toFixed(1) + 's · ' : '') + '取 ' + span.toFixed(1) + 's';
+    tlUpdateSum();
+  }
+
+  function tlWriteTrim(card, c) {
+    const a = card.querySelector('[data-tlstart]'), b = card.querySelector('[data-tlend]');
+    if (a) a.value = c.start.toFixed(1);
+    if (b) b.value = (c.end > 0 ? c.end : tlDur(c)).toFixed(1);
+  }
+
+  function tlLooseTrim(card, c) {
+    const a = card.querySelector('[data-tlstart]'), b = card.querySelector('[data-tlend]');
+    const s = Number(a && a.value), e = Number(b && b.value);
+    if (isFinite(s)) c.start = Math.max(0, s);
+    if (isFinite(e)) c.end = e > 0 ? e : (tlDur(c) || 0);
+    tlUpdateSpan(card, c);
+    tlSaveSoon();
+  }
+
+  function tlClampTrim(card, c) {
+    const dur = tlDur(c);
+    let s = Math.max(0, Number(c.start) || 0);
+    let e = Number(c.end) || 0;
+    if (dur > 0) {
+      s = Math.min(s, Math.max(0, dur - 0.15));
+      e = e <= 0 ? dur : Math.min(e, dur);
+      if (e < s + 0.15) e = Math.min(dur, tlRound(s + 0.15));
+    } else if (e > 0 && e < s + 0.15) {
+      e = tlRound(s + 0.15);
+    }
+    c.start = tlRound(s);
+    c.end = tlRound(e > 0 ? e : dur);
+    tlWriteTrim(card, c);
+    tlUpdateSpan(card, c);
+    save();
+  }
+
+  function renderTlSubs() {
+    const box = $('cvTlSubs'); if (!box) return;
+    const t = tlEnsure();
+    if (!t.subs.length) {
+      box.innerHTML = '<div class="cv-tl-subempty">还没有自定义字幕：导出时会按每段旁白的起止自动生成并烧录；也可以点「按旁白重新生成」拆成逐句，再改起止秒数与文案。</div>';
+      return;
+    }
+    box.innerHTML = t.subs.map((s, i) =>
+      '<div class="tl-sub" data-sub="' + i + '">' +
+        '<input type="number" data-sb="start" min="0" step="0.1" value="' + Number(s.start || 0).toFixed(1) + '" title="开始（秒）" />' +
+        '<input type="number" data-sb="end" min="0" step="0.1" value="' + Number(s.end || 0).toFixed(1) + '" title="结束（秒）" />' +
+        '<input type="text" data-sb="text" value="' + esc(s.text || '') + '" placeholder="字幕文案（留空=不显示）" maxlength="80" />' +
+        '<button data-sbdel title="删除这句">×</button>' +
+      '</div>').join('');
+  }
+
+  function renderTl() {
+    tlRenderStatic();
+    renderTlClips();
+    renderTlSubs();
+    tlUpdateSum();
+  }
+
+  function tlCleanSub(text) {
+    const s = String(text || '').trim().replace(/^[，,、。；;：:\s]+/, '').replace(/[，,、。；;：:]+$/, '').trim();
+    return s || String(text || '').trim();
+  }
+
+  function tlSplitNarration(text) {
+    const raw = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!raw) return [];
+    const sentences = raw.match(/[^。！？!?；;…]+[。！？!?；;…]*/g) || [raw];
+    const out = [];
+    sentences.forEach((p) => {
+      p = p.trim();
+      if (!p) return;
+      if (p.length <= 18) { out.push(p); return; }
+      const segs = p.match(/[^，,、：:]+[，,、：:]*/g) || [p];
+      let buf = '';
+      segs.forEach((sg) => {
+        if (sg.length > 20) {
+          if (buf) { out.push(buf); buf = ''; }
+          for (let k = 0; k < sg.length; k += 16) out.push(sg.slice(k, k + 16));
+        } else if (buf && buf.length + sg.length > 18) {
+          out.push(buf); buf = sg;
+        } else {
+          buf += sg;
+        }
+      });
+      if (buf) out.push(buf);
+    });
+    return out.map(tlCleanSub).filter(Boolean);
+  }
+
+  function tlRegenSubs() {
+    const t = tlEnsure();
+    if (!t.clips.length) { toast('时间线还没有镜头，先加镜头再生成字幕', true); return; }
+    const items = [];
+    let cursor = 0;
+    t.clips.forEach((c) => {
+      const span = tlSpan(c);
+      const chunks = tlSplitNarration(c.narration);
+      if (chunks.length) {
+        const totalChars = chunks.reduce((a, b) => a + b.length, 0) || 1;
+        const clipEnd = cursor + span;
+        let pos = cursor;
+        chunks.forEach((ch) => {
+          const seg = span * ch.length / totalChars;
+          const s = Math.round(pos * 10) / 10;
+          const eRaw = Math.min(clipEnd, Math.max(pos + 0.3, pos + seg));
+          const e = Math.round(eRaw * 10) / 10;
+          const end = Math.max(s + 0.2, e);
+          items.push({ start: s, end: Math.round(end * 10) / 10, text: ch });
+          pos += seg;
+        });
+      }
+      cursor += span;
+    });
+    if (!items.length) {
+      toast('各段旁白还是空的：先在下方的旁白文案里写句子，再点「按旁白重新生成」', true);
+      return;
+    }
+    t.subs = items;
+    renderTlSubs();
+    save();
+    toast('已按旁白拆成 ' + items.length + ' 句字幕：可逐句改起止秒数与文案');
+  }
+
+  function tlAddSub() {
+    const t = tlEnsure();
+    const total = tlTotal();
+    const last = t.subs[t.subs.length - 1];
+    let s = last ? Math.max(0, Number(last.end) || 0) : 0;
+    if (total > 0) s = Math.min(s, Math.max(0, total - 0.3));
+    let e = s + 2;
+    if (total > 0) e = Math.min(Math.max(e, s + 0.3), total);
+    if (e <= s) e = s + 0.3;
+    s = Math.round(s * 10) / 10; e = Math.max(s + 0.2, Math.round(e * 10) / 10);
+    t.subs.push({ start: s, end: e, text: '' });
+    renderTlSubs();
+    save();
+    const rows = document.querySelectorAll('#cvTlSubs .tl-sub');
+    const row = rows[rows.length - 1];
+    const inp = row && row.querySelector('[data-sb="text"]');
+    if (inp) inp.focus();
+  }
+
+  async function loadTlAudio() {
+    try {
+      const res = await cvFetch('/api/library?media=audio&limit=120', { cache: 'no-store', headers: libHeaders() }, 2);
+      let d = {};
+      try { d = await res.json(); } catch (_) { d = {}; }
+      if (!res.ok) throw new Error(d.detail || ('读取失败 ' + res.status));
+      TL.audio = (d.items || []).map((a) => ({ id: a.id, label: a.label || a.prompt || '资产库音频',
+                                               prompt: a.prompt || '', url: a.url }));
+      TL.audioLoaded = true;
+    } catch (e) {
+      TL.audio = TL.audio || [];
+      console.warn('时间线音频列表加载失败', e);
+    }
+    const ae = document.activeElement;
+    const typingInClips = ae && ae.closest && ae.closest('#cvTlClips');
+    if (typingInClips) {
+      // 用户正在输入旁白：只刷新下拉选项，不重绘片段卡片
+      document.querySelectorAll('#cvTlClips [data-clip]').forEach((card) => {
+        const c = tlEnsure().clips.find((x) => x.id === card.dataset.clip);
+        const sel = card.querySelector('[data-tlaudio]');
+        if (!c || !sel) return;
+        sel.innerHTML = tlAudioOptionsHtml(c);
+        sel.value = tlAudioSelectValue(c);
+      });
+    } else {
+      renderTlClips();
+    }
+    tlRenderBgmOptions();
+  }
+
+  async function tlApplyAudio(clipId, val) {
+    const t = tlEnsure();
+    const c = t.clips.find((x) => x.id === clipId);
+    if (!c) return;
+    if (!val) {
+      c.audio = ''; c.audioName = ''; c.audio_id = '';
+      save(); toast('已移除这段配音');
+      return;
+    }
+    if (val === '__cur') return;
+    const a = (TL.audio || []).find((x) => x.id === val);
+    if (!a) return;
+    try {
+      const cid = await ensureCanvas();
+      const d = await api('/api/library/apply', { id: val, session_id: cid, kind: 'canvas_asset' });
+      if (d.media && d.media !== 'audio') throw new Error('只能选音频作为配音');
+      c.audio = d.file; c.audio_id = val; c.audioName = (a.prompt || a.label || '资产库音频').slice(0, 30);
+      save();
+      const card = document.querySelector('#cvTlClips [data-clip="' + clipId + '"]');
+      const sel = card && card.querySelector('[data-tlaudio]');
+      if (sel) { sel.innerHTML = tlAudioOptionsHtml(c); sel.value = tlAudioSelectValue(c); }
+      toast('已设为这段镜头的配音：导出时从镜头起点混入（旁白更长会自动补足画面）');
+    } catch (e) {
+      toast('设置配音失败：' + (e.message || '未知错误'), true);
+      const card = document.querySelector('#cvTlClips [data-clip="' + clipId + '"]');
+      const sel = card && card.querySelector('[data-tlaudio]');
+      if (sel) { sel.innerHTML = tlAudioOptionsHtml(c); sel.value = tlAudioSelectValue(c); }
+    }
+  }
+
+  async function tlApplyBgm(val) {
+    const o = tlEnsure().opts;
+    if (!val) {
+      o.bgm = ''; o.bgm_id = ''; o.bgm_name = ''; save(); tlRenderBgmOptions();
+      toast('已取消 BGM');
+      return;
+    }
+    if (val === '__cur') return;
+    const a = (TL.audio || []).find((x) => x.id === val);
+    if (!a) return;
+    try {
+      const cid = await ensureCanvas();
+      const d = await api('/api/library/apply', { id: val, session_id: cid, kind: 'canvas_asset' });
+      if (d.media && d.media !== 'audio') throw new Error('只有音频资产可以设为 BGM');
+      o.bgm = d.file; o.bgm_id = val; o.bgm_name = (a.prompt || a.label || '资产库音频').slice(0, 24);
+      save(); tlRenderBgmOptions();
+      toast('已设为背景音乐：循环铺满成片，有旁白时自动闪避压低');
+    } catch (e) {
+      toast('设置 BGM 失败：' + (e.message || '未知错误'), true);
+      tlRenderBgmOptions();
+    }
+  }
+
+  async function tlUploadBgm(file) {
+    if (!file) return;
+    try {
+      const cid = await ensureCanvas();
+      const fd = new FormData(); fd.append('file', file, file.name);
+      const res = await cvFetch('/api/canvas/upload?canvas_id=' + encodeURIComponent(cid) + '&kind=audio',
+        { method: 'POST', headers: libHeaders(), body: fd }, 1);
+      let d = {}; try { d = await res.json(); } catch (_) { d = {}; }
+      if (!res.ok) throw new Error(d.detail || ('上传失败 ' + res.status));
+      const o = tlEnsure().opts;
+      o.bgm = d.file; o.bgm_id = ''; o.bgm_name = String(file.name || '上传音频').slice(0, 24);
+      const inp = $('cvTlBgmFile'); if (inp) inp.value = '';
+      tlRenderBgmOptions(); save();
+      toast('已上传并设为 BGM：' + (file.name || '音频'));
+    } catch (e) {
+      toast('上传 BGM 失败：' + (e.message || '未知错误'), true);
+      const inp = $('cvTlBgmFile'); if (inp) inp.value = '';
+    }
+  }
+
+  async function tlUploadClip(file) {
+    if (!file) return;
+    try {
+      const cid = await ensureCanvas();
+      const fd = new FormData(); fd.append('file', file, file.name);
+      const res = await cvFetch('/api/canvas/upload?canvas_id=' + encodeURIComponent(cid) + '&kind=video',
+        { method: 'POST', headers: libHeaders(), body: fd }, 1);
+      let d = {}; try { d = await res.json(); } catch (_) { d = {}; }
+      if (!res.ok) throw new Error(d.detail || ('上传失败 ' + res.status));
+      const t = tlEnsure();
+      const dur = tlRound(d.duration);
+      t.clips.push({ id: tlUid(), node_id: '', file: d.file, url: d.url, name: String(file.name || '上传视频').slice(0, 30),
+                     start: 0, end: dur, dur: dur, audio: '', audioName: '', audio_id: '', narration: '' });
+      t.inited = true;
+      const inp = $('cvTlClipFile'); if (inp) inp.value = '';
+      renderTlClips(); save();
+      toast('已追加镜头：' + (file.name || '上传视频'));
+    } catch (e) {
+      toast('上传视频失败：' + (e.message || '未知错误'), true);
+      const inp = $('cvTlClipFile'); if (inp) inp.value = '';
+    }
+  }
+
+  async function addTimelineClipFromLib(id) {
+    const a = CVLIB.items.find((x) => x.id === id);
+    if (!a) return;
+    try {
+      const cid = await ensureCanvas();
+      const d = await api('/api/library/apply', { id, session_id: cid, kind: 'canvas_asset' });
+      if (d.media && d.media !== 'video') throw new Error('只能把视频加入时间线');
+      const t = tlEnsure();
+      const dur = tlRound(d.duration);
+      t.clips.push({ id: tlUid(), node_id: '', file: d.file, url: d.url, name: (a.prompt || a.label || '资产库镜头').slice(0, 26),
+                     start: 0, end: dur, dur: dur, audio: '', audioName: '', audio_id: '', narration: '' });
+      t.inited = true;
+      closeCvLib();
+      renderTlClips(); save();
+      toast('已追加镜头到时间线');
+    } catch (e) {
+      toast('加入时间线失败：' + (e.message || '未知错误'), true);
+    }
+  }
+
+  async function replaceTimelineClipFromLib(clipId, aid) {
+    const t = tlEnsure();
+    const c = t.clips.find((x) => x.id === clipId);
+    if (!c) { toast('这个片段已不在时间线，请重新点「替换」', true); closeCvLib(); return; }
+    const a = CVLIB.items.find((x) => x.id === aid);
+    if (!a) return;
+    try {
+      const cid = await ensureCanvas();
+      const d = await api('/api/library/apply', { id: aid, session_id: cid, kind: 'canvas_asset' });
+      if (d.media && d.media !== 'video') throw new Error('只能换成视频素材');
+      const dur = tlRound(d.duration);
+      c.file = d.file; c.url = d.url; c.node_id = ''; c.name = (a.prompt || a.label || '替换镜头').slice(0, 26);
+      c.dur = dur; c.start = 0; c.end = dur;
+      closeCvLib();
+      renderTlClips(); save();
+      toast('已替换镜头素材：旁白与配音保留，裁剪起止已重置');
+    } catch (e) {
+      toast('替换镜头失败：' + (e.message || '未知错误'), true);
+    }
+  }
+
+  function closeTimeline() {
+    const m = $('cvTimelineModal'); if (!m) return;
+    m.classList.add('hidden');
+    m.querySelectorAll('video').forEach((v) => { try { v.pause(); } catch (_) {} });
+    if (S.canvasId) save();
+  }
+
+  async function openTimeline() {
+    if (!$('cvTimelineModal')) return;
+    if (S.running) { toast('工作流正在运行，等跑完再精剪时间线'); return; }
+    try {
+      await ensureCanvas();
+      save();
+      const t = tlEnsure();
+      if (!t.clips.length && !t.inited) tlFillFromNodes(t);
+      renderTl();
+      $('cvTimelineModal').classList.remove('hidden');
+      loadTlAudio();
+    } catch (e) {
+      toast('打开时间线失败：' + (e.message || '未知错误'), true);
+    }
+  }
+
+  async function exportTimeline() {
+    if (TL.busy) return;
+    const t = tlEnsure();
+    if (!t.clips.length) { toast('时间线上还没有镜头：先运行视频节点，或点「＋ 资产库镜头 / ＋ 上传视频」', true); return; }
+    const btn = $('cvTlExportBtn');
+    const oldTxt = btn ? btn.textContent : '';
+    TL.busy = true;
+    if (btn) { btn.disabled = true; btn.textContent = '导出中…'; }
+    try {
+      const cid = await ensureCanvas();
+      const clips = t.clips.map((c) => ({
+        node_id: c.node_id || '', file: c.file || '',
+        start: tlRound(c.start), end: tlRound(c.end > 0 ? c.end : tlDur(c)),
+        audio: c.audio || '', narration: (c.narration || '').trim(),
+      }));
+      const subs = t.subs
+        .filter((s) => String(s.text || '').trim() && (Number(s.end) - Number(s.start)) >= 0.15)
+        .map((s) => ({ start: tlRound(s.start), end: tlRound(s.end), text: String(s.text).trim().slice(0, 80) }));
+      const o = t.opts;
+      const body = {
+        canvas_id: cid, clips: clips,
+        ratio: o.ratio || '16:9', resolution: o.resolution === '1080p' ? '1080p' : '720p',
+        transition: o.transition === 'fade' ? 'fade' : 'cut', subtitle: 'zh',
+        subtitle_style: o.subtitle_style || 'classic', subtitle_items: subs.length ? subs : null,
+        bgm: o.bgm || '', bgm_volume: Math.max(0, Math.min(1, Number(o.bgm_volume) || 0)),
+        label: !!o.label, clean_export: !!o.clean_export,
+      };
+      await pushCloud();
+      const d = await api('/api/canvas/compose', body);
+      const secs = Number(d.duration || 0).toFixed(1);
+      const v = $('cvExportVideo');
+      if (v) { try { v.pause(); } catch (_) {} v.src = d.url; try { v.load(); } catch (_) {} }
+      const dl = $('cvExportDl');
+      if (dl) { dl.href = d.url; dl.setAttribute('download', (S.title || '画布') + '-成片.mp4'); }
+      const srt = $('cvExportSrt');
+      if (srt) {
+        if (d.srt_url) { srt.href = d.srt_url; srt.setAttribute('download', (S.title || 'canvas') + '-字幕.srt'); srt.classList.remove('hidden'); }
+        else srt.classList.add('hidden');
+      }
+      const cl = $('cvExportClean');
+      if (cl) {
+        if (d.clean_url) { cl.href = d.clean_url; cl.setAttribute('download', (S.title || '画布') + '-无损版.mp4'); cl.classList.remove('hidden'); }
+        else cl.classList.add('hidden');
+      }
+      const meta = $('cvExportMeta');
+      if (meta) meta.textContent = '已导出 ' + d.count + ' 段镜头 · 约 ' + secs + ' 秒' +
+        (d.width ? ' · ' + d.width + '×' + d.height : '') + (d.skipped ? ' · 跳过 ' + d.skipped + ' 段失效片段' : '');
+      const parts = [];
+      if (d.note) parts.push(d.note);
+      if (d.bgm) parts.push('已按设定音量混入 BGM（有旁白时自动闪避）');
+      parts.push(subs.length ? ('字幕按自定义时间轴 ' + subs.length + ' 句烧录') : '字幕按各段旁白自动生成');
+      if (d.clean_url) parts.push('已另出无损版（不烧字幕 / 标识，适合二次剪辑）');
+      parts.push('成片已自动存入资产库「成片 · 视频」');
+      const note = $('cvExportNote'); if (note) note.textContent = parts.join('；') + '。';
+      closeTimeline();
+      $('cvExportModal').classList.remove('hidden');
+      save();
+      toast('成片已导出：' + d.count + ' 段镜头 · ' + secs + ' 秒');
+    } catch (e) {
+      toast('导出成片失败：' + (e.message || '未知错误'), true);
+    } finally {
+      TL.busy = false;
+      if (btn) { btn.disabled = false; btn.textContent = oldTxt || '导出成片'; }
+    }
+  }
+
+  function bindTimelineUI() {
+    const m = $('cvTimelineModal'); if (!m) return;
+    const eb = $('cvExportBtn'); if (eb) eb.addEventListener('click', openTimeline);
+    const tc = $('cvTlClose'); if (tc) tc.addEventListener('click', closeTimeline);
+    m.addEventListener('click', (e) => { if (e.target.closest('[data-tlclose]')) closeTimeline(); });
+
+    const bindSel = (id, ev, fn) => { const el = $(id); if (el) el.addEventListener(ev, fn); };
+    bindSel('cvTlExportBtn', 'click', exportTimeline);
+    bindSel('cvTlRatio', 'change', (e) => { tlEnsure().opts.ratio = e.target.value; save(); });
+    bindSel('cvTlRes', 'change', (e) => { tlEnsure().opts.resolution = e.target.value === '1080p' ? '1080p' : '720p'; save(); });
+    bindSel('cvTlTrans', 'change', (e) => { tlEnsure().opts.transition = e.target.value === 'fade' ? 'fade' : 'cut'; save(); });
+    bindSel('cvTlSubStyle', 'change', (e) => { tlEnsure().opts.subtitle_style = e.target.value; save(); });
+    bindSel('cvTlLabel', 'change', (e) => { tlEnsure().opts.label = !!e.target.checked; save(); });
+    bindSel('cvTlClean', 'change', (e) => { tlEnsure().opts.clean_export = !!e.target.checked; save(); });
+    bindSel('cvTlBgmVol', 'input', (e) => {
+      const n = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+      tlEnsure().opts.bgm_volume = n / 100;
+      const vv = $('cvTlBgmVolVal'); if (vv) vv.textContent = n + '%';
+      tlSaveSoon();
+    });
+    bindSel('cvTlBgm', 'change', (e) => { tlApplyBgm(e.target.value); });
+    bindSel('cvTlBgmFile', 'change', (e) => { tlUploadBgm(e.target.files && e.target.files[0]); });
+    bindSel('cvTlAddClip', 'click', () => openCvLib('clip'));
+    bindSel('cvTlUploadClip', 'click', () => { const f = $('cvTlClipFile'); if (f) f.click(); });
+    bindSel('cvTlClipFile', 'change', (e) => { tlUploadClip(e.target.files && e.target.files[0]); });
+    bindSel('cvTlSubAdd', 'click', tlAddSub);
+    bindSel('cvTlSubRegen', 'click', tlRegenSubs);
+
+    const clipsBox = $('cvTlClips');
+    if (clipsBox) {
+      clipsBox.addEventListener('click', (e) => {
+        const card = e.target.closest('[data-clip]'); if (!card) return;
+        const t = tlEnsure();
+        const i = t.clips.findIndex((x) => x.id === card.dataset.clip);
+        if (i < 0) return;
+        const c = t.clips[i];
+        const mv = e.target.closest('[data-tlmove]');
+        if (mv) {
+          const dir = Number(mv.dataset.tlmove) || 0;
+          const j = i + dir;
+          if (j < 0 || j >= t.clips.length) return;
+          const tmp = t.clips[i]; t.clips[i] = t.clips[j]; t.clips[j] = tmp;
+          renderTlClips(); save();
+          toast('已调整镜头顺序：字幕时间轴不变，可点「按旁白重新生成」重排');
+          return;
+        }
+        if (e.target.closest('[data-tlrep]')) {
+          openCvLib('replace', { id: c.id }, 'video');
+          return;
+        }
+        if (e.target.closest('[data-tldel]')) {
+          t.clips.splice(i, 1); t.inited = true;
+          renderTlClips(); save();
+          toast('已从时间线移除这段镜头（画布节点仍在）');
+        }
+      });
+      clipsBox.addEventListener('input', (e) => {
+        const card = e.target.closest('[data-clip]'); if (!card) return;
+        const c = tlEnsure().clips.find((x) => x.id === card.dataset.clip); if (!c) return;
+        if (e.target.matches('[data-tlstart], [data-tlend]')) tlLooseTrim(card, c);
+        else if (e.target.matches('[data-tlnarr]')) { c.narration = e.target.value; tlSaveSoon(); }
+      });
+      clipsBox.addEventListener('change', (e) => {
+        const card = e.target.closest('[data-clip]'); if (!card) return;
+        const c = tlEnsure().clips.find((x) => x.id === card.dataset.clip); if (!c) return;
+        if (e.target.matches('[data-tlstart], [data-tlend]')) tlClampTrim(card, c);
+        else if (e.target.matches('[data-tlaudio]')) tlApplyAudio(c.id, e.target.value);
+        else if (e.target.matches('[data-tlnarr]')) { c.narration = e.target.value; save(); }
+      });
+      // 视频真实时长回填：素材元数据加载后修正 dur / 终点上限
+      clipsBox.addEventListener('loadedmetadata', (e) => {
+        const v = e.target;
+        if (!v || !v.matches || !v.matches('[data-tlvid]')) return;
+        const card = v.closest('[data-clip]'); if (!card) return;
+        const c = tlEnsure().clips.find((x) => x.id === card.dataset.clip); if (!c) return;
+        const vd = Number(v.duration);
+        if (!isFinite(vd) || vd <= 0.1) return;
+        if (c.dur > 0 && Math.abs(vd - c.dur) <= 0.25) return;
+        const wasFull = !(c.end > 0) || c.end >= (c.dur || vd) - 0.05;
+        c.dur = tlRound(vd);
+        c.end = wasFull ? c.dur : Math.min(c.end, c.dur);
+        c.start = Math.min(c.start, Math.max(0, c.dur - 0.15));
+        if (c.end < c.start + 0.15) c.end = Math.min(c.dur, tlRound(c.start + 0.15));
+        const endIn = card.querySelector('[data-tlend]');
+        if (endIn) { endIn.max = c.dur.toFixed(2); endIn.value = c.end.toFixed(1); }
+        tlWriteTrim(card, c); tlUpdateSpan(card, c);
+        tlSaveSoon();
+      }, true);
+      // 悬停静音预览运镜
+      clipsBox.addEventListener('mouseover', (e) => {
+        const card = e.target.closest && e.target.closest('[data-clip]');
+        if (!card || (e.relatedTarget && card.contains(e.relatedTarget))) return;
+        const v = card.querySelector('[data-tlvid]');
+        if (v) { try { v.play().catch(() => {}); } catch (_) {} }
+      });
+      clipsBox.addEventListener('mouseout', (e) => {
+        const card = e.target.closest && e.target.closest('[data-clip]');
+        if (!card || (e.relatedTarget && card.contains(e.relatedTarget))) return;
+        const v = card.querySelector('[data-tlvid]');
+        if (v) { try { v.pause(); } catch (_) {} }
+      });
+    }
+
+    const subsBox = $('cvTlSubs');
+    if (subsBox) {
+      subsBox.addEventListener('input', (e) => {
+        const row = e.target.closest('[data-sub]'); if (!row) return;
+        const t = tlEnsure();
+        const s = t.subs[Number(row.dataset.sub)]; if (!s) return;
+        const k = e.target.dataset.sb;
+        if (k === 'start' || k === 'end') s[k] = Math.max(0, Number(e.target.value) || 0);
+        else if (k === 'text') s.text = e.target.value;
+        tlSaveSoon();
+      });
+      subsBox.addEventListener('change', (e) => {
+        const row = e.target.closest('[data-sub]'); if (!row) return;
+        const t = tlEnsure();
+        const s = t.subs[Number(row.dataset.sub)]; if (!s) return;
+        if (e.target.dataset.sb === 'end' && Number(e.target.value) <= Number(s.start)) {
+          s.end = tlRound(Number(s.start) + 0.2);
+          e.target.value = s.end.toFixed(1);
+          toast('字幕结束时间要晚于开始时间，已自动调整');
+        }
+        save();
+      });
+      subsBox.addEventListener('click', (e) => {
+        const del = e.target.closest('[data-sbdel]'); if (!del) return;
+        const row = del.closest('[data-sub]'); if (!row) return;
+        const t = tlEnsure();
+        t.subs.splice(Number(row.dataset.sub), 1);
+        renderTlSubs(); save();
+      });
+    }
+
+    const ec = $('cvExportClose'); if (ec) ec.addEventListener('click', closeExportModal);
+    const em = $('cvExportModal');
+    if (em && !em.dataset.bound) {
+      em.dataset.bound = '1';
+      em.addEventListener('click', (e) => { if (e.target.closest('[data-eclose]')) closeExportModal(); });
+    }
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      const tm = $('cvTimelineModal'), em2 = $('cvExportModal');
+      if (em2 && !em2.classList.contains('hidden')) { e.preventDefault(); closeExportModal(); return; }
+      if (tm && !tm.classList.contains('hidden')) { e.preventDefault(); closeTimeline(); }
+    });
+  }
+
+  function closeExportModal() {
+    const em = $('cvExportModal'); if (!em) return;
+    em.classList.add('hidden');
+    const v = $('cvExportVideo'); if (v) { try { v.pause(); } catch (_) {} }
   }
 
   function renderAll() {
@@ -1278,6 +2040,7 @@
     bindToolbar();
     bindLibUI();
     bindCloudUI();
+    bindTimelineUI();
     panZoom();
     await loadConfig();
     try { $('cvKey').value = localStorage.getItem(KEY_STORE) || ''; } catch (_) { /* 无痕 */ }

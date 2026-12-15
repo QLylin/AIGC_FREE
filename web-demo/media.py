@@ -245,8 +245,10 @@ class Clip:
     audio: Path | None = None
     narration: str = ""
     duration: float = 5.0        # 成片里这一段占多长（补过后的目标时长）
-    source_duration: float = 0.0  # 原始视频长度
+    source_duration: float = 0.0  # 原始视频长度（裁剪后可用长度）
     index: int = 0
+    trim_start: float = 0.0      # 从原片第几秒开始取（时间线精剪）
+    trim_end: float = 0.0        # 取到原片第几秒（0 = 到结尾）
     width: int = 0
     height: int = 0
     fps: float = 0.0
@@ -269,6 +271,7 @@ class ComposeOptions:
     crf: int = 16
     preset: str = "medium"
     clean_export: bool = False    # 另出一份不烧字幕/标识的流拷贝无损版
+    subtitle_items: list | None = None  # 自定义字幕时间轴 [(start, end, text)]，None 时按旁白自动生成
 
 
 def _target_size(ratio: str, resolution: str) -> tuple[int, int]:
@@ -287,12 +290,24 @@ def compose(clips: list[Clip], opts: ComposeOptions, workdir: Path, font: Path) 
     tw, th = _target_size(opts.ratio, opts.resolution)
 
     # 1) 探规格与真实时长：音频/字幕偏移必须按「片子实际多长」算，否则旁白会一幕幕往前漂
+    had_trim = False
     for c in clips:
         info = probe(c.video)
         c.source_duration = info["duration"] or c.duration
         c.width, c.height, c.fps, c.vcodec = info["width"], info["height"], info["fps"], info["vcodec"]
         if c.source_duration <= 0:
             raise MediaError("COMPOSING", f"第 {c.index} 幕视频无法解析")
+        # 时间线裁剪：从 trim_start 开始取，到 trim_end 结束（0=到结尾），可用长度相应减少
+        orig_dur = c.source_duration
+        ts = max(0.0, min(float(c.trim_start or 0.0), max(0.0, orig_dur - 0.15)))
+        if c.trim_end and c.trim_end > 0:
+            te = max(ts + 0.15, min(float(c.trim_end), orig_dur))
+        else:
+            te = orig_dur
+        c.trim_start = round(ts, 3) if ts > 0.001 else 0.0
+        c.source_duration = round(max(0.15, te - ts), 3)
+        if ts > 0.001 or te < orig_dur - 0.05:
+            had_trim = True
 
     # 2) 每一幕在成片里占多长
     for c in clips:
@@ -314,8 +329,9 @@ def compose(clips: list[Clip], opts: ComposeOptions, workdir: Path, font: Path) 
     codec_ok = all(c.vcodec in ("h264", "avc1", "") for c in clips)
     fits = uniform and all((c.width, c.height) == (tw, th) for c in clips)
     padded = any(abs(c.duration - c.source_duration) > 0.05 for c in clips)
+    trimmed = had_trim
     must_encode = (opts.subtitle != "none" or opts.label or opts.transition == "fade"
-                   or padded or not codec_ok or not uniform)
+                   or padded or trimmed or not codec_ok or not uniform)
     copy_mode = not must_encode and fits
     # 记下「为什么要编码」，成片说明里直接告诉用户，别把画幅对齐说成烧字幕
     reasons: list[str] = []
@@ -327,6 +343,8 @@ def compose(clips: list[Clip], opts: ComposeOptions, workdir: Path, font: Path) 
         reasons.append("淡入淡出")
     if padded:
         reasons.append("补足时长")
+    if trimmed:
+        reasons.append("裁剪镜头")
     if not uniform:
         reasons.append("统一规格")
     elif not fits:
@@ -337,9 +355,21 @@ def compose(clips: list[Clip], opts: ComposeOptions, workdir: Path, font: Path) 
                 "copy" if copy_mode else "encode", uniform, tw, th, must_encode, padded,
                 "/".join(reasons) or "-")
 
-    # 4) 字幕与字体
-    timeline = [(offsets[i], offsets[i] + clips[i].duration, clips[i].narration)
-                for i in range(len(clips))]
+    # 4) 字幕与字体：时间线面板给了自定义字幕行就用它，否则按每幕旁白自动生成
+    if opts.subtitle_items is not None:
+        timeline = []
+        for it in opts.subtitle_items:
+            try:
+                s0, e0, t0 = float(it[0]), float(it[1]), str(it[2] if len(it) > 2 else "")
+            except Exception:  # noqa: BLE001
+                continue
+            s0 = max(0.0, s0)
+            e0 = min(total, e0)
+            if t0.strip() and e0 - s0 >= 0.15:
+                timeline.append((s0, max(s0 + 0.4, e0), t0.strip()))
+    else:
+        timeline = [(offsets[i], offsets[i] + clips[i].duration, clips[i].narration)
+                    for i in range(len(clips))]
     srt = write_srt(timeline, workdir / "subs.srt")
     fontdir = workdir / "fonts"
     fontdir.mkdir(parents=True, exist_ok=True)
@@ -385,7 +415,7 @@ def compose(clips: list[Clip], opts: ComposeOptions, workdir: Path, font: Path) 
                 f"scale={tw}:{th}:force_original_aspect_ratio=increase",
                 f"crop={tw}:{th}",
                 "setsar=1",
-                f"trim=0:{c.duration:.3f}",
+                f"trim=start={c.trim_start:.3f}:duration={c.duration:.3f}",
                 "setpts=PTS-STARTPTS",
             ]
             if pad > 0.02:
@@ -505,32 +535,75 @@ def compose(clips: list[Clip], opts: ComposeOptions, workdir: Path, font: Path) 
         "padded": padded,
     }
 
-    # 8) 无损版：不烧字幕与标识，纯流拷贝，给二次剪辑用
-    if opts.clean_export and not copy_mode:
-        cc = [FFMPEG, "-nostdin", "-y", "-hide_banner", "-f", "concat", "-safe", "0", "-i", str(concat_txt)]
-        cpos, cidx = 1, []
-        for c in clips:
-            if c.audio and c.audio.is_file():
-                cc += ["-i", str(c.audio)]
-                cidx.append((cpos, offsets[clips.index(c)], duration_of(c.audio, c.duration)))
+    # 8) 无损版：不烧字幕 / 标识 / 转场，保留旁白与 BGM，给二次剪辑用
+    #    规格一致、没裁剪/补帧时可纯流拷贝画面（只重编码音轨）；裁剪过或补过时长的必须重编码，否则时长对不上
+    if opts.clean_export:
+        clean_copy = uniform and fits and codec_ok and not trimmed and not padded
+        if clean_copy:
+            clean_out = workdir / "final-clean.mp4"
+            cc = [FFMPEG, "-nostdin", "-y", "-hide_banner", "-f", "concat", "-safe", "0", "-i", str(concat_txt)]
+            cpos, cidx = 1, []
+            for i, c in enumerate(clips):
+                if c.audio and c.audio.is_file():
+                    cc += ["-i", str(c.audio)]
+                    cidx.append((cpos, offsets[i], duration_of(c.audio, c.duration)))
+                    cpos += 1
+            cbgm = None
+            if opts.bgm is not None and Path(opts.bgm).is_file():
+                cc += ["-stream_loop", "-1", "-i", str(Path(opts.bgm))]
+                cbgm = cpos
                 cpos += 1
-        cf, cl = [], []
-        for n, (ain, start, dur) in enumerate(cidx):
-            ms = int(round(start * 1000))
-            cf.append(f"[{ain}:a]atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,aresample=48000,adelay={ms}|{ms}[a{n}]")
-            cl.append(f"[a{n}]")
-        if cl:
-            cf.append(f"{''.join(cl)}amix=inputs={len(cl)}:normalize=0,alimiter=limit=0.95[aout]")
-        cc += ["-c:v", "copy"]
-        if cf:
-            cc += ["-filter_complex", ";".join(cf), "-map", "0:v:0", "-map", "[aout]",
-                   "-c:a", "aac", "-b:a", "192k"]
+            cf, cl = [], []
+            for n, (ain, start, dur) in enumerate(cidx):
+                ms = int(round(start * 1000))
+                cf.append(f"[{ain}:a]atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,aresample=48000,adelay={ms}|{ms}[ca{n}]")
+                cl.append(f"[ca{n}]")
+            cvoice = None
+            if cl:
+                tail = ",asplit=2[cvoice][cvsc]" if cbgm is not None else "[cvoice]"
+                cf.append(f"{''.join(cl)}amix=inputs={len(cl)}:normalize=0,alimiter=limit=0.95{tail}")
+                cvoice = "[cvoice]"
+            camap = None
+            if cbgm is not None:
+                vol = max(0.0, min(1.0, float(opts.bgm_volume)))
+                cf.append(f"[{cbgm}:a]aresample=48000,atrim=0:{total:.3f},asetpts=PTS-STARTPTS,"
+                          f"volume={vol:.3f}[cbg0]")
+                if cvoice:
+                    cf.append("[cbg0][cvsc]sidechaincompress=threshold=0.035:ratio=8:attack=8:release=320[cbg]")
+                    cf.append("[cvoice][cbg]amix=inputs=2:normalize=0,alimiter=limit=0.95[caout]")
+                else:
+                    cf.append("[cbg0]alimiter=limit=0.95[caout]")
+                camap = "[caout]"
+            elif cvoice:
+                camap = cvoice
+            cc += ["-c:v", "copy"]
+            if cf:
+                cc += ["-filter_complex", ";".join(cf), "-map", "0:v:0"]
+                if camap:
+                    cc += ["-map", camap, "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+            else:
+                cc += ["-map", "0:v:0", "-an"]
+            cc += ["-t", f"{total:.3f}", "-movflags", "+faststart",
+                   "-metadata", "comment=AIGC/1; provider=AIGC_FREE; label=AI generated",
+                   "-metadata", "description=AI生成合成内容", str(clean_out)]
+            rc = _run(cc, timeout=900)
+            if rc.returncode == 0 and clean_out.is_file():
+                result["clean"] = str(clean_out)
+            else:
+                tail = " | ".join([ln for ln in (rc.stderr or "").strip().splitlines() if ln.strip()][-3:])
+                logger.warning("无损版流拷贝失败，已跳过：%s", tail)
         else:
-            cc += ["-an"]
-        clean_out = workdir / "final-clean.mp4"
-        cc += ["-t", f"{total:.3f}", "-movflags", "+faststart", str(clean_out)]
-        rc = _run(cc, timeout=900)
-        if rc.returncode == 0 and clean_out.is_file():
-            result["clean"] = str(clean_out)
+            from dataclasses import replace as _dc_replace
+            clean_opts = _dc_replace(opts, subtitle="none", label=False, transition="cut",
+                                     clean_export=False, subtitle_items=None)
+            try:
+                r2 = compose(clips, clean_opts, workdir / "clean", font)
+                src_clean = Path(r2["path"])
+                if src_clean.is_file():
+                    dst_clean = workdir / "final-clean.mp4"
+                    shutil.copyfile(src_clean, dst_clean)
+                    result["clean"] = str(dst_clean)
+            except Exception:  # noqa: BLE001
+                logger.warning("无损版补出失败，已跳过", exc_info=True)
 
     return result
