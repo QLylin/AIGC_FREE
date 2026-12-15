@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>智绘工坊 · AI 视频创作台</title>
 <script async src="https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-analytics@latest/lib/analytics.global.js"></script>
-<link rel="stylesheet" href="./styles.css?v=20261221a" />
+<link rel="stylesheet" href="./styles.css?v=20261222a" />
 </head>
 <body class="auth-locked">
 <div class="auth-gate" id="authGate">
@@ -202,6 +202,16 @@
         <label class="field"><span>配音音色</span>
           <select id="voiceSelect"></select>
         </label>
+        <label class="field"><span>旁白语速（统一）</span>
+          <select id="voiceSpeed">
+            <option value="0.7">0.70× 很慢</option>
+            <option value="0.85">0.85× 偏慢</option>
+            <option value="1" selected>1.00× 标准</option>
+            <option value="1.15">1.15× 偏快</option>
+            <option value="1.3">1.30× 很快</option>
+            <option value="1.5">1.50× 极快</option>
+          </select>
+        </label>
         <div class="field cast-field">
           <span>角色配音（可选，多角色对白按角色分音色）<button class="mini" id="castAdd" type="button" title="最多 4 个角色">＋ 添加角色</button></span>
           <div class="cast-rows" id="castRows"></div>
@@ -211,6 +221,34 @@
         <p class="pnote">参数会写进策划提示词；分镜提示词生成后还能逐幕手动改。生视频厂商有硬限制：清晰度只支持 480p/768p、单段 4~15 秒，选 720p/1080p 会按 768p 请求，短于 4 秒的镜头会补到 4 秒。</p>
       </section>
 
+      <section class="pblock" id="roleBlock">
+        <div class="pblock-head"><span>角色库（形象 · 音色 · 语速）</span><span class="pill" id="roleCount">0 个</span></div>
+        <div class="field-grid">
+          <label class="field"><span>角色名</span>
+            <input id="roleName" type="text" maxlength="16" placeholder="如：小美 / 旁白阿姨" autocomplete="off" />
+          </label>
+          <label class="field"><span>音色</span>
+            <select id="roleVoice"></select>
+          </label>
+        </div>
+        <div class="field-grid">
+          <label class="field"><span>语速 <b id="roleSpeedVal" class="value">1.00×</b></span>
+            <input type="range" id="roleSpeed" min="0.7" max="1.5" step="0.05" value="1" />
+          </label>
+          <label class="field"><span>形象参考图（可选，来自资产库）</span>
+            <select id="roleRefAsset"><option value="">不设形象参考图</option></select>
+          </label>
+        </div>
+        <label class="field"><span>形象描述（可选，套用时追加到画面提示词）</span>
+          <input id="roleDesc" type="text" maxlength="200" placeholder="如：银发少女，蓝色夹克，雨夜霓虹街头" autocomplete="off" />
+        </label>
+        <div class="key-row" style="margin-top:6px">
+          <button class="btn primary" id="roleSaveBtn" type="button">保存当前为角色卡</button>
+          <button class="mini" id="roleReloadBtn" type="button" title="刷新角色库与可选形象素材">刷新</button>
+        </div>
+        <div class="role-lib" id="rolesBox"><p class="pnote">还没有角色卡：填好名称、音色、语速后保存，写旁白时可一键套用。</p></div>
+      </section>
+
       <section class="pblock">
         <div class="pblock-head"><span>成片设置</span></div>
         <div class="field"><span>字幕位置</span><div class="chips" id="subtitleChips"></div></div>
@@ -218,6 +256,8 @@
         <div class="field"><span>字幕字号 <b id="subSizeVal" class="value">1.0×</b></span>
           <input type="range" id="subSize" min="0.7" max="1.6" step="0.1" value="1" />
         </div>
+        <label class="field checkline"><input type="checkbox" id="subBi" />
+          <span>中英双语字幕（每句自动附英文译文）</span></label>
         <div class="field"><span>转场</span><div class="chips" id="transChips"></div></div>
         <label class="field checkline"><input type="checkbox" id="labelOn" checked />
           <span>烧「AI生成」标识（合规用）</span></label>
@@ -228,6 +268,11 @@
         <div class="field"><span>BGM 音量 <b id="bgmVolumeVal" class="value">22%</b></span>
           <input type="range" id="bgmVolume" min="0" max="100" step="1" value="22" />
         </div>
+        <label class="field checkline"><input type="checkbox" id="duckOn" checked />
+          <span>有旁白时自动压低 BGM（闪避 ducking）</span></label>
+        <div class="field"><span>旁白音量 <b id="voiceVolVal" class="value">100%</b></span>
+          <input type="range" id="voiceVol" min="0" max="200" step="5" value="100" />
+        </div>
         <div class="field-grid">
           <label class="field"><span>背景音乐</span>
             <div class="key-row"><input type="file" id="bgmFile" accept="audio/*" /><span class="fname" id="bgmName"></span></div>
@@ -235,6 +280,32 @@
           <label class="field"><span>参考图（角色/风格一致）</span>
             <input type="file" id="refFile" accept="image/*" />
           </label>
+        </div>
+        <div class="field"><span>内置 BGM 素材库（免版权，本地合成）</span>
+          <div class="key-row">
+            <select id="bgmPresetSel"></select>
+            <button class="mini" id="bgmPresetTry" type="button">试听</button>
+            <button class="mini go" id="bgmPresetApply" type="button">设为 BGM</button>
+          </div>
+          <audio id="bgmPresetAudio" controls preload="none" class="lib-audio"></audio>
+        </div>
+        <div class="field"><span>音效素材库 · <span id="sfxDesc" class="pnote-inline">内置音效</span></span>
+          <div class="chips" id="sfxChips"></div>
+          <div class="key-row" style="margin-top:4px">
+            <button class="mini" id="sfxSaveBtn" type="button">存入资产库</button>
+            <audio id="sfxAudio" controls preload="none" class="lib-audio"></audio>
+          </div>
+        </div>
+        <div class="field"><span>多语言版本（同一文案生成译文/替换旁白）</span>
+          <div class="key-row">
+            <select id="langTarget">
+              <option value="en">英文 English</option>
+              <option value="ja">日文 日本語</option>
+              <option value="zh">中文（回译）</option>
+            </select>
+            <button class="mini" id="langGenBtn" type="button">翻译当前旁白</button>
+          </div>
+          <div id="langResult" class="lang-result"></div>
         </div>
         <p class="pnote">字幕与 AI 标识必须改变画面，会整体编码一次（crf 16，近透明）；两者都关时走流拷贝，画面零加工。</p>
       </section>
@@ -267,6 +338,19 @@
         <div class="tip">成片保留 <b>3 小时</b>，请及时下载；过期后可在「我的作品」查看状态。</div>
       </section>
 
+      <section class="pblock" id="sbBlock">
+        <div class="pblock-head"><span>分镜 AI 助手</span><span class="pill" id="sbPill">内置模板</span></div>
+        <div class="key-row">
+          <input id="sbTopic" type="text" maxlength="300" placeholder="输入主题，如：雨夜霓虹街道的赛博猫" autocomplete="off" />
+          <button class="btn primary" id="sbGenBtn" type="button">生成分镜</button>
+        </div>
+        <div class="field-grid" style="margin-top:8px">
+          <label class="field"><span>幕数</span><select id="sbScenes"></select></label>
+          <label class="field"><span>风格</span><select id="sbStyle"></select></label>
+        </div>
+        <div id="sbResult" class="sb-result"></div>
+      </section>
+
       <section class="pblock">
         <div class="pblock-head"><span>我的作品</span><button class="mini" id="galleryRefresh">刷新</button></div>
         <div class="gallery" id="galleryList"><span class="empty">加载中…</span></div>
@@ -294,6 +378,13 @@
         <button class="icon-btn" id="assetClose" title="关闭">×</button>
       </div>
     </header>
+    <div class="asset-bulk" id="assetBulk">
+      <span id="assetUsage">已用 0.0 MB</span>
+      <div class="asset-bulk-ops">
+        <button class="btn ghost" id="assetSelAll" type="button">全选本页</button>
+        <button class="btn ghost danger" id="assetBatchDel" type="button" disabled>批量删除</button>
+      </div>
+    </div>
     <div class="asset-filters asset-media" id="assetMedia"></div>
     <div class="asset-filters" id="assetFilters"></div>
     <div class="asset-grid" id="assetGrid"><div class="asset-empty">加载中…</div></div>
@@ -303,6 +394,6 @@
 <div class="toast hidden" id="toast"></div>
 <script src="./vendor/workbuddy-cloud-sdk.js?v=20261218e"></script>
 <script src="./cloud.js?v=20261218e"></script>
-<script src="./app.js?v=20261221a"></script>
+<script src="./app.js?v=20261222a"></script>
 </body>
 </html>

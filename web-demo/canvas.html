@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>画布工作流 · 智绘工坊</title>
-<link rel="stylesheet" href="./canvas.css?v=20261221g" />
+<link rel="stylesheet" href="./canvas.css?v=20261222a" />
 </head>
 <body>
 <header class="cv-top">
@@ -26,8 +26,11 @@
     <span class="cv-sep"></span>
     <button class="cv-btn" id="cvBoardBtn" title="云端画布：换设备/换浏览器也能继续做">我的画布</button>
     <button class="cv-btn cv-btn-main" id="cvExportBtn" title="时间线精剪：裁剪、排序、替换镜头，加配音/BGM/字幕后导出成片">时间线导出</button>
+    <button class="cv-btn" id="cvHistoryBtn" title="云端保存自动留存最近几版，可一键恢复">历史版本</button>
+    <button class="cv-btn" id="cvShareBtn" title="生成只读分享链接：别人免登录可看，不能修改">分享</button>
     <button class="cv-btn" id="cvClear" title="清空画布">清空</button>
     <button class="cv-btn cv-retry hidden" id="cvRetry" title="只重跑上次运行失败的节点，已成功的节点不动">重试失败</button>
+    <button class="cv-btn cv-stop hidden" id="cvStop" title="停止当前运行：已完成节点保留，未完成的会取消">■ 停止运行</button>
     <button class="cv-run" id="cvRun"><span>▶</span> 运行工作流</button>
   </div>
 </header>
@@ -93,6 +96,7 @@
         <button class="cv-btn" id="cvBoardPng" title="把当前画布（节点/连线/已生成的画面）渲染成一张 PNG 预览图，可下载分享">导出图片</button>
         <button class="cv-btn" id="cvBoardExport" title="把当前画布（节点/连线/参数/时间线）导出为 JSON 工程文件">导出工程</button>
         <label class="cv-btn" title="从工程 JSON 恢复画布（替换当前画布，可撤销）">导入工程<input type="file" id="cvBoardImportFile" accept=".json,application/json" hidden /></label>
+        <label class="cv-btn" title="把工程 JSON 的节点与连线追加合并到当前画布（保留当前内容，可撤销）">追加导入工程<input type="file" id="cvBoardImportMergeFile" accept=".json,application/json" hidden /></label>
         <button class="cv-btn" id="cvBoardClose" title="关闭">关闭</button>
       </div>
     </header>
@@ -124,6 +128,8 @@
           <label class="tl-field"><span>清晰度</span><select id="cvTlRes"><option value="720p">720p</option><option value="1080p">1080p</option></select></label>
           <label class="tl-field"><span>转场</span><select id="cvTlTrans"><option value="cut">硬切</option><option value="fade">淡入淡出</option></select></label>
           <label class="tl-field"><span>字幕样式</span><select id="cvTlSubStyle"></select></label>
+          <label class="tl-field"><span>字幕位置</span><select id="cvTlSubPos"><option value="bottom">底部</option><option value="middle">居中</option><option value="top">顶部</option></select></label>
+          <label class="tl-check"><input type="checkbox" id="cvTlSubBi" /><span>中英双语字幕（每句自动附英文）</span></label>
           <label class="tl-check"><input type="checkbox" id="cvTlLabel" checked /><span>烧录「AI生成」标识</span></label>
           <div class="tl-field"><span>背景音乐 BGM</span>
             <div class="tl-bgm-row">
@@ -133,6 +139,10 @@
           </div>
           <label class="tl-field"><span>BGM 音量 <b id="cvTlBgmVolVal">22%</b></span>
             <input type="range" id="cvTlBgmVol" min="0" max="100" value="22" />
+          </label>
+          <label class="tl-check"><input type="checkbox" id="cvTlDuck" checked /><span>有旁白时自动压低 BGM（闪避）</span></label>
+          <label class="tl-field"><span>旁白音量 <b id="cvTlVoiceVolVal">100%</b></span>
+            <input type="range" id="cvTlVoiceVol" min="0" max="200" value="100" />
           </label>
           <label class="tl-check"><input type="checkbox" id="cvTlClean" /><span>另出无损版（不烧字幕 / 标识）</span></label>
         </div>
@@ -153,6 +163,7 @@
     <header class="cv-lib-head">
       <div class="cv-lib-title"><b>成片已导出</b><span id="cvExportMeta">时间线精剪完成</span></div>
       <div class="cv-lib-tools">
+        <button class="cv-btn" id="cvExportShare" title="生成只读分享链接：别人免登录可看不可改">生成只读链接</button>
         <a class="cv-btn cv-dl" id="cvExportDl" href="#" download="canvas-final.mp4">下载成片 ↓</a>
         <a class="cv-btn cv-dl hidden" id="cvExportSrt" href="#" download="canvas-subs.srt">字幕 SRT ↓</a>
         <a class="cv-btn cv-dl hidden" id="cvExportClean" href="#" download="canvas-final-clean.mp4">无损版 ↓</a>
@@ -175,6 +186,16 @@
       <input id="cvTplName" type="text" maxlength="24" placeholder="给当前画布起个模板名，例如：雨夜悬疑三镜" autocomplete="off" />
       <button class="cv-btn cv-btn-main" id="cvTplSaveBtn" title="保存节点结构、参数与连线；产物不保存，套用后重新生成">保存当前画布为模板</button>
       <span class="cv-tpl-savehint">只存节点 / 参数 / 连线，不存生成产物；保存在当前账号云端</span>
+    </div>
+    <div class="cv-tpl-filter">
+      <input id="cvTplSearch" type="search" placeholder="搜索模板：名称 / 说明 / 流程…" autocomplete="off" />
+      <div class="cv-tpl-cats" id="cvTplCats">
+        <button class="cv-tpl-cat on" data-tplcat="all" type="button">全部</button>
+        <button class="cv-tpl-cat" data-tplcat="video" type="button">视频</button>
+        <button class="cv-tpl-cat" data-tplcat="image" type="button">图像</button>
+        <button class="cv-tpl-cat" data-tplcat="story" type="button">故事多镜</button>
+        <button class="cv-tpl-cat" data-tplcat="voice" type="button">配音</button>
+      </div>
     </div>
     <div class="cv-tpl-grid" id="cvTplGrid"></div>
     <div class="cv-tpl-mine hidden" id="cvTplMineWrap">
@@ -200,8 +221,37 @@
   </div>
 </div>
 
+<div class="cv-lib hidden" id="cvHistoryModal" role="dialog" aria-modal="true" aria-label="历史版本">
+  <div class="cv-lib-mask" data-histclose="1"></div>
+  <div class="cv-lib-sheet cv-hist-sheet">
+    <header class="cv-lib-head">
+      <div class="cv-lib-title"><b>历史版本</b><span>云端保存时自动留存最近几版，可一键恢复（恢复前当前版本也会留快照）</span></div>
+      <div class="cv-lib-tools"><button class="cv-btn" id="cvHistoryClose" title="关闭">关闭</button></div>
+    </header>
+    <div class="cv-hist-list" id="cvHistoryList"><div class="cv-lib-empty">加载中…</div></div>
+  </div>
+</div>
+
+<div class="cv-lib hidden" id="cvShareModal" role="dialog" aria-modal="true" aria-label="只读分享">
+  <div class="cv-lib-mask" data-shclose="1"></div>
+  <div class="cv-lib-sheet cv-share-sheet">
+    <header class="cv-lib-head">
+      <div class="cv-lib-title"><b>只读分享</b><span>生成只读链接：别人免登录可看，但不能修改内容</span></div>
+      <div class="cv-lib-tools"><button class="cv-btn" id="cvShareClose" title="关闭">关闭</button></div>
+    </header>
+    <div class="cv-share-new">
+      <input id="cvShareUrl" type="text" readonly placeholder="生成中…" />
+      <button class="cv-btn cv-btn-main" id="cvShareCopy">复制链接</button>
+      <a class="cv-btn" id="cvShareOpen" href="#" target="_blank" rel="noopener">打开只读页</a>
+    </div>
+    <div class="cv-share-note" id="cvShareNote"></div>
+    <div class="cv-tl-sec-head" style="padding:0 18px"><b>我的分享</b><span>可复制或删除</span></div>
+    <div class="cv-hist-list" id="cvShareList"><div class="cv-lib-empty">加载中…</div></div>
+  </div>
+</div>
+
 <div class="cv-toast" id="cvToast"></div>
 
-<script src="./canvas.js?v=20261221e"></script>
+<script src="./canvas.js?v=20261222a"></script>
 </body>
 </html>

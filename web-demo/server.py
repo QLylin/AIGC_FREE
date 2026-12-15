@@ -29,6 +29,7 @@ import logging
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import threading
 import time
@@ -68,7 +69,8 @@ RATIOS = ["16:9", "9:16", "1:1", "4:3", "3:4"]
 RESOLUTIONS = [{"v": "720p", "t": "720p · 更快"}, {"v": "1080p", "t": "1080p · 更清晰"}]
 DURATIONS = [3, 5, 8, 10]
 SUBTITLE_STYLES = [
-    {"v": "bottom", "t": "底部"}, {"v": "middle", "t": "居中"}, {"v": "none", "t": "不烧字幕"},
+    {"v": "bottom", "t": "底部"}, {"v": "middle", "t": "居中"},
+    {"v": "top", "t": "顶部"}, {"v": "none", "t": "不烧字幕"},
 ]
 TRANSITIONS = [{"v": "cut", "t": "硬切"}, {"v": "fade", "t": "淡入淡出"}]
 STYLE_PRESETS = [
@@ -105,7 +107,8 @@ LOCK = asyncio.Lock()
 # 只放内存的话，服务一重启前端就会拿到「任务不存在」；落盘后能明确告知「被重启中断」
 JOBS_FILE = WORK_ROOT / ".jobs.json"
 JOB_KEYS = ("status", "message", "index", "kind", "url", "error", "duration", "part",
-            "parts", "engine", "model", "session_id", "created_at")
+            "parts", "engine", "model", "session_id", "created_at",
+            "canvas_id", "node_id", "file", "candidates", "progress", "owner", "autosave")
 
 
 def _persist_jobs() -> None:
@@ -139,6 +142,10 @@ def _load_jobs() -> None:
 _load_jobs()
 # 厂商排队有限，服务端统一闸门，避免一屏 6 个镜头同时把并发打满
 VIDEO_GATE = asyncio.Semaphore(max(1, int(os.environ.get("CC_VIDEO_SERVER", "2"))))
+# 画布节点任务统一闸门与任务句柄（可取消、可落盘恢复）
+CANVAS_GATE = asyncio.Semaphore(max(1, int(os.environ.get("CC_CANVAS_SERVER", "2"))))
+CANVAS_TASKS: dict[str, asyncio.Task] = {}
+_CANVAS_CANCEL: set[str] = set()
 
 
 def _noop(stage: str, message: str) -> None:
@@ -304,6 +311,9 @@ class ComposeIn(BaseModel):
     bgm_volume: float = 0.22
     crf: int = 16
     clean_export: bool = False
+    duck: bool = True              # 有旁白时自动压低 BGM
+    voice_volume: float = 0.0      # 旁白统一音量倍率（0=不调整）
+    subtitle_bi: bool = False      # 中英双语字幕
 
 
 # ------------------------------------------------------------------ 通用工具
@@ -668,9 +678,11 @@ async def library_list(request: Request, category: str = "", media: str = "",
         out = out[:limit]
     cat_media = {k: ("video" if k in ("video", "extend", "canvas_video", "final")
                      else "audio" if k == "audio" else "image") for k in LIB_CATEGORIES}
+    usage_bytes = sum(int(e.get("bytes") or 0) for e in all_items)
     return {"items": out, "total": total, "all_total": len(all_items), "counts": counts,
             "media_counts": media_counts, "category_media": cat_media,
-            "max": LIB_MAX_PER_OWNER, "categories": LIB_CATEGORIES}
+            "max": LIB_MAX_PER_OWNER, "categories": LIB_CATEGORIES,
+            "usage": {"bytes": usage_bytes, "count": len(all_items), "max": LIB_MAX_PER_OWNER}}
 
 
 @app.get("/api/library/file/{aid}")
@@ -803,6 +815,37 @@ async def library_delete(req: LibIdIn, request: Request):
     return {"ok": True, "id": req.id}
 
 
+class LibBatchIn(BaseModel):
+    ids: list[str] = Field(default_factory=list)
+
+
+@app.post("/api/library/delete-batch")
+async def library_delete_batch(req: LibBatchIn, request: Request):
+    """批量删除：只删当前账号名下的资产，一次最多 100 条。"""
+    owner = _owner_id(request)
+    ids = [str(x) for x in (req.ids or []) if str(x).strip()][:100]
+    if not ids:
+        raise HTTPException(400, "请先勾选要删除的资产")
+    deleted: list[str] = []
+    with _lib_lock:
+        items = _lib_read()
+        keep: list[dict] = []
+        for e in items:
+            if e.get("id") in ids and e.get("owner") == owner:
+                deleted.append(str(e.get("id")))
+                try:
+                    (LIB_DIR / Path(e.get("file", "")).name).unlink(missing_ok=True)
+                except Exception:  # noqa: BLE001
+                    pass
+            else:
+                keep.append(e)
+        if deleted:
+            _lib_write(keep)
+    if not deleted:
+        raise HTTPException(404, "没有可删除的资产（不存在或不属于当前账号）")
+    return {"ok": True, "deleted": deleted, "count": len(deleted)}
+
+
 @app.post("/api/library/favorite")
 async def library_favorite(req: LibIdIn, request: Request):
     owner = _owner_id(request)
@@ -886,6 +929,11 @@ async def config():
         "concurrency": pipeline.CONCURRENCY,
         "limits": {"scenes_max": 8, "topic_max": 300, "duration_max": 10},
         "retention_seconds": RETENTION_SECONDS,
+        "audio_library": {"bgm": AUDIO_BGM_ITEMS, "sfx": AUDIO_SFX_ITEMS},
+        "role_limits": {"max": ROLE_MAX, "name_max": 16},
+        "canvas_lib": {"history_max": CANVAS_HISTORY_MAX, "jobs_max": 80},
+        "features": {"share": True, "roles": True, "storyboard": True, "canvas_jobs": True,
+                     "subtitles_bi": True, "duck": True, "library_sqlite": True},
     }
 
 
@@ -1056,22 +1104,155 @@ def _lib_autosave(request: Request) -> bool:
     return (request.headers.get("x-lib-autosave") or "1").strip() != "0"
 
 
-def _lib_read() -> list[dict]:
-    if not LIB_INDEX.is_file():
-        return []
+# ---------------------------------------------------------------- 资产库存储：SQLite 主库 + index.json 镜像
+# 多请求并发写时 JSON 容易互相覆盖；改用 SQLite（WAL）存元数据，文件仍放同目录，
+# 同时把快照镜像写回 index.json，兼容旧脚本/备份排查。
+LIB_DB = LIB_DIR / "library.db"
+_LIB_COLS = ("id", "owner", "file", "origin", "media", "prompt", "label", "category",
+             "source", "engine", "model", "ratio", "session_id", "scene_index",
+             "created_at", "bytes", "favorite")
+_LIB_DDL = """CREATE TABLE IF NOT EXISTS assets (
+    id TEXT PRIMARY KEY, owner TEXT NOT NULL, file TEXT NOT NULL, origin TEXT DEFAULT '',
+    media TEXT DEFAULT 'image', prompt TEXT DEFAULT '', label TEXT DEFAULT '',
+    category TEXT DEFAULT 'image', source TEXT DEFAULT '', engine TEXT DEFAULT '',
+    model TEXT DEFAULT '', ratio TEXT DEFAULT '', session_id TEXT DEFAULT '',
+    scene_index INTEGER, created_at REAL DEFAULT 0, bytes INTEGER DEFAULT 0,
+    favorite INTEGER DEFAULT 0)"""
+_lib_init_lock = threading.Lock()
+_lib_ready = False
+
+
+def _lib_db() -> sqlite3.Connection:
+    LIB_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(LIB_DB), timeout=20)
+    conn.row_factory = sqlite3.Row
     try:
-        data = json.loads(LIB_INDEX.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
     except Exception:  # noqa: BLE001
-        logger.warning("资产库索引损坏，已按空库处理")
-        return []
+        pass
+    conn.execute(_LIB_DDL)
+    return conn
+
+
+def _lib_row(e: dict) -> dict:
+    row = {k: e.get(k) for k in _LIB_COLS}
+    row["favorite"] = 1 if e.get("favorite") else 0
+    row["id"] = row.get("id") or ("as-" + uuid.uuid4().hex[:12])
+    row["owner"] = row.get("owner") or "local"
+    row["file"] = row.get("file") or ""
+    for k in ("origin", "media", "prompt", "label", "category", "source", "engine", "model",
+              "ratio", "session_id"):
+        row[k] = row.get(k) or ""
+    row["media"] = row["media"] or "image"
+    row["category"] = row["category"] or "image"
+    row["scene_index"] = int(row["scene_index"]) if str(row.get("scene_index") or "").strip().isdigit() else None
+    try:
+        row["created_at"] = float(row.get("created_at") or 0)
+    except (TypeError, ValueError):
+        row["created_at"] = 0.0
+    try:
+        row["bytes"] = int(row.get("bytes") or 0)
+    except (TypeError, ValueError):
+        row["bytes"] = 0
+    return row
+
+
+def _lib_db_insert(conn: sqlite3.Connection, e: dict) -> None:
+    row = _lib_row(e)
+    conn.execute(
+        "INSERT OR REPLACE INTO assets (" + ",".join(_LIB_COLS) + ") VALUES (" +
+        ",".join("?" for _ in _LIB_COLS) + ")", [row.get(k) for k in _LIB_COLS])
+
+
+def _lib_ensure() -> None:
+    """首次使用时建库；已有旧 index.json 时自动迁移进 SQLite。"""
+    global _lib_ready
+    if _lib_ready:
+        return
+    with _lib_init_lock:
+        if _lib_ready:
+            return
+        conn = _lib_db()
+        try:
+            cnt = conn.execute("SELECT COUNT(*) AS c FROM assets").fetchone()["c"]
+            if cnt == 0 and LIB_INDEX.is_file():
+                try:
+                    data = json.loads(LIB_INDEX.read_text(encoding="utf-8"))
+                except Exception:  # noqa: BLE001
+                    data = []
+                with conn:
+                    for e in (data if isinstance(data, list) else []):
+                        if isinstance(e, dict) and e.get("id"):
+                            _lib_db_insert(conn, e)
+            try:
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_assets_owner ON assets(owner, created_at)")
+                conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_assets_origin "
+                             "ON assets(owner, origin) WHERE origin != ''")
+            except Exception:  # noqa: BLE001
+                pass
+        finally:
+            conn.close()
+        _lib_ready = True
+
+
+def _lib_read() -> list[dict]:
+    _lib_ensure()
+    try:
+        conn = _lib_db()
+        try:
+            rows = conn.execute("SELECT * FROM assets ORDER BY created_at ASC").fetchall()
+        finally:
+            conn.close()
+        out: list[dict] = []
+        for r in rows:
+            e = dict(r)
+            e["favorite"] = bool(e.get("favorite"))
+            out.append(e)
+        return out
+    except Exception:  # noqa: BLE001
+        logger.warning("读取资产库 SQLite 失败，尝试读取 index.json 镜像", exc_info=True)
+        if not LIB_INDEX.is_file():
+            return []
+        try:
+            data = json.loads(LIB_INDEX.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except Exception:  # noqa: BLE001
+            logger.warning("资产库索引损坏，已按空库处理")
+            return []
 
 
 def _lib_write(items: list[dict]) -> None:
-    LIB_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = LIB_INDEX.with_name(".index.tmp")
-    tmp.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(LIB_INDEX)
+    """整表写回 SQLite（事务），并同步写 index.json 镜像，保证外部工具/旧脚本仍可读。"""
+    _lib_ensure()
+    rows = [_lib_row(e) for e in items if isinstance(e, dict) and e.get("id")]
+    seen: set[tuple[str, str]] = set()
+    uniq: list[dict] = []
+    for r in rows:
+        key = (r["owner"], r["origin"])
+        if r["origin"] and key in seen:
+            continue
+        if r["origin"]:
+            seen.add(key)
+        uniq.append(r)
+    rows = uniq
+    conn = _lib_db()
+    try:
+        with conn:
+            conn.execute("DELETE FROM assets")
+            conn.executemany(
+                "INSERT INTO assets (" + ",".join(_LIB_COLS) + ") VALUES (" +
+                ",".join("?" for _ in _LIB_COLS) + ")",
+                [[r.get(k) for k in _LIB_COLS] for r in rows])
+    finally:
+        conn.close()
+    try:
+        LIB_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = LIB_INDEX.with_name(".index.tmp")
+        tmp.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(LIB_INDEX)
+    except Exception:  # noqa: BLE001
+        logger.warning("写入 index.json 镜像失败（SQLite 已保存）", exc_info=True)
 
 
 def _lib_public(e: dict) -> dict:
@@ -1687,6 +1868,7 @@ async def compose_session(req: ComposeIn, request: Request):
                 subtitle_style=req.subtitle_style if req.subtitle_style in media.SUBTITLE_THEMES else "classic",
                 label=req.label, transition=req.transition, fit_audio=req.fit_audio,
                 bgm=bgm, bgm_volume=req.bgm_volume, crf=req.crf, clean_export=req.clean_export,
+                duck=req.duck, voice_volume=req.voice_volume, subtitle_bi=req.subtitle_bi,
             ), d, FONT)
     except media.MediaError as exc:
         raise HTTPException(500, str(exc))
@@ -1754,6 +1936,9 @@ class CanvasNodeIn(BaseModel):
     seed: int | None = None
     api_key: str = ""
     unique: bool = False         # 每次生成独立文件名，保留节点历史版本不互相覆盖
+    speed: float = 1.0           # 配音语速（0.5–2.0）
+    candidates: int = 1          # 一次生成多个候选（1–4）
+    background: bool = False     # True = 异步任务，返回 job_id，可轮询/取消/落盘恢复
 
 
 def _canvas_cfg(req: "CanvasNodeIn", key: str) -> PipelineConfig:
@@ -1804,9 +1989,79 @@ def _canvas_state_path(cid: str) -> tuple[Path | None, Path | None]:
     return d, d / "canvas.json"
 
 
+CANVAS_HISTORY_MAX = 6
+
+
+def _canvas_hist_dir(d: Path) -> Path:
+    hd = d / "history"
+    hd.mkdir(parents=True, exist_ok=True)
+    return hd
+
+
+def _canvas_content_key(state: dict) -> str:
+    part = {"title": state.get("title"), "nodes": state.get("nodes") or [],
+            "edges": state.get("edges") or [], "timeline": state.get("timeline") or {}}
+    return json.dumps(part, ensure_ascii=False, sort_keys=True)
+
+
+def _canvas_norm_nodes(nodes):
+    """和前端 normNodes 对齐：把只有 out 的节点补成 vers=[out]，避免恢复后又被当成改动画布留下重复快照。"""
+    out = []
+    for n in nodes or []:
+        if not isinstance(n, dict):
+            continue
+        n = dict(n)
+        vers = n.get("vers")
+        if isinstance(vers, list) and vers:
+            vidx = n.get("vidx")
+            if not isinstance(vidx, int) or isinstance(vidx, bool) or vidx < 0 or vidx >= len(vers):
+                vidx = 0
+            n["vidx"] = vidx
+            n["out"] = vers[vidx]
+        elif n.get("out"):
+            n["vers"] = [n["out"]]
+            n["vidx"] = 0
+        else:
+            n["vers"] = []
+            n["vidx"] = 0
+        out.append(n)
+    return out
+
+
+def _canvas_keep_history(d: Path, prev_raw: str) -> None:
+    """保存前把上一版画布快照到 history/（同样内容不重复留，最多保留最近 N 版）。"""
+    if not prev_raw:
+        return
+    try:
+        prev = json.loads(prev_raw)
+    except Exception:  # noqa: BLE001
+        return
+    if not isinstance(prev, dict) or not isinstance(prev.get("nodes"), list):
+        return
+    key = _canvas_content_key(prev)
+    hd = _canvas_hist_dir(d)
+    snaps = sorted(hd.glob("h-*.json"))
+    if snaps:
+        try:
+            last = json.loads(snaps[-1].read_text(encoding="utf-8"))
+            if _canvas_content_key(last.get("state") or {}) == key:
+                return
+        except Exception:  # noqa: BLE001
+            pass
+    now = time.time()
+    fname = f"h-{int(now * 1000)}-{uuid.uuid4().hex[:6]}.json"
+    snap = {"saved_at": now, "state": dict(prev, updated_at=prev.get("updated_at") or now)}
+    try:
+        (hd / fname).write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
+        for old in sorted(hd.glob("h-*.json"))[:-CANVAS_HISTORY_MAX]:
+            old.unlink(missing_ok=True)
+    except Exception:  # noqa: BLE001
+        logger.warning("画布历史版本快照失败", exc_info=True)
+
+
 @app.post("/api/canvas/save")
 async def canvas_save(req: CanvasSaveIn, request: Request):
-    """保存画布（节点/连线/标题/视口）到服务端，按账号归属隔离。"""
+    """保存画布（节点/连线/标题/视口）到服务端，按账号归属隔离；保存前自动留存上一版历史。"""
     d, p = _canvas_state_path(req.canvas_id)
     if not d or not p:
         raise HTTPException(404, "画布不存在或已过期，请新建画布")
@@ -1821,7 +2076,19 @@ async def canvas_save(req: CanvasSaveIn, request: Request):
     raw = json.dumps(state, ensure_ascii=False)
     if len(raw.encode("utf-8")) > 2 * 1024 * 1024:
         raise HTTPException(400, "画布数据过大（上限 2MB）")
+    prev_raw = ""
+    prev_state = None
+    if p.is_file():
+        try:
+            prev_raw = p.read_text(encoding="utf-8")
+            prev_state = json.loads(prev_raw)
+        except Exception:  # noqa: BLE001
+            prev_raw, prev_state = "", None
     p.write_text(raw, encoding="utf-8")
+    # 内容完全没变（只刷新了保存时间）时不留重复快照
+    same = isinstance(prev_state, dict) and _canvas_content_key(prev_state) == _canvas_content_key(state)
+    if prev_raw and not same:
+        _canvas_keep_history(d, prev_raw)
     return {"ok": True, "updated_at": state["updated_at"], "nodes": len(req.nodes)}
 
 
@@ -1838,6 +2105,79 @@ async def canvas_state(cid: str, request: Request):
     if owner and owner != _owner_id(request):
         raise HTTPException(403, "这张画布属于其他账号，无法打开")
     return state
+
+
+@app.get("/api/canvas/history/{cid}")
+async def canvas_history(cid: str, request: Request):
+    """画布云端历史版本列表（不含完整节点，只给摘要；取单个版本用 history/get）。"""
+    d, p = _canvas_state_path(cid)
+    if not d or not p or not p.is_file():
+        raise HTTPException(404, "画布尚未保存到云端")
+    try:
+        cur = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        raise HTTPException(404, "画布数据损坏")
+    if cur.get("owner") and cur.get("owner") != _owner_id(request):
+        raise HTTPException(403, "这张画布属于其他账号，无法查看")
+    items = []
+    hd = d / "history"
+    for fp in sorted(hd.glob("h-*.json"), reverse=True) if hd.is_dir() else []:
+        try:
+            snap = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        st = snap.get("state") or {}
+        items.append({"id": fp.stem, "saved_at": snap.get("saved_at") or 0,
+                      "title": st.get("title") or "未命名画布",
+                      "node_count": len(st.get("nodes") or []),
+                      "edge_count": len(st.get("edges") or []),
+                      "updated_at": st.get("updated_at") or 0})
+    items.sort(key=lambda x: x["saved_at"], reverse=True)
+    return {"items": items, "total": len(items), "max": CANVAS_HISTORY_MAX}
+
+
+class CanvasHistoryIn(BaseModel):
+    canvas_id: str = ""
+    id: str = ""
+
+
+@app.post("/api/canvas/history/restore")
+async def canvas_history_restore(req: CanvasHistoryIn, request: Request):
+    """一键回到某个历史版本（当前版本也会先留一份快照，可再切回来）。"""
+    d, p = _canvas_state_path(req.canvas_id)
+    if not d or not p or not p.is_file():
+        raise HTTPException(404, "画布尚未保存到云端")
+    try:
+        cur = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        raise HTTPException(404, "画布数据损坏")
+    owner = _owner_id(request)
+    if cur.get("owner") and cur.get("owner") != owner:
+        raise HTTPException(403, "这张画布属于其他账号，无法操作")
+    hid = re.sub(r"[^A-Za-z0-9_-]", "", req.id or "")[:60]
+    if not hid or not hid.startswith("h-"):
+        raise HTTPException(400, "缺少历史版本 id")
+    fp = d / "history" / (hid + ".json")
+    if not fp.is_file():
+        raise HTTPException(404, "历史版本不存在或已清理")
+    try:
+        snap = json.loads(fp.read_text(encoding="utf-8"))
+        st = snap.get("state") or {}
+    except Exception:  # noqa: BLE001
+        raise HTTPException(404, "历史版本已损坏")
+    if not isinstance(st.get("nodes"), list):
+        raise HTTPException(404, "历史版本内容无效")
+    raw_old = json.dumps(cur, ensure_ascii=False)
+    new_state = {
+        "canvas_id": req.canvas_id, "owner": owner,
+        "title": str(st.get("title") or "未命名画布")[:40] or "未命名画布",
+        "nodes": _canvas_norm_nodes(st.get("nodes") or []), "edges": st.get("edges") or [],
+        "seq": int(st.get("seq") or 0), "view": st.get("view") or {},
+        "timeline": st.get("timeline") or {}, "updated_at": time.time(),
+    }
+    p.write_text(json.dumps(new_state, ensure_ascii=False), encoding="utf-8")
+    _canvas_keep_history(d, raw_old)
+    return {"ok": True, "state": new_state, "restored": hid}
 
 
 @app.get("/api/canvas/list")
@@ -2060,6 +2400,11 @@ class CanvasComposeIn(BaseModel):
     bgm_volume: float = 0.22
     label: bool = True
     clean_export: bool = False
+    subtitle_pos: str = "bottom"     # bottom / middle / top
+    subtitle_size: float = 1.0
+    subtitle_bi: bool = False        # 中英双语字幕
+    duck: bool = True                # 有旁白时自动压低 BGM
+    voice_volume: float = 0.0        # 旁白统一音量倍率（0=不调整）
 
 
 def _canvas_compose_timeline(d: Path, req: "CanvasComposeIn") -> dict:
@@ -2131,6 +2476,11 @@ def _canvas_compose_timeline(d: Path, req: "CanvasComposeIn") -> dict:
         bgm_volume=max(0.0, min(1.0, float(req.bgm_volume))),
         clean_export=bool(req.clean_export),
         subtitle_items=subs,
+        subtitle_pos=req.subtitle_pos if req.subtitle_pos in ("bottom", "middle", "top") else "bottom",
+        subtitle_size=max(0.6, min(2.0, float(req.subtitle_size or 1.0))),
+        subtitle_bi=bool(req.subtitle_bi),
+        duck=bool(req.duck),
+        voice_volume=max(0.0, min(3.0, float(req.voice_volume or 0.0))),
     )
     wd = d / "_timeline"
     # 每次导出用干净工作目录，避免上次残留的 final-clean / subs.srt 被当成本次产物
@@ -2296,6 +2646,7 @@ async def canvas_upload(request: Request, file: UploadFile = File(...), canvas_i
 class CanvasImportIn(BaseModel):
     session_id: str = ""
     title: str = ""
+    scenes: list[dict] | None = None  # 可选：创作台当前分镜（含旁白/画面/运镜提示词），优先于会话 meta
 
 
 @app.post("/api/canvas/import-session")
@@ -2319,18 +2670,36 @@ async def canvas_import_session(req: CanvasImportIn, request: Request):
     col_w = 350
     default_data = {"prompt": "", "text": "", "model": "", "ratio": "16:9", "duration": 5,
                     "resolution": "720p", "voice": "", "camera": "push"}
+    try:
+        scene_meta = (_load_meta(sd).get("scene") or {})
+    except Exception:  # noqa: BLE001
+        scene_meta = {}
+    req_scenes: dict[str, dict] = {}
+    for sc in (req.scenes or []):
+        if not isinstance(sc, dict):
+            continue
+        try:
+            si = int(sc.get("index") or 0)
+        except (TypeError, ValueError):
+            si = 0
+        if si > 0:
+            req_scenes[str(si)] = sc
     for i, idx in enumerate(idxs):
         vid = info["videos"].get(str(idx))
         img = info["images"].get(str(idx))
         seq += 1
         x = 70 + i * col_w
         y = 190
+        sc_meta = req_scenes.get(str(idx)) or ((scene_meta.get(str(idx)) or {}) if isinstance(scene_meta, dict) else {})
+        sc_prompt = str(sc_meta.get("image_prompt") or "").strip()[:600]
+        sc_motion = str(sc_meta.get("motion_prompt") or "").strip()[:600]
+        lead = None
         if vid and (sd / vid["name"]).is_file():
             dst = cd / f"src-{idx}.mp4"
             shutil.copyfile(sd / vid["name"], dst)
             nid = "v" + uuid.uuid4().hex[:6]
             nodes.append({"id": nid, "type": "video", "x": x, "y": y,
-                          "data": dict(default_data),
+                          "data": dict(default_data, prompt=sc_motion or sc_prompt),
                           "out": {"kind": "video", "url": f"/api/asset/{cid}/{dst.name}",
                                   "file": dst.name, "duration": vid.get("duration") or 5},
                           "status": "ok", "note": f"创作台 · 第 {idx} 幕"})
@@ -2340,13 +2709,25 @@ async def canvas_import_session(req: CanvasImportIn, request: Request):
             shutil.copyfile(sd / img["name"], dst)
             nid = "i" + uuid.uuid4().hex[:6]
             nodes.append({"id": nid, "type": "image", "x": x, "y": y,
-                          "data": dict(default_data, ratio=info.get("ratio") or "16:9"),
+                          "data": dict(default_data, ratio=info.get("ratio") or "16:9", prompt=sc_prompt),
                           "out": {"kind": "image", "url": f"/api/asset/{cid}/{dst.name}",
                                   "file": dst.name},
                           "status": "ok", "note": f"创作台 · 第 {idx} 幕首帧"})
         else:
             seq -= 1
             continue
+        # 把这一幕的旁白/提示词也带到画布上（文本节点 → 画面/视频节点 → 输出）
+        t_txt = str(sc_meta.get("narration") or sc_meta.get("image_prompt") or "").strip()[:300]
+        if t_txt:
+            tid = "t" + uuid.uuid4().hex[:6]
+            first_next = x
+            # 文本节点放在这一列左侧一点，避免和已有节点完全重叠
+            nodes.append({"id": tid, "type": "text", "x": first_next, "y": y - 156,
+                          "data": dict(default_data, text=t_txt),
+                          "out": {"kind": "text", "text": t_txt},
+                          "status": "ok", "note": f"创作台 · 第 {idx} 幕文案"})
+            edges.append({"id": "e" + uuid.uuid4().hex[:6], "from": tid, "to": nid})
+            lead = tid
         edges.append({"id": "e" + uuid.uuid4().hex[:6], "from": nid, "to": "out0"})
     if not nodes:
         raise HTTPException(400, "当前会话还没有可导入的画面或镜头，先生成几幕再来")
@@ -2362,9 +2743,249 @@ async def canvas_import_session(req: CanvasImportIn, request: Request):
             "nodes": len(nodes), "videos": n_vid}
 
 
+def _canvas_nid(req: "CanvasNodeIn") -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "", req.node_id or "")[:32] or uuid.uuid4().hex[:8]
+
+
+def _canvas_ref_file(d: Path, name: str) -> Path | None:
+    base = Path(str(name or "")).name
+    if not base:
+        return None
+    p = _resolve_ref(d, base)
+    if p:
+        return p
+    cand = (d / base).resolve()
+    try:
+        if cand.is_file() and cand.parent == d.resolve():
+            return cand
+    except OSError:
+        return None
+    return None
+
+
+def _canvas_local_file(d: Path, name: str) -> Path | None:
+    base = Path(str(name or "")).name
+    if not base:
+        return None
+    cand = (d / base).resolve()
+    try:
+        if cand.is_file() and cand.parent == d.resolve():
+            return cand
+    except OSError:
+        return None
+    return None
+
+
+def _canvas_seed(req: "CanvasNodeIn", k: int, total: int) -> int | None:
+    if req.seed is not None:
+        try:
+            return int(req.seed) + k * 101
+        except (TypeError, ValueError):
+            pass
+    if total <= 1:
+        return None
+    return (int(time.time() * 1000) % 9973) + k * 101 + 7
+
+
+async def _canvas_exec_node(d: Path, req: "CanvasNodeIn", cfg: PipelineConfig, key: str,
+                            progress=None, save=None) -> dict:
+    """画布节点统一执行体（同步/异步共用）。progress(pct,msg)、save(path,prompt,meta)。"""
+    kind = (req.kind or "image").lower()
+    prompt = (req.prompt or req.text or "").strip()[:1800]
+    if kind not in ("image", "audio", "video"):
+        raise HTTPException(400, f"未知节点类型：{req.kind}")
+    if not prompt:
+        raise HTTPException(400, "请先写提示词")
+    n_cands = max(1, min(4, int(req.candidates or 1)))
+    nid = _canvas_nid(req)
+
+    def prog(pct: int, msg: str) -> None:
+        if progress:
+            try:
+                progress(pct, msg)
+            except Exception:  # noqa: BLE001
+                pass
+
+    if kind == "image":
+        ref_file = _canvas_ref_file(d, req.ref)
+        base = _node_name(req, "png")
+        files: list[Path] = []
+        eng = pipeline.engine_of(cfg, "image")
+        async with httpx.AsyncClient(timeout=pipeline.HTTP_TIMEOUT) as client:
+            for k in range(n_cands):
+                dest = d / (base if k == 0 else f"{Path(base).stem}-c{k + 1}.png")
+                prog(int(10 + 70 * k / n_cands), f"正在生成画面 {k + 1}/{n_cands}…")
+                try:
+                    await pipeline._fetch_image(client, cfg, prompt, dest,
+                                                seed=_canvas_seed(req, k, n_cands), ref=ref_file)
+                except pipeline.PipelineError as exc:
+                    raise HTTPException(400, str(exc))
+                files.append(dest)
+                if save:
+                    save(dest, prompt, {"category": "canvas", "label": "画布出图",
+                                        "engine": eng, "model": cfg.image_model, "media": "image"})
+        prog(95, "画面已完成")
+        out = {"url": _asset_url(d.name, files[0].name), "file": files[0].name,
+               "engine": eng, "model": cfg.image_model}
+        if n_cands > 1:
+            out["candidates"] = [{"url": _asset_url(d.name, f.name), "file": f.name} for f in files]
+        return out
+
+    if kind == "audio":
+        dest = d / _node_name(req, "mp3")
+        text = (req.text or req.prompt or "").strip()[:600]
+        try:
+            speed = max(0.5, min(2.0, float(req.speed or 1.0)))
+        except (TypeError, ValueError):
+            speed = 1.0
+        prog(20, "正在合成配音…")
+        try:
+            if pipeline.use_free(cfg.api_key, cfg.tts_model):
+                await asyncio.to_thread(free_media.make_voice, dest, text, speed)
+            else:
+                payload = {"model": cfg.tts_model, "input": text,
+                           "voice": req.voice or cfg.voice, "response_format": "mp3"}
+                if abs(speed - 1.0) > 0.01:
+                    payload["speed"] = round(speed, 2)
+                async with httpx.AsyncClient(timeout=pipeline.HTTP_TIMEOUT) as client:
+                    resp = await client.post(pipeline.SF_BASE + "/audio/speech", json=payload,
+                                             headers=pipeline._auth(cfg.api_key))
+                if not resp.is_success:
+                    raise pipeline.PipelineError("GENERATING_AUDIO", f"配音失败（{resp.status_code}）")
+                dest.write_bytes(resp.content)
+        except pipeline.PipelineError as exc:
+            raise HTTPException(400, str(exc))
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(500, f"配音失败：{exc}")
+        eng_a = pipeline.engine_of(cfg, "audio")
+        if save:
+            save(dest, text[:200], {"category": "audio", "label": "画布配音",
+                                    "engine": eng_a, "model": cfg.tts_model, "media": "audio"})
+        prog(95, "配音已完成")
+        return {"url": _asset_url(d.name, dest.name), "file": dest.name,
+                "duration": round(media.duration_of(dest, max(1.0, req.duration)), 2),
+                "engine": eng_a, "model": cfg.tts_model}
+
+    # ---- video
+    first = _canvas_local_file(d, req.first)
+    last = _canvas_local_file(d, req.last)
+    ref_file = _canvas_ref_file(d, req.ref)
+    dur = max(1.0, min(15.0, float(req.duration or 5)))
+    base = _node_name(req, "mp4")
+    files = []
+    eng_v = pipeline.engine_of(cfg, "video")
+    free_v = pipeline.use_free(cfg.api_key, cfg.video_model)
+    video_prompt = pipeline.camera_hint(req.camera or "", 0, prompt or "slow cinematic camera move")
+    for k in range(n_cands):
+        dest = d / (base if k == 0 else f"{Path(base).stem}-c{k + 1}.mp4")
+        seed = _canvas_seed(req, k, n_cands)
+        scene = pipeline.Scene(
+            index=1, narration="", image_prompt="", motion_prompt=prompt, duration=dur,
+            image_path=first, end_image=last, ref_image=None, camera=req.camera or "", seed=seed,
+        )
+        prog(int(12 + 65 * k / n_cands), f"正在生成镜头 {k + 1}/{n_cands}…")
+        try:
+            async with VIDEO_GATE:
+                if free_v:
+                    # 免费引擎没有独立参考图通道：把参考图当首帧驱动画面，保持主体一致
+                    if not first and ref_file:
+                        scene.image_path = ref_file
+                    await pipeline.render_video_free(cfg, scene, dest, video_prompt)
+                else:
+                    if ref_file:
+                        scene.ref_image = ref_file
+                    tmp_first = None
+                    if not first and not ref_file:
+                        tmp_first = d / f"node-{nid}-first.png"
+                        async with httpx.AsyncClient(timeout=pipeline.HTTP_TIMEOUT) as client:
+                            await pipeline._fetch_image(client, cfg, prompt, tmp_first, seed=seed)
+                        scene.image_path = tmp_first
+                    async with httpx.AsyncClient(timeout=pipeline.HTTP_TIMEOUT) as client:
+                        try:
+                            rid = await pipeline.submit_video(client, cfg, scene, video_prompt)
+                        except pipeline.PipelineError as exc:
+                            # 参考图降级后仍失败且没有首帧时，补一张首帧再试一次
+                            if ref_file and not first and "images" not in str(exc).lower():
+                                tmp_first = d / f"node-{nid}-first.png"
+                                await pipeline._fetch_image(client, cfg, prompt, tmp_first, seed=seed)
+                                scene.image_path = tmp_first
+                                scene.ref_image = None
+                                rid = await pipeline.submit_video(client, cfg, scene, video_prompt)
+                            else:
+                                raise
+                        remote = await pipeline.poll_video(
+                            client, cfg.api_key, rid, 1,
+                            lambda s, m: prog(45, m or "厂商出片中…"), 1, 1)
+                        await pipeline.download_video(client, cfg, scene, remote, dest)
+        except pipeline.PipelineError as exc:
+            raise HTTPException(400, str(exc))
+        if not dest.is_file():
+            raise HTTPException(500, "镜头生成失败：未产出文件")
+        files.append(dest)
+        if save:
+            save(dest, prompt[:200], {"category": "canvas_video", "label": "画布视频",
+                                      "engine": eng_v, "model": cfg.video_model, "media": "video"})
+    prog(95, "镜头已完成")
+    out = {"url": _asset_url(d.name, files[0].name), "file": files[0].name,
+           "duration": round(media.duration_of(files[0], dur), 2),
+           "engine": eng_v, "model": cfg.video_model}
+    if n_cands > 1:
+        out["candidates"] = [{"url": _asset_url(d.name, f.name), "file": f.name,
+                              "duration": round(media.duration_of(f, dur), 2)} for f in files]
+    return out
+
+
+async def _run_canvas_job(job_id: str, d: Path, req: "CanvasNodeIn", cfg: PipelineConfig,
+                          key: str, owner: str, autosave: bool) -> None:
+    job = JOBS.get(job_id)
+    if not job:
+        return
+    _CANVAS_CANCEL.discard(job_id)
+
+    def save(path: Path, prompt: str, meta: dict) -> None:
+        _lib_save_job(d, owner, autosave, path, prompt=prompt,
+                      category=meta.get("category", "canvas"), label=meta.get("label", "画布"),
+                      engine=meta.get("engine", ""), model=meta.get("model", ""),
+                      ratio=cfg.ratio, source="画布", media=meta.get("media", ""))
+
+    try:
+        if job.get("status") == "cancelled" or job_id in _CANVAS_CANCEL:
+            raise asyncio.CancelledError()
+        job.update(status="queued", message="排队中，等待并发位…", progress=3)
+        async with CANVAS_GATE:
+            if job.get("status") == "cancelled" or job_id in _CANVAS_CANCEL:
+                raise asyncio.CancelledError()
+            job.update(status="running", message="生成中…", progress=8)
+            _persist_jobs()
+            res = await _canvas_exec_node(
+                d, req, cfg, key,
+                progress=lambda pct, msg: job.update(progress=max(0, min(99, int(pct))), message=msg),
+                save=save)
+        job.update(status="completed", message="完成", progress=100,
+                   url=res.get("url"), file=res.get("file"), duration=res.get("duration"),
+                   engine=res.get("engine"), model=res.get("model"),
+                   candidates=res.get("candidates"))
+        logger.info("画布任务 %s 完成（%s · %s）", job_id, req.kind, res.get("file"))
+    except asyncio.CancelledError:
+        job.update(status="cancelled", message="已取消", error="已取消")
+    except HTTPException as exc:
+        job.update(status="failed", error=str(exc.detail)[:300], message="生成失败")
+        logger.warning("画布任务 %s 失败：%s", job_id, exc.detail)
+    except pipeline.PipelineError as exc:
+        job.update(status="failed", error=str(exc)[:300], message="生成失败")
+        logger.warning("画布任务 %s 失败：%s", job_id, exc)
+    except Exception as exc:  # noqa: BLE001
+        job.update(status="failed", error=f"未知错误：{exc}"[:300], message="生成失败")
+        logger.exception("画布任务 %s 未预期异常", job_id)
+    finally:
+        _CANVAS_CANCEL.discard(job_id)
+        CANVAS_TASKS.pop(job_id, None)
+        _persist_jobs()
+
+
 @app.post("/api/canvas/node")
 async def canvas_node(req: CanvasNodeIn, request: Request):
-    """执行画布里的一个节点：一次只做一件事，前端串起来就是工作流。"""
+    """执行画布里的一个节点：同步兼容旧调用；background=True 时异步任务化（可取消/轮询/落盘恢复）。"""
     d = _session_dir(req.canvas_id)
     if not d:
         raise HTTPException(404, "画布不存在或已过期，请新建画布")
@@ -2372,97 +2993,755 @@ async def canvas_node(req: CanvasNodeIn, request: Request):
     cfg = _canvas_cfg(req, key)
     kind = (req.kind or "image").lower()
     prompt = (req.prompt or req.text or "").strip()[:1800]
-    if kind in ("image", "video", "audio") and not (prompt or req.text):
+    if kind in ("image", "video", "audio") and not prompt:
         raise HTTPException(400, "请先写提示词")
 
-    if kind == "image":
-        dest = d / _node_name(req, "png")
-        ref_file = _resolve_ref(d, req.ref)
-        if ref_file is None and req.ref:
-            cand = d / Path(req.ref).name
-            ref_file = cand if cand.is_file() else None
-        try:
-            async with httpx.AsyncClient(timeout=pipeline.HTTP_TIMEOUT) as client:
-                await pipeline._fetch_image(client, cfg, prompt, dest, seed=req.seed, ref=ref_file)
-        except pipeline.PipelineError as exc:
-            raise HTTPException(400, str(exc))
-        eng = pipeline.engine_of(cfg, "image")
-        _lib_save_generated(d, request, dest, prompt=prompt, category="canvas",
-                            label="画布出图", source="画布", engine=eng,
-                            model=cfg.image_model, ratio=cfg.ratio, media="image")
-        return {"url": _asset_url(d.name, dest.name), "file": dest.name,
-                "engine": eng, "model": cfg.image_model}
+    if req.background:
+        job_id = uuid.uuid4().hex[:10]
+        JOBS[job_id] = {
+            "status": "queued", "message": "排队中…", "progress": 0, "index": 0,
+            "canvas_id": d.name, "node_id": req.node_id, "kind": "canvas_" + kind,
+            "created_at": int(time.time()), "url": None, "error": None, "duration": None,
+            "engine": pipeline.engine_of(cfg, kind),
+            "model": cfg.image_model if kind == "image" else (
+                cfg.video_model if kind == "video" else cfg.tts_model),
+            "owner": _owner_id(request), "autosave": _lib_autosave(request),
+        }
+        task = asyncio.create_task(_run_canvas_job(
+            job_id, d, req, cfg, key, _owner_id(request), _lib_autosave(request)))
+        CANVAS_TASKS[job_id] = task
+        _persist_jobs()
+        return {"job_id": job_id, "status": "queued", "canvas_id": d.name,
+                "node_id": req.node_id, "kind": "canvas_" + kind,
+                "engine": JOBS[job_id]["engine"], "model": JOBS[job_id]["model"]}
 
-    if kind == "audio":
-        dest = d / _node_name(req, "mp3")
-        text = (req.text or req.prompt or "").strip()[:600]
-        try:
-            if pipeline.use_free(cfg.api_key, cfg.tts_model):
-                await asyncio.to_thread(free_media.make_voice, dest, text)
+    def save_now(path: Path, prompt_: str, meta: dict) -> None:
+        _lib_save_generated(d, request, path, prompt=prompt_,
+                            category=meta.get("category", "canvas"), label=meta.get("label", "画布"),
+                            source="画布", engine=meta.get("engine", ""), model=meta.get("model", ""),
+                            ratio=cfg.ratio, media=meta.get("media", ""))
+
+    return await _canvas_exec_node(d, req, cfg, key, save=save_now)
+
+
+@app.post("/api/job/{job_id}/cancel")
+async def job_cancel(job_id: str):
+    """取消画布异步任务（排队中直接取消；生成中打断任务并标记已取消）。"""
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(404, "任务不存在或已过期")
+    if job.get("status") in ("completed", "failed", "cancelled"):
+        return {"ok": True, "job_id": job_id, "status": job.get("status")}
+    _CANVAS_CANCEL.add(job_id)
+    if job.get("status") == "queued":
+        job.update(status="cancelled", message="已取消", error="已取消")
+    task = CANVAS_TASKS.get(job_id)
+    if task and not task.done():
+        task.cancel()
+    else:
+        job.update(status="cancelled", message="已取消", error="已取消")
+    _persist_jobs()
+    return {"ok": True, "job_id": job_id, "status": job.get("status")}
+
+
+@app.get("/api/canvas/jobs/{cid}")
+async def canvas_jobs(cid: str):
+    """画布最近的任务列表：刷新页面后接续轮询未完成任务 / 展示最近失败原因。"""
+    now = time.time()
+    out = []
+    for jid, job in JOBS.items():
+        if job.get("canvas_id") != cid:
+            continue
+        if now - float(job.get("created_at") or 0) > RETENTION_SECONDS:
+            continue
+        out.append({"job_id": jid, **{k: job.get(k) for k in (
+            "status", "message", "progress", "kind", "node_id", "url", "file", "duration",
+            "error", "engine", "model", "candidates", "created_at")}})
+    out.sort(key=lambda x: x.get("created_at") or 0, reverse=True)
+    return {"jobs": out[:80], "total": len(out)}
+
+
+class CanvasExtendIn(BaseModel):
+    canvas_id: str = ""
+    node_id: str = ""
+    file: str = ""               # 可选：直接指定画布里的视频文件
+    prompt: str = ""
+    model: str = ""
+    ratio: str = "16:9"
+    resolution: str = "720p"
+    duration: float = 5.0
+    camera: str = ""
+    api_key: str = ""
+
+
+@app.post("/api/canvas/extend")
+async def canvas_extend(req: CanvasExtendIn, request: Request):
+    """画布视频续写延长：抽当前视频末帧当首帧再生成一段，与原片无缝合成为新版本。"""
+    d = _session_dir(req.canvas_id)
+    if not d:
+        raise HTTPException(404, "画布不存在或已过期")
+    src = _canvas_local_file(d, req.file)
+    if not src:
+        sp = d / "canvas.json"
+        if sp.is_file():
+            try:
+                for n in json.loads(sp.read_text(encoding="utf-8")).get("nodes") or []:
+                    if isinstance(n, dict) and n.get("id") == req.node_id:
+                        out = n.get("out") or {}
+                        if out.get("kind") == "video":
+                            src = _canvas_local_file(d, out.get("file") or "")
+                        break
+            except Exception:  # noqa: BLE001
+                src = None
+    if not src or not src.is_file():
+        raise HTTPException(400, "当前节点还没有视频，先生成一段再续写")
+    nid = re.sub(r"[^A-Za-z0-9_-]", "", req.node_id or "")[:32] or uuid.uuid4().hex[:8]
+    tail = d / f"node-{nid}-tail.png"
+    try:
+        await asyncio.to_thread(media.last_frame, src, tail)
+    except media.MediaError as exc:
+        raise HTTPException(400, f"抽末帧失败：{exc}")
+    key = normalize_api_key(req.api_key)
+    dummy = CanvasNodeIn(canvas_id=req.canvas_id, node_id=nid, kind="video",
+                         model=req.model, ratio=req.ratio or "16:9",
+                         resolution=req.resolution or "720p", duration=req.duration or 5)
+    cfg = _canvas_cfg(dummy, key)
+    dur = max(1.0, min(12.0, float(req.duration or 5)))
+    scene = pipeline.Scene(
+        index=1, narration="", image_prompt="",
+        motion_prompt=(req.prompt or "continue the motion smoothly, same subject and style"),
+        duration=dur, image_path=tail, camera=req.camera or "")
+    ts = int(time.time() * 1000)
+    ext = d / f"node-{nid}-ext-{ts}.mp4"
+    vprompt = pipeline.camera_hint(req.camera or "", 0,
+                                   req.prompt or "continue the motion smoothly, same subject and style")
+    eng = pipeline.engine_of(cfg, "video")
+    try:
+        async with VIDEO_GATE:
+            if pipeline.use_free(cfg.api_key, cfg.video_model):
+                await pipeline.render_video_free(cfg, scene, ext, vprompt)
             else:
-                payload = {"model": cfg.tts_model, "input": text,
-                           "voice": req.voice or cfg.voice, "response_format": "mp3"}
                 async with httpx.AsyncClient(timeout=pipeline.HTTP_TIMEOUT) as client:
-                    resp = await client.post(pipeline.SF_BASE + "/audio/speech", json=payload,
-                                             headers=pipeline._auth(cfg.api_key))
-                if not resp.is_success:
-                    raise pipeline.PipelineError("GENERATING_AUDIO",
-                                                 f"配音失败（{resp.status_code}）")
-                dest.write_bytes(resp.content)
-        except pipeline.PipelineError as exc:
-            raise HTTPException(400, str(exc))
-        eng_a = pipeline.engine_of(cfg, "audio")
-        _lib_save_generated(d, request, dest, prompt=text[:200], category="audio",
-                            label="画布配音", source="画布", engine=eng_a,
-                            model=cfg.tts_model, media="audio")
-        return {"url": _asset_url(d.name, dest.name), "file": dest.name,
-                "duration": media.duration_of(dest, max(1.0, req.duration)),
-                "engine": eng_a, "model": cfg.tts_model}
+                    rid = await pipeline.submit_video(client, cfg, scene, vprompt)
+                    remote = await pipeline.poll_video(client, cfg.api_key, rid, 1,
+                                                       lambda *_: None, 1, 1)
+                    await pipeline.download_video(client, cfg, scene, remote, ext)
+    except pipeline.PipelineError as exc:
+        raise HTTPException(400, str(exc))
+    if not ext.is_file():
+        raise HTTPException(500, "续写失败：未产出文件")
+    combined = d / f"node-{nid}-ext-{ts}-full.mp4"
+    try:
+        await asyncio.to_thread(_canvas_compose_sync, d, [src, ext], combined)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"续写拼接失败：{exc}")
+    base_dur = round(media.duration_of(src, 0.0), 2)
+    total = round(media.duration_of(combined, 0.0), 2)
+    _lib_save_generated(d, request, combined, prompt=(req.prompt or "")[:200],
+                        category="canvas_video", label="画布续写", source="画布",
+                        engine=eng, model=cfg.video_model, ratio=cfg.ratio, media="video")
+    return {"ok": True, "url": _asset_url(d.name, combined.name), "file": combined.name,
+            "ext_url": _asset_url(d.name, ext.name), "ext_file": ext.name,
+            "duration": total, "base_duration": base_dur, "engine": eng, "model": cfg.video_model,
+            "canvas_id": d.name, "node_id": req.node_id}
 
-    if kind == "video":
-        first = d / Path(req.first).name if req.first else None
-        last = d / Path(req.last).name if req.last else None
-        if first and not first.is_file():
-            first = None
-        if last and not last.is_file():
-            last = None
-        dest = d / _node_name(req, "mp4")
-        scene = pipeline.Scene(
-            index=1, narration="", image_prompt="", motion_prompt=prompt,
-            duration=max(1.0, min(15.0, float(req.duration or 5))),
-            image_path=first, end_image=last, camera=req.camera or "",
-        )
-        video_prompt = pipeline.camera_hint(req.camera or "", 0,
-                                            prompt or "slow cinematic camera move")
+
+@app.post("/api/subtitle/align")
+async def subtitle_align(req: dict = None, request: Request = None):
+    """按配音真实时长/静音检测生成字幕时间轴。请求：{canvas_id?, session_id?, entries:[{audio,text,start,duration}]}"""
+    body = req or {}
+    d = None
+    for key in ("canvas_id", "session_id"):
+        if body.get(key):
+            d = _session_dir(str(body.get(key)))
+            if d:
+                break
+    if not d:
+        raise HTTPException(404, "画布/会话不存在或已过期")
+    entries = body.get("entries") or []
+    if not isinstance(entries, list) or not entries:
+        raise HTTPException(400, "缺少要识别的字幕片段")
+    items: list[dict] = []
+    cursor = 0.0
+    method = "proportional"
+    for i, e in enumerate(entries[:60]):
+        if not isinstance(e, dict):
+            continue
+        text = str(e.get("text") or "").strip()
+        if not text:
+            continue
         try:
-            async with VIDEO_GATE:
-                if pipeline.use_free(cfg.api_key, cfg.video_model):
-                    await pipeline.render_video_free(cfg, scene, dest, video_prompt)
-                else:
-                    if not first:
-                        # 厂商图生视频必须有首帧：没有就先按同一提示词补一张
-                        tmp = d / _node_name(req, "first.png")
-                        async with httpx.AsyncClient(timeout=pipeline.HTTP_TIMEOUT) as client:
-                            await pipeline._fetch_image(client, cfg, prompt, tmp, seed=req.seed)
-                        scene.image_path = tmp
-                    async with httpx.AsyncClient(timeout=pipeline.HTTP_TIMEOUT) as client:
-                        rid = await pipeline.submit_video(client, cfg, scene, video_prompt)
-                        remote = await pipeline.poll_video(client, cfg.api_key, rid, 1,
-                                                          lambda *_: None, 1, 1)
-                        await pipeline.download_video(client, cfg, scene, remote, dest)
-        except pipeline.PipelineError as exc:
-            raise HTTPException(400, str(exc))
-        if not dest.is_file():
-            raise HTTPException(500, "镜头生成失败：未产出文件")
-        eng_v = pipeline.engine_of(cfg, "video")
-        _lib_save_generated(d, request, dest, prompt=prompt[:200], category="canvas_video",
-                            label="画布视频", source="画布", engine=eng_v,
-                            model=cfg.video_model, ratio=cfg.ratio, media="video")
-        return {"url": _asset_url(d.name, dest.name), "file": dest.name,
-                "duration": round(media.duration_of(dest, scene.duration), 2),
-                "engine": eng_v, "model": cfg.video_model}
+            start = max(0.0, float(e.get("start") if e.get("start") is not None else cursor))
+            dur = max(0.4, float(e.get("duration") or 0) or 0)
+        except (TypeError, ValueError):
+            start, dur = max(0.0, cursor), 0.0
+        audio = _canvas_local_file(d, e.get("audio") or "") if e.get("audio") else None
+        if audio and audio.is_file():
+            tl = await asyncio.to_thread(media.speech_timeline, audio, text, start)
+            if tl.get("method") == "silence":
+                method = "silence"
+            for it in tl.get("items") or []:
+                items.append({"start": round(float(it["start"]), 2),
+                              "end": round(float(it["end"]), 2), "text": it["text"]})
+            cursor = max([it["end"] for it in items] + [start + dur])
+            continue
+        # 没有配音文件：按标点拆句并在片段时长内按字数分配
+        chunks = media.split_subtitle_text(text) or [text]
+        span = dur if dur > 0 else max(1.2, len(text) * 0.18)
+        total_w = sum(max(1, len(c)) for c in chunks)
+        cur = start
+        for c in chunks:
+            cd = span * max(1, len(c)) / total_w
+            items.append({"start": round(cur, 2), "end": round(cur + max(0.25, cd), 2), "text": c})
+            cur += cd
+        cursor = max(cursor, cur)
+    return {"ok": True, "items": items, "total": len(items), "method": method,
+            "duration": round(cursor, 2)}
 
-    raise HTTPException(400, f"未知节点类型：{req.kind}")
+
+@app.post("/api/translate")
+async def translate_api(req: dict = None, request: Request = None):
+    """多语言版本：把文案/字幕翻译成目标语言（配置 LLM 走模型，否则离线轻量词表）。"""
+    body = req or {}
+    target = str(body.get("target") or "en").strip()[:12] or "en"
+    lines_in = body.get("lines")
+    if isinstance(lines_in, list):
+        lines = [str(x or "") for x in lines_in][:60]
+    else:
+        text = str(body.get("text") or "")
+        lines = [text] if text else []
+    if not any(x.strip() for x in lines):
+        raise HTTPException(400, "缺少要翻译的文案")
+    out_lines: list[str] = []
+    engine = "内置翻译"
+    llm_req = body.get("llm")
+    key = normalize_api_key(body.get("api_key") or "")
+    try:
+        cfg = resolve_llm(LLMIn(**(llm_req or {})), key) if llm_req else None
+    except Exception:  # noqa: BLE001
+        cfg = None
+    if cfg:
+        try:
+            sysmsg = ("你是专业影视本地化译者。把用户给的每行文本翻译成目标语言，"
+                      "只输出 JSON 字符串数组，顺序和行数保持一致，不要解释。")
+            user = json.dumps({"target": target, "lines": lines}, ensure_ascii=False)
+            resp = await llm_chat(cfg, [{"role": "system", "content": sysmsg},
+                                        {"role": "user", "content": user}],
+                                  temperature=0.2, max_tokens=1600)
+            m = re.search(r"\[[\s\S]*\]", str(resp or ""))
+            parsed = json.loads(m.group(0)) if m else None
+            if isinstance(parsed, list) and len(parsed) >= len(lines):
+                got = [str(x) for x in parsed[:len(lines)]]
+                if all(got):
+                    out_lines, engine = got, "模型翻译"
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("模型翻译失败，回退离线词表：%s", exc)
+    if not out_lines:
+        out_lines = media.translate_lines(lines, target)
+    return {"ok": True, "target": target, "lines": out_lines, "engine": engine,
+            "source": lines, "total": len(out_lines)}
+
+
+# ---------------------------------------------------------------- 角色库（形象/音色/语速绑定）
+ROLES_DIR = WORK_ROOT / "_roles"
+ROLE_MAX = 40
+
+
+class RoleIn(BaseModel):
+    id: str = ""
+    name: str = ""
+    voice: str = ""
+    speed: float = 1.0
+    prompt: str = ""
+    ref_asset: str = ""          # 可选：资产库图片 id，复制为角色形象参考图
+
+
+class RoleIdIn(BaseModel):
+    id: str = ""
+
+
+def _roles_path(owner: str) -> Path:
+    ROLES_DIR.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9_-]", "", owner or "local")[:64] or "local"
+    return ROLES_DIR / (safe + ".json")
+
+
+def _roles_read(owner: str) -> list[dict]:
+    p = _roles_path(owner)
+    if not p.is_file():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _roles_write(owner: str, items: list[dict]) -> None:
+    p = _roles_path(owner)
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(p)
+
+
+def _role_public(r: dict) -> dict:
+    return {"id": r.get("id"), "name": r.get("name") or "", "voice": r.get("voice") or "",
+            "speed": float(r.get("speed") or 1.0), "prompt": r.get("prompt") or "",
+            "ref": r.get("ref") or "", "created_at": r.get("created_at") or 0,
+            "updated_at": r.get("updated_at") or 0}
+
+
+@app.get("/api/roles")
+async def roles_list(request: Request):
+    owner = _owner_id(request)
+    items = sorted(_roles_read(owner), key=lambda x: x.get("updated_at") or 0, reverse=True)
+    return {"items": [_role_public(x) for x in items], "total": len(items), "max": ROLE_MAX}
+
+
+@app.post("/api/roles/save")
+async def role_save(req: RoleIn, request: Request):
+    owner = _owner_id(request)
+    name = re.sub(r"\s+", " ", str(req.name or "")).strip()[:16]
+    if not name:
+        raise HTTPException(400, "角色名称不能为空")
+    voice = str(req.voice or "").strip()[:100]
+    if not voice:
+        raise HTTPException(400, "请选择角色的音色")
+    try:
+        speed = max(0.5, min(2.0, float(req.speed or 1.0)))
+    except (TypeError, ValueError):
+        speed = 1.0
+    prompt = str(req.prompt or "").strip()[:400]
+    with _lib_lock:
+        items = _roles_read(owner)
+        now = time.time()
+        rid = re.sub(r"[^A-Za-z0-9_-]", "", req.id or "")[:24]
+        hit = next((r for r in items if r.get("id") == rid), None) if rid else None
+        if hit is None:
+            if len(items) >= ROLE_MAX:
+                raise HTTPException(400, f"角色库最多保存 {ROLE_MAX} 个角色")
+            rid = "rl-" + uuid.uuid4().hex[:10]
+            hit = {"id": rid, "created_at": now, "ref": ""}
+            items.append(hit)
+        elif any(r.get("name") == name and r.get("id") != rid for r in items):
+            raise HTTPException(400, f"已有同名角色「{name}」")
+        hit.update(name=name, voice=voice, speed=round(speed, 2), prompt=prompt, updated_at=now)
+        # 可选形象参考图：从资产库复制
+        ra = str(req.ref_asset or "").strip()
+        if ra:
+            asset = next((e for e in _lib_read()
+                          if e.get("id") == ra and e.get("owner") == owner), None)
+            if asset:
+                src = LIB_DIR / Path(asset.get("file", "")).name
+                if src.is_file():
+                    ROLES_DIR.mkdir(parents=True, exist_ok=True)
+                    ext = src.suffix.lower() or ".png"
+                    dst = ROLES_DIR / f"{rid}{ext}"
+                    shutil.copyfile(src, dst)
+                    hit["ref"] = f"/api/roles/file/{rid}{ext}"
+        # 同名不允许（新建后检查）
+        same = [r for r in items if r.get("name") == name]
+        if len(same) > 1:
+            if hit in items and hit is same[-1]:
+                items.remove(hit)
+            raise HTTPException(400, f"已有同名角色「{name}」")
+        _roles_write(owner, items)
+        return {"ok": True, "item": _role_public(hit), "total": len(items)}
+
+
+@app.post("/api/roles/delete")
+async def role_delete(req: RoleIdIn, request: Request):
+    owner = _owner_id(request)
+    rid = re.sub(r"[^A-Za-z0-9_-]", "", req.id or "")[:24]
+    with _lib_lock:
+        items = _roles_read(owner)
+        hit = next((r for r in items if r.get("id") == rid), None)
+        if not hit:
+            raise HTTPException(404, "角色不存在或已删除")
+        items = [r for r in items if r.get("id") != rid]
+        _roles_write(owner, items)
+        for fp in ROLES_DIR.glob(rid + ".*"):
+            if fp.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
+                try:
+                    fp.unlink(missing_ok=True)
+                except Exception:  # noqa: BLE001
+                    pass
+    return {"ok": True, "id": rid, "total": len(items)}
+
+
+@app.get("/api/roles/file/{name}")
+async def role_file(name: str):
+    if not re.fullmatch(r"rl-[a-f0-9]{4,16}\.(?:png|jpg|jpeg|webp)", name or ""):
+        raise HTTPException(404, "角色形象不存在")
+    fp = ROLES_DIR / name
+    if not fp.is_file():
+        raise HTTPException(404, "角色形象不存在")
+    mime = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+            "webp": "image/webp"}.get(fp.suffix.lower().lstrip("."), "application/octet-stream")
+    return FileResponse(fp, media_type=mime, headers={"Cache-Control": "public, max-age=600"})
+
+
+# ---------------------------------------------------------------- 分镜 AI 助手
+class StoryboardIn(BaseModel):
+    topic: str = Field(..., min_length=1, max_length=300)
+    brief: str = ""
+    purpose: str = "brand"
+    style: str = "cinematic"
+    ratio: str = "16:9"
+    scenes: int = Field(3, ge=1, le=8)
+    tone: str = "warm"
+    roles: list[str] | None = None
+    llm: LLMIn | None = None
+    api_key: str = ""
+    rewrite_index: int = 0
+    existing: list[dict] = Field(default_factory=list)
+
+
+_STORY_VARIANTS = [
+    ("dramatic rim light, low angle composition", "换个角度，故事从这里展开。"),
+    ("soft diffused daylight, close-up framing", "镜头拉近，细节浮现在眼前。"),
+    ("over-the-shoulder view, warm golden tones", "光影一转，情绪有了新的方向。"),
+    ("high angle wide shot, cool cinematic palette", "画面定格，余味留在最后一秒。"),
+]
+
+
+def _clean_scene_out(s: dict, idx: int) -> dict:
+    return {
+        "index": idx,
+        "narration": str(s.get("narration") or "")[:300],
+        "image_prompt": str(s.get("image_prompt") or "")[:600],
+        "motion_prompt": str(s.get("motion_prompt") or "")[:600],
+        "duration_seconds": float(s.get("duration_seconds") or s.get("duration") or 5),
+        "camera": str(s.get("camera") or "缓慢推近")[:60],
+        "shot": str(s.get("shot") or "中景")[:20],
+    }
+
+
+@app.post("/api/storyboard/assist")
+async def storyboard_assist(req: StoryboardIn):
+    """分镜 AI 助手：输入主题自动出分镜脚本/画面描述/台词；rewrite_index>0 时只重写这一镜。"""
+    ctx = {"topic": req.topic.strip(), "brief": req.brief, "purpose": req.purpose,
+           "style": req.style, "ratio": req.ratio, "scenes": req.scenes, "tone": req.tone,
+           "roles": req.roles or []}
+    n = int(req.scenes)
+    llm_cfg = resolve_llm(req.llm, normalize_api_key(req.api_key))
+    plan = None
+    engine = "内置模板"
+    if llm_cfg:
+        try:
+            plan = await agents.build_plan(
+                ctx, llm_cfg,
+                [r for r in ("director", "screenwriter", "storyboard")
+                 if not req.roles or r in req.roles] or ["screenwriter", "storyboard"])
+            engine = "模型生成"
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("分镜助手模型调用失败，回退内置模板：%s", exc)
+            plan = None
+    if not plan or not plan.get("scenes"):
+        plan = agents.fallback_plan(ctx)
+        engine = "内置模板"
+    src_scenes = list(plan.get("scenes") or [])
+    if req.rewrite_index and 1 <= req.rewrite_index <= max(n, req.rewrite_index):
+        idx = int(req.rewrite_index)
+        existing = []
+        for i, e in enumerate(req.existing or []):
+            if isinstance(e, dict):
+                existing.append(_clean_scene_out(e, i + 1))
+        base = None
+        if len(existing) >= idx and existing[idx - 1].get("image_prompt"):
+            base = dict(existing[idx - 1])
+        else:
+            fb = agents.fallback_plan(ctx)
+            sc = fb.get("scenes") or []
+            if sc:
+                pick = sc[(idx - 1) % len(sc)]
+                base = _clean_scene_out(pick, idx)
+        if base is None:
+            base = {"index": idx, "narration": "", "image_prompt": req.topic,
+                    "motion_prompt": "slow cinematic camera move", "duration_seconds": 5,
+                    "camera": "缓慢推近", "shot": "中景"}
+        # 重写：换一个视角的构图/光线描述与台词，并保证和原镜不同
+        desc, line = _STORY_VARIANTS[(idx + int(time.time())) % len(_STORY_VARIANTS)]
+        for attempt in range(len(_STORY_VARIANTS)):
+            d2, l2 = _STORY_VARIANTS[(idx + attempt) % len(_STORY_VARIANTS)]
+            if d2 != desc or l2 != base.get("narration"):
+                desc, line = d2, l2
+                break
+        base["image_prompt"] = (str(base.get("image_prompt") or req.topic).rstrip(" ,") +
+                                ", " + desc)[:600]
+        base["motion_prompt"] = (str(base.get("motion_prompt") or "slow cinematic camera move") +
+                                 ", gentle variation in movement and framing")[:600]
+        base["narration"] = (line if line != base.get("narration") else line + "（新）")[:300]
+        base["shot"] = ["特写", "近景", "中景", "全景"][idx % 4]
+        base["camera"] = ["缓慢推近", "缓慢拉远", "横向跟拍", "轻微环绕"][idx % 4]
+        base["index"] = idx
+        if len(existing) >= n:
+            scenes = existing[:n]
+            scenes[idx - 1] = base
+        else:
+            scenes = [base]
+        return {"ok": True, "engine": engine, "scenes": scenes, "rewritten": idx,
+                "total": len(scenes)}
+    scenes = [_clean_scene_out(s, i + 1) for i, s in enumerate(src_scenes[:max(n, len(src_scenes))])]
+    # 模型少给时用模板补齐到用户要求的幕数
+    while len(scenes) < n:
+        fb = agents.fallback_plan({**ctx, "scenes": n})
+        add = fb["scenes"][len(scenes) % len(fb["scenes"])]
+        scenes.append(_clean_scene_out(add, len(scenes) + 1))
+    scenes = scenes[:n]
+    return {"ok": True, "engine": engine, "scenes": scenes, "total": len(scenes),
+            "director": plan.get("director") or {}}
+
+
+# ---------------------------------------------------------------- BGM / 音效素材库
+AUDIO_LIB_DIR = WORK_ROOT / "_audio"
+AUDIO_BGM_ITEMS = [
+    {"key": "calm", "name": "舒缓 Calm", "desc": "柔和和弦，适合叙事/口播垫乐"},
+    {"key": "upbeat", "name": "活力 Upbeat", "desc": "明亮节奏，适合产品/社媒"},
+    {"key": "ambient", "name": "氛围 Ambient", "desc": "低沉空间感，适合空镜/转场"},
+    {"key": "warm", "name": "温暖 Warm", "desc": "暖色和声，适合情感/品牌"},
+]
+AUDIO_SFX_ITEMS = [
+    {"key": "ding", "name": "提示音 Ding", "desc": "轻快提示音，适合字幕/要点出现"},
+    {"key": "pop", "name": "弹跳 Pop", "desc": "短促弹跳，适合转场点缀"},
+    {"key": "whoosh", "name": "嗖声 Whoosh", "desc": "掠过声，适合镜头切换"},
+    {"key": "boom", "name": "重音 Boom", "desc": "低沉重击，适合强调开场"},
+]
+
+
+class AudioGenIn(BaseModel):
+    kind: str = "bgm"             # bgm / sfx
+    style: str = "calm"
+    duration: float = 12.0
+    save: bool = False            # 是否同时存入我的资产库
+
+
+class CanvasAudioIn(BaseModel):
+    canvas_id: str = ""
+    session_id: str = ""
+    kind: str = "bgm"             # bgm / sfx
+    style: str = "calm"
+    duration: float = 12.0
+    target: str = ""              # 可选：直接指定目标文件名
+
+
+def _audio_lib_name(kind: str, style: str, duration: float = 12.0) -> tuple[str, str]:
+    if kind == "sfx":
+        k = style if style in {x["key"] for x in AUDIO_SFX_ITEMS} else "ding"
+        return k, f"sfx-{k}.mp3"
+    k = style if style in {x["key"] for x in AUDIO_BGM_ITEMS} else "calm"
+    d = max(6, min(30, int(float(duration or 12))))
+    return k, f"bgm-{k}-{d}s.mp3"
+
+
+async def _audio_lib_ensure(kind: str, style: str, duration: float = 12.0) -> tuple[Path, str, str, float]:
+    AUDIO_LIB_DIR.mkdir(parents=True, exist_ok=True)
+    k, fname = _audio_lib_name(kind, style, duration)
+    fp = AUDIO_LIB_DIR / fname
+    if not fp.is_file():
+        try:
+            if kind == "sfx":
+                await asyncio.to_thread(free_media.make_sfx, fp, k)
+            else:
+                await asyncio.to_thread(free_media.make_bgm, fp, k, float(duration or 12))
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(500, f"生成音频素材失败：{exc}")
+    return fp, k, fname, round(media.duration_of(fp, 0.0), 2)
+
+
+@app.get("/api/audio/library")
+async def audio_library_list():
+    return {"bgm": AUDIO_BGM_ITEMS, "sfx": AUDIO_SFX_ITEMS,
+            "note": "内置免版权素材：本地合成，不花额度；可用于时间线 BGM 或镜头音效"}
+
+
+@app.get("/api/audio/file/{name}")
+async def audio_library_file(name: str):
+    if not re.fullmatch(r"(?:bgm|sfx)-[a-z0-9]+(?:-\d+s)?\.mp3", name or ""):
+        raise HTTPException(404, "音频素材不存在")
+    fp = AUDIO_LIB_DIR / name
+    if not fp.is_file():
+        raise HTTPException(404, "音频素材不存在")
+    return FileResponse(fp, media_type="audio/mpeg",
+                        headers={"Cache-Control": "public, max-age=86400", "Accept-Ranges": "bytes"})
+
+
+@app.post("/api/audio/library/generate")
+async def audio_library_generate(req: AudioGenIn, request: Request):
+    kind = "sfx" if (req.kind or "").lower() == "sfx" else "bgm"
+    fp, k, fname, dur = await _audio_lib_ensure(kind, req.style, req.duration)
+    item = None
+    if req.save:
+        label = next((x["name"] for x in (AUDIO_SFX_ITEMS if kind == "sfx" else AUDIO_BGM_ITEMS)
+                      if x["key"] == k), k)
+        item = _lib_add_owner(fp, _owner_id(request),
+                              prompt=("音效" if kind == "sfx" else "背景音乐") + " · " + label,
+                              category="audio", label=label, source="素材库",
+                              engine="free", model="", media="audio",
+                              origin=f"audio-lib/{fname}")
+    return {"ok": True, "kind": kind, "style": k, "file": fname,
+            "url": f"/api/audio/file/{fname}", "duration": dur, "name": fname,
+            "item": item}
+
+
+@app.post("/api/canvas/apply-audio")
+async def canvas_apply_audio(req: CanvasAudioIn, request: Request):
+    """把内置 BGM / 音效复制到画布（或会话）目录：BGM 存为 bgm.mp3，音效存为 sfx-*.mp3。"""
+    d = _session_dir(req.canvas_id) or _session_dir(req.session_id)
+    if not d:
+        raise HTTPException(404, "画布/会话不存在或已过期")
+    kind = "sfx" if (req.kind or "").lower() == "sfx" else "bgm"
+    fp, k, fname, dur = await _audio_lib_ensure(kind, req.style, req.duration)
+    if kind == "bgm":
+        dst = d / "bgm.mp3"
+        shutil.copyfile(fp, dst)
+        if req.session_id and not req.canvas_id:
+            _remember(d, 0, bgm=dst.name)
+    else:
+        dst = d / f"sfx-{k}-{int(time.time() * 1000) % 1000000}.mp3"
+        shutil.copyfile(fp, dst)
+    return {"ok": True, "kind": kind, "style": k, "file": dst.name,
+            "url": _asset_url(d.name, dst.name), "duration": round(media.duration_of(dst, dur), 2)}
+
+
+# ---------------------------------------------------------------- 只读分享链接
+SHARE_DIR = WORK_ROOT / "_shares"
+SHARE_MAX = 100
+
+
+class ShareCreateIn(BaseModel):
+    kind: str = "canvas"         # canvas / final / template
+    canvas_id: str = ""
+    session_id: str = ""
+    template_id: str = ""
+    file: str = ""               # final 时可指定成片文件名（默认 final.mp4 / canvas-final.mp4）
+
+
+class ShareDelIn(BaseModel):
+    token: str = ""
+
+
+def _share_path(token: str) -> Path | None:
+    tok = re.sub(r"[^a-z0-9-]", "", (token or "").lower())
+    if not re.fullmatch(r"sh-[a-f0-9]{8,16}", tok):
+        return None
+    return SHARE_DIR / (tok + ".json")
+
+
+def _share_public(data: dict) -> dict:
+    out = {"token": data.get("token"), "kind": data.get("kind"),
+           "title": data.get("title") or "未命名分享", "created_at": data.get("created_at") or 0}
+    for k in ("state", "template", "url", "duration", "file", "canvas_id", "session_id"):
+        if k in data and data.get(k) not in (None, ""):
+            out[k] = data[k]
+    return out
+
+
+@app.post("/api/share/create")
+async def share_create(req: ShareCreateIn, request: Request):
+    owner = _owner_id(request)
+    SHARE_DIR.mkdir(parents=True, exist_ok=True)
+    kind = (req.kind or "canvas").lower()
+    token = "sh-" + uuid.uuid4().hex[:10]
+    data: dict = {"token": token, "kind": kind, "owner": owner, "created_at": time.time()}
+    if kind == "canvas":
+        d, p = _canvas_state_path(req.canvas_id)
+        if not d or not p or not p.is_file():
+            raise HTTPException(404, "画布尚未保存到云端")
+        st = json.loads(p.read_text(encoding="utf-8"))
+        if st.get("owner") and st.get("owner") != owner:
+            raise HTTPException(403, "只能分享自己的画布")
+        data.update(title=st.get("title") or "未命名画布", canvas_id=req.canvas_id,
+                    state={"title": st.get("title") or "未命名画布",
+                           "nodes": st.get("nodes") or [], "edges": st.get("edges") or [],
+                           "seq": st.get("seq") or 0, "view": st.get("view") or {},
+                           "timeline": st.get("timeline") or {}})
+    elif kind == "final":
+        d = _session_dir(req.session_id)
+        if not d:
+            raise HTTPException(404, "会话不存在或已过期")
+        meta = _load_meta(d)
+        if meta.get("owner") and meta.get("owner") != owner:
+            raise HTTPException(403, "只能分享自己的成片")
+        cand = _canvas_local_file(d, req.file) if req.file else None
+        if not cand:
+            for nm in ("final.mp4", "canvas-final.mp4"):
+                f = d / nm
+                if f.is_file():
+                    cand = f
+                    break
+        if not cand or not cand.is_file():
+            raise HTTPException(400, "还没有可分享的成片，先合成一次")
+        data.update(title=(meta.get("topic") or "创作成片").strip()[:60], session_id=d.name,
+                    file=cand.name, url=f"/api/asset/{d.name}/{cand.name}",
+                    duration=round(media.duration_of(cand, 0.0), 2))
+    elif kind == "template":
+        owner_tpls = _tpl_read(owner)
+        tid = str(req.template_id or "").strip()
+        hit = next((t for t in owner_tpls if t.get("id") == tid), None)
+        if not hit:
+            raise HTTPException(404, "模板不存在或不属于当前账号")
+        data.update(title=hit.get("name") or "我的模板",
+                    template={"name": hit.get("name") or "我的模板",
+                              "nodes": hit.get("nodes") or [], "edges": hit.get("edges") or []})
+    else:
+        raise HTTPException(400, "不支持的分享类型")
+    existing = list(SHARE_DIR.glob("*.json"))
+    if len(existing) >= SHARE_MAX:
+        # 清掉最旧分享，避免无限增长
+        old = sorted(existing, key=lambda x: x.stat().st_mtime)[:max(1, len(existing) - SHARE_MAX + 1)]
+        for fp in old:
+            fp.unlink(missing_ok=True)
+    (_share_path(token)).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    return {"ok": True, "token": token, "kind": kind, "title": data["title"],
+            "url": f"/share?t={token}"}
+
+
+@app.get("/api/share/list")
+async def share_list(request: Request):
+    owner = _owner_id(request)
+    items = []
+    if SHARE_DIR.is_dir():
+        for fp in SHARE_DIR.glob("sh-*.json"):
+            try:
+                d = json.loads(fp.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                continue
+            if d.get("owner") != owner:
+                continue
+            items.append({"token": d.get("token"), "kind": d.get("kind"),
+                          "title": d.get("title") or "未命名分享",
+                          "created_at": d.get("created_at") or 0,
+                          "url": f"/share?t={d.get('token')}"})
+    items.sort(key=lambda x: x.get("created_at") or 0, reverse=True)
+    return {"items": items[:60], "total": len(items)}
+
+
+@app.get("/api/share/{token}")
+async def share_get(token: str):
+    fp = _share_path(token)
+    if not fp or not fp.is_file():
+        raise HTTPException(404, "分享链接不存在或已取消")
+    try:
+        data = json.loads(fp.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        raise HTTPException(404, "分享内容已损坏")
+    return {"ok": True, **_share_public(data)}
+
+
+@app.post("/api/share/delete")
+async def share_delete(req: ShareDelIn, request: Request):
+    fp = _share_path(req.token)
+    if not fp or not fp.is_file():
+        raise HTTPException(404, "分享链接不存在或已取消")
+    try:
+        data = json.loads(fp.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        data = {}
+    if data.get("owner") != _owner_id(request):
+        raise HTTPException(403, "只能取消自己的分享")
+    fp.unlink(missing_ok=True)
+    return {"ok": True, "token": req.token}
 
 
 # 静态资源与首页：放在最后，避免覆盖 API 路由
@@ -2500,6 +3779,16 @@ async def canvas_js():
 @app.get("/canvas.css")
 async def canvas_css():
     return FileResponse(STATIC / "canvas.css", media_type="text/css", headers=NO_STORE)
+
+
+@app.get("/share")
+async def share_page():
+    return FileResponse(STATIC / "share.html", headers=NO_STORE)
+
+
+@app.get("/share.js")
+async def share_js():
+    return FileResponse(STATIC / "share.js", media_type="application/javascript", headers=NO_STORE)
 
 
 @app.get("/")

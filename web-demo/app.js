@@ -33,7 +33,7 @@
     { v: '16:9', t: '16:9' }, { v: '9:16', t: '9:16' }, { v: '1:1', t: '1:1' },
     { v: '4:3', t: '4:3' }, { v: '3:4', t: '3:4' },
   ];
-  const SUB_OPTIONS = [{ v: 'bottom', t: '底部' }, { v: 'middle', t: '居中' }, { v: 'none', t: '不烧字幕' }];
+  const SUB_OPTIONS = [{ v: 'bottom', t: '底部' }, { v: 'middle', t: '居中' }, { v: 'top', t: '顶部' }, { v: 'none', t: '不烧字幕' }];
   const RES_OPTIONS = [{ v: '720p', t: '720p' }, { v: '1080p', t: '1080p' }];
   const TRANS_OPTIONS = [{ v: 'cut', t: '硬切' }, { v: 'fade', t: '淡化' }];
   const DUR_STEPS = [3, 5, 8, 10];
@@ -50,6 +50,8 @@
     labelOn: 'aigc.p.label', transition: 'aigc.p.transition', fitAudio: 'aigc.p.fit',
     bgmVolume: 'aigc.p.bgmvol', cleanExport: 'aigc.p.clean', stylePrefix: 'aigc.p.styleprefix',
     oneClick: 'aigc.p.oneclick',
+    speed: 'aigc.p.speed', duck: 'aigc.p.duck', voiceVol: 'aigc.p.voicevol',
+    subBi: 'aigc.p.subbi', lang: 'aigc.p.lang',
   };
 
   const S = {
@@ -68,12 +70,15 @@
              parts: {}, final: null, finalClean: null, picked: {}, srt: null, meta: {} },
     ui: { running: false, stop: false, status: {}, logs: [], lastJobMsg: '',
           stageNote: '', advOpen: {}, saveTimer: null },
+    rolesLib: [], roleAssets: [], sb: { topic: '', scenes: [], busy: false, rewriteIdx: 0 },
+    audioLib: { bgm: [], sfx: [] }, sfxSel: 'ding', langLines: null, langTarget: 'en',
     settings: {
       preset: 'siliconflow', base: '', model: '', llmKey: '', mediaKey: '',
       imageModel: '', videoModel: '', ttsModel: '',
       style: 'cinematic', ratio: '16:9', scenes: 3, tone: 'warm', voice: '', cast: [],
       subtitle: 'bottom', subSize: 1, subStyle: 'classic', resolution: '720p', labelOn: true,
       transition: 'cut', fitAudio: true, bgmVolume: 0.22, cleanExport: true, stylePrefix: true,
+      speed: 1, duck: true, voiceVolume: 1, subBilingual: false, langTarget: 'en',
     },
   };
 
@@ -242,6 +247,14 @@
     s.bgmVolume = Number(store.get(LS.bgmVolume, '0.22')) || 0.22;
     s.cleanExport = store.bool(LS.cleanExport, true);
     s.stylePrefix = store.bool(LS.stylePrefix, true);
+    s.speed = Number(store.get(LS.speed, '1')) || 1;
+    s.duck = store.bool(LS.duck, true);
+    const vvRaw = store.get(LS.voiceVol, '1');
+    s.voiceVolume = Math.max(0, Math.min(2, Number(vvRaw) || 0));
+    if (vvRaw === '' || !Number.isFinite(Number(vvRaw))) s.voiceVolume = 1;
+    s.subBilingual = store.bool(LS.subBi, false);
+    s.langTarget = store.get(LS.lang, 'en') || 'en';
+    S.langTarget = s.langTarget;
     S.oneClick = store.bool(LS.oneClick, true);
   }
 
@@ -256,6 +269,7 @@
       subtitle: LS.subtitle, resolution: LS.resolution, subSize: LS.subSize, subStyle: LS.subStyle,
       labelOn: LS.labelOn, transition: LS.transition, fitAudio: LS.fitAudio,
       bgmVolume: LS.bgmVolume, cleanExport: LS.cleanExport, stylePrefix: LS.stylePrefix,
+      speed: LS.speed, duck: LS.duck, voiceVolume: LS.voiceVol, subBilingual: LS.subBi, langTarget: LS.lang,
     };
     if (map[key]) store.set(map[key], typeof value === 'boolean' ? (value ? '1' : '0') : String(value));
   }
@@ -364,6 +378,15 @@
     $('bgmVolumeVal').textContent = Math.round(S.settings.bgmVolume * 100) + '%';
     $('subSize').value = String(S.settings.subSize);
     $('subSizeVal').textContent = S.settings.subSize.toFixed(1) + '×';
+    const dk = $('duckOn'); if (dk) dk.checked = S.settings.duck !== false;
+    const vv = $('voiceVol');
+    if (vv) {
+      vv.value = String(Math.round((Number(S.settings.voiceVolume) || 0) * 100));
+      const lab = $('voiceVolVal'); if (lab) lab.textContent = vv.value + '%';
+    }
+    const bi = $('subBi'); if (bi) bi.checked = !!S.settings.subBilingual;
+    const vs = $('voiceSpeed'); if (vs) vs.value = String(Number(S.settings.speed) || 1);
+    const lt = $('langTarget'); if (lt) lt.value = S.settings.langTarget || 'en';
   }
 
   function renderVoices() {
@@ -372,6 +395,14 @@
     sel.innerHTML = voices.map((v) => '<option value="' + esc(v.id) + '">' + esc(v.label) + '</option>').join('');
     if (S.settings.voice && voices.some((v) => v.id === S.settings.voice)) sel.value = S.settings.voice;
     else if (voices[0]) S.settings.voice = voices[0].id;
+    const rv = $('roleVoice');
+    if (rv) {
+      const cur = rv.value;
+      rv.innerHTML = voices.map((v) => '<option value="' + esc(v.id) + '">' + esc(v.label) + '</option>').join('');
+      if (cur && voices.some((v) => v.id === cur)) rv.value = cur;
+      else if (S.settings.voice && voices.some((v) => v.id === S.settings.voice)) rv.value = S.settings.voice;
+      else if (voices[0]) rv.value = voices[0].id;
+    }
     renderCastRows();
   }
 
@@ -762,7 +793,17 @@
           (aud.duration ? '<span class="dur">' + Number(aud.duration).toFixed(1) + 's</span>' : '')
         : '<div class="ph">尚未配音</div>') + '</div>' +
       '<div class="cell-ops"><button class="mini go" data-act="audio">合成旁白</button>' +
-      '<select class="vsel" data-f="voice" title="这一幕的音色">' + voiceOptions(s.voice) + '</select></div>' +
+      '<select class="vsel" data-f="voice" title="这一幕的音色">' + voiceOptions(s.voice) + '</select>' +
+      '<select class="vsel" data-f="speed" title="这一幕的配音语速">' +
+        [0.7, 0.85, 1, 1.15, 1.3, 1.5].map((v) => '<option value="' + v + '"' +
+          (Math.abs((Number(s.speed) || Number(S.settings.speed) || 1) - v) < 0.01 ? ' selected' : '') + '>' + v + '×</option>').join('') +
+      '</select>' +
+      (S.rolesLib.length
+        ? '<select class="vsel" data-f="role" title="套用角色库中的角色（音色 + 语速）"><option value="">角色…</option>' +
+          S.rolesLib.map((r) => '<option value="' + esc(r.name) + '"' + (s.role === r.name ? ' selected' : '') + '>' +
+            esc(r.name) + '</option>').join('') + '</select>'
+        : '') +
+      '</div>' +
       '</div>';
   }
 
@@ -953,6 +994,19 @@
     } else if (key === 'seed') {
       const v = String(f.value || '').replace(/\D/g, '');
       s.seed = v ? Number(v) : null;
+    } else if (key === 'speed') {
+      s.speed = Number(f.value) || 1;
+    } else if (key === 'role') {
+      if (!f.value) { delete s.role; scheduleSaveScene(); return; }
+      const r = (S.rolesLib || []).find((x) => x.name === f.value);
+      if (r) {
+        s.role = r.name; s.voice = r.voice; s.speed = Number(r.speed || 1);
+        logLine('第 ' + idx + ' 幕套用角色「' + r.name + '」：' + r.voice + ' · ' + Number(r.speed || 1).toFixed(2) + '×');
+        toast('第 ' + idx + ' 幕已套用角色「' + r.name + '」：音色与语速已同步');
+        reRenderBoard();
+      }
+      scheduleSaveScene();
+      return;
     } else {
       s[key] = f.value;
     }
@@ -991,7 +1045,8 @@
         camera: s.camera || '', motion: Number(s.motion) || 0,
         seed: s.seed == null ? null : Number(s.seed),
         negative_prompt: s.negative_prompt || '', end_prompt: s.end_prompt || '',
-        voice: s.voice || '',
+        voice: s.voice || '', speed: Number(s.speed || 0) || null, role: s.role || '',
+        narration_zh: s.narration_zh || '', lang: s.lang || '',
       };
     });
     try {
@@ -1096,8 +1151,9 @@
       const s = sceneByIndex(idx);
       if (!s) return;
       const v = scene[k] || {};
-      ['image_prompt', 'motion_prompt', 'narration', 'camera', 'negative_prompt', 'end_prompt', 'voice']
+      ['image_prompt', 'motion_prompt', 'narration', 'camera', 'negative_prompt', 'end_prompt', 'voice', 'role', 'narration_zh', 'lang']
         .forEach((f) => { if (v[f] != null) s[f] = v[f]; });
+      if (v.speed != null) s.speed = Number(v.speed) || 1;
       if (v.duration_seconds) s.duration_seconds = Number(v.duration_seconds);
       if (v.motion != null) s.motion = Number(v.motion);
       if (v.seed != null) s.seed = Number(v.seed);
@@ -1132,13 +1188,20 @@
   async function importToCanvas() {
     if (!S.sessionId) { toast('还没有可导入的会话，先生成方案和几幕画面', true); return; }
     try {
+      const scenes = ((S.plan && S.plan.scenes) || []).map((scn, i) => ({
+        index: i + 1,
+        narration: (scn && scn.narration) || '',
+        image_prompt: (scn && scn.image_prompt) || '',
+        motion_prompt: (scn && scn.motion_prompt) || '',
+      })).filter((scn) => scn.narration || scn.image_prompt || scn.motion_prompt);
       const d = await postJson('/api/canvas/import-session', {
         session_id: S.sessionId, title: (S.topic || '创作台').slice(0, 20) || '创作台',
+        scenes,
       });
       const sc = new URLSearchParams(location.search).get('sharecode') || '';
       const url = d.url + (sc ? '&sharecode=' + encodeURIComponent(sc) : '');
       window.open(url, '_blank');
-      toast('已导入画布（' + d.videos + ' 段镜头）：新标签页打开，可拼接成片 / 精修 / 重生成');
+      toast('已转成画布（' + (d.nodes || 0) + ' 个节点含文案 · ' + d.videos + ' 段镜头）：新标签页打开，可拼接成片 / 精修 / 重生成');
       logLine('已把当前会话导入画布：' + d.canvas_id, 'ok');
     } catch (e) { toast('导入画布失败：' + humanError(e), true); }
   }
@@ -1156,6 +1219,7 @@
       seed: s && s.seed ? Number(s.seed) : null,
       negative_prompt: (s && s.negative_prompt) || '',
       voice: (s && s.voice) || S.settings.voice || '',
+      speed: Number((s && s.speed) || S.settings.speed || 1) || 1,
       ref_image: refFor(idx),
       cast: (S.settings.cast || []).filter((c) => c && String(c.name || '').trim() && c.voice)
         .map((c) => ({ name: String(c.name).trim().slice(0, 12), voice: c.voice })),
@@ -1275,7 +1339,7 @@
     paintBar();
     try {
       const d = await postJson('/api/shot/audio', shotPayload(idx, {
-        text: s.narration, model: '', speed: 1.0,
+        text: s.narration, model: '', speed: Number((s && s.speed) || S.settings.speed || 1) || 1,
       }));
       S.shots.audios[String(idx)] = d.audio;
       // 旁白只用来「对齐」：镜头该多长还是按分镜预算（3/5/8/10s），
@@ -1520,6 +1584,9 @@
       label: !!S.settings.labelOn, transition: S.settings.transition,
       fit_audio: !!S.settings.fitAudio, bgm_volume: Number(S.settings.bgmVolume),
       clean_export: !!S.settings.cleanExport,
+      subtitle_bi: !!S.settings.subBilingual,
+      duck: S.settings.duck !== false,
+      voice_volume: Number(S.settings.voiceVolume) || 0,
       scenes: o.map((idx) => {
         const s = sceneByIndex(idx) || {};
         return {
@@ -1870,7 +1937,8 @@
     ['endframe', '分镜尾帧'], ['canvas', '画布出图'], ['video', '分镜镜头'], ['extend', '延长镜头'],
     ['canvas_video', '画布视频'], ['audio', '旁白配音'], ['final', '成片'], ['upload', '手动上传']];
   const AST = { items: [], total: 0, counts: {}, mediaCounts: {}, catMedia: {},
-    media: 'all', cat: 'all', q: '', timer: null, confirmDel: '', pickScene: null };
+    media: 'all', cat: 'all', q: '', timer: null, confirmDel: '', pickScene: null,
+    usage: { bytes: 0, count: 0, max: 300 }, selected: new Set() };
 
   async function refreshAssetBadge() {
     try {
@@ -1920,7 +1988,9 @@
     if (a.prompt) acts.push('<button class="asset-act" data-aact="copy">复制词</button>');
     acts.push('<button class="asset-act" data-aact="fav" title="收藏后不会被自动清理">' + (a.favorite ? '取消收藏' : '收藏') + '</button>');
     acts.push('<button class="asset-act danger' + (del ? ' confirm' : '') + '" data-aact="del">' + (del ? '确认删除？' : '删除') + '</button>');
-    return '<article class="asset-card" data-id="' + esc(a.id) + '" data-media="' + esc(media) + '">' +
+    const picked = AST.selected.has(a.id);
+    return '<article class="asset-card' + (picked ? ' picked' : '') + '" data-id="' + esc(a.id) + '" data-media="' + esc(media) + '">' +
+      '<label class="asset-pick" title="勾选后可批量删除"><input type="checkbox" data-apick' + (picked ? ' checked' : '') + ' /><span>选</span></label>' +
       thumb +
       '<div class="asset-body">' +
         '<div class="asset-tags">' + tags.filter(Boolean).map((t) => '<span>' + esc(t) + '</span>').join('') + '</div>' +
@@ -1956,6 +2026,27 @@
     }).join('');
   }
 
+  function updateAssetBulk() {
+    const n = AST.selected.size;
+    const del = $('assetBatchDel');
+    if (del) {
+      del.textContent = '批量删除' + (n ? ' (' + n + ')' : '');
+      del.disabled = !n;
+    }
+    const all = $('assetSelAll');
+    if (all) {
+      const every = AST.items.length > 0 && AST.items.every((a) => AST.selected.has(a.id));
+      all.textContent = every ? '取消全选' : '全选本页';
+    }
+    const usage = $('assetUsage');
+    if (usage) {
+      const u = AST.usage || {};
+      const mb = (Number(u.bytes || 0) / 1048576).toFixed(1);
+      usage.textContent = '已用 ' + mb + ' MB · ' + Number(u.count || AST.total || 0) + '/' + Number(u.max || 300) + ' 个' +
+        (n ? (' · 已勾选 ' + n + ' 个') : '');
+    }
+  }
+
   function renderAssets() {
     renderAssetFilters();
     const grid = $('assetGrid');
@@ -1967,6 +2058,7 @@
       : (AST.total
         ? ('共 ' + AST.total + (AST.media === 'all' ? ' 个素材' : ' 个' + mname) + '（图 / 视频 / 配音 / 成片），可设参考图、设 BGM、下载或删除')
         : '生成过的图 / 视频 / 配音 / 成片会自动储存在这里，跨会话、重启后仍在');
+    updateAssetBulk();
     if (!AST.items.length) {
       grid.innerHTML = '<div class="asset-empty">' + (AST.q || AST.cat !== 'all' || AST.media !== 'all'
         ? '这个筛选下没有素材，换个类型或关键词试试'
@@ -1989,6 +2081,7 @@
       AST.counts = d.counts || {};
       AST.mediaCounts = d.media_counts || {};
       AST.catMedia = d.category_media || {};
+      AST.usage = d.usage || { bytes: 0, count: AST.total, max: 300 };
       const b = $('assetCount'); if (b) b.textContent = AST.total ? String(AST.total) : '';
       renderAssets();
     } catch (e) {
@@ -2150,9 +2243,542 @@
       const card = btn.closest('.asset-card'); if (!card) return;
       assetClick(card.dataset.id, btn.dataset.aact);
     });
+    const gridBox = $('assetGrid');
+    gridBox.addEventListener('change', (e) => {
+      const cb = e.target.closest('[data-apick]'); if (!cb) return;
+      const card = cb.closest('.asset-card'); if (!card) return;
+      if (cb.checked) AST.selected.add(card.dataset.id); else AST.selected.delete(card.dataset.id);
+      card.classList.toggle('picked', cb.checked);
+      updateAssetBulk();
+    });
+    const selAll = $('assetSelAll');
+    if (selAll) selAll.addEventListener('click', () => {
+      const every = AST.items.length > 0 && AST.items.every((a) => AST.selected.has(a.id));
+      AST.items.forEach((a) => { if (every) AST.selected.delete(a.id); else AST.selected.add(a.id); });
+      renderAssets();
+    });
+    const batchDel = $('assetBatchDel');
+    if (batchDel) batchDel.addEventListener('click', async () => {
+      const ids = Array.from(AST.selected);
+      if (!ids.length) { toast('先勾选要删除的素材', true); return; }
+      batchDel.disabled = true;
+      try {
+        const d = await postJson('/api/library/delete-batch', { ids });
+        AST.selected.clear();
+        const cnt = Number(d && (d.count != null ? d.count : (Array.isArray(d.deleted) ? d.deleted.length : d.deleted))) || ids.length;
+        toast('已批量删除 ' + cnt + ' 个素材');
+        loadAssets(false);
+        refreshAssetBadge();
+      } catch (e) {
+        toast('批量删除失败：' + humanError(e), true);
+        updateAssetBulk();
+      }
+    });
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && $('assetModal') && !$('assetModal').classList.contains('hidden')) closeAssets();
     });
+  }
+
+  // ---------------------------------------------------------------- P7 角色库 / 分镜助手 / 素材库 / 多语言
+  function renderRolesLib() {
+    const box = $('rolesBox'); if (!box) return;
+    const list = S.rolesLib || [];
+    const cnt = $('roleCount'); if (cnt) cnt.textContent = list.length + ' 个';
+    if (!list.length) {
+      box.innerHTML = '<p class="pnote">还没有角色卡：填好名称、音色、语速后保存，写旁白时可一键套用（形象参考图/描述可选）。</p>';
+      return;
+    }
+    box.innerHTML = list.map((r) => {
+      const avatar = r.ref
+        ? '<img src="' + esc(r.ref) + '" alt="' + esc(r.name) + '" />'
+        : '<span class="role-ava">' + esc((r.name || '角').slice(0, 1)) + '</span>';
+      return '<div class="role-card" data-rid="' + esc(r.id) + '">' +
+        '<div class="role-card-main">' + avatar +
+          '<div><b>' + esc(r.name) + '</b><span>' + esc(r.voice) + ' · ' + Number(r.speed || 1).toFixed(2) + '×' +
+            (r.prompt ? ' · ' + esc(String(r.prompt).slice(0, 34)) : '') + '</span></div>' +
+        '</div>' +
+        '<div class="role-card-ops">' +
+          '<button class="mini" type="button" data-role-apply="' + esc(r.id) + '" title="套用音色/语速/形象到创作台">套用</button>' +
+          '<button class="mini" type="button" data-role-del="' + esc(r.id) + '" title="删除角色卡">删除</button>' +
+        '</div></div>';
+    }).join('');
+  }
+
+  async function loadRolesLib() {
+    try {
+      const d = await getJson('/api/roles');
+      S.rolesLib = Array.isArray(d.items) ? d.items : [];
+    } catch (_) { S.rolesLib = S.rolesLib || []; }
+    renderRolesLib();
+    if (S.plan) reRenderBoard();
+  }
+
+  async function loadRoleAssets() {
+    try {
+      const d = await getJson('/api/library?media=image&limit=40');
+      S.roleAssets = Array.isArray(d.items) ? d.items : [];
+    } catch (_) { S.roleAssets = S.roleAssets || []; }
+    const sel = $('roleRefAsset'); if (!sel) return;
+    const cur = sel.value;
+    sel.innerHTML = '<option value="">不设形象参考图</option>' + (S.roleAssets || []).map((a) => {
+      const label = String(a.label || a.prompt || '资产图片').replace(/\s+/g, ' ').slice(0, 22);
+      return '<option value="' + esc(a.id) + '">' + esc(label) + '</option>';
+    }).join('');
+    if (cur && Array.from(sel.options).some((o) => o.value === cur)) sel.value = cur;
+  }
+
+  async function saveRoleFromPanel() {
+    const name = (($('roleName') && $('roleName').value) || '').trim().slice(0, 16);
+    if (!name) { toast('先给角色起个名字，如：小美', true); if ($('roleName')) $('roleName').focus(); return; }
+    const voice = (($('roleVoice') && $('roleVoice').value) || S.settings.voice || '').trim();
+    if (!voice) { toast('先选择角色音色', true); return; }
+    const speed = Math.max(0.5, Math.min(2, Number(($('roleSpeed') && $('roleSpeed').value) || S.settings.speed || 1) || 1));
+    const prompt = (($('roleDesc') && $('roleDesc').value) || '').trim().slice(0, 200);
+    const ref_asset = ($('roleRefAsset') && $('roleRefAsset').value) || '';
+    const btn = $('roleSaveBtn'); if (btn) btn.disabled = true;
+    try {
+      const d = await postJson('/api/roles/save', { name, voice, speed, prompt, ref_asset });
+      const item = (d && d.item) || { name, voice, speed, prompt };
+      toast('已保存角色「' + item.name + '」：写旁白/配音时可一键套用');
+      if ($('roleName')) $('roleName').value = '';
+      if ($('roleDesc')) $('roleDesc').value = '';
+      logLine('角色库已保存角色「' + item.name + '」：' + voice + ' · ' + speed.toFixed(2) + '×');
+      await loadRolesLib();
+    } catch (e) { toast('保存角色失败：' + humanError(e), true); }
+    finally { if (btn) btn.disabled = false; }
+  }
+
+  async function applyRoleById(rid) {
+    const r = (S.rolesLib || []).find((x) => x.id === rid);
+    if (!r) return;
+    S.settings.voice = r.voice || S.settings.voice;
+    S.settings.speed = Number(r.speed || 1) || 1;
+    saveSetting('voice', S.settings.voice);
+    saveSetting('speed', S.settings.speed);
+    const vs = $('voiceSelect'); if (vs && r.voice) vs.value = r.voice;
+    const vsp = $('voiceSpeed'); if (vsp) vsp.value = String(S.settings.speed);
+    if (S.plan && Array.isArray(S.plan.scenes)) {
+      S.plan.scenes.forEach((sc) => {
+        if (!sc) return;
+        sc.voice = r.voice || sc.voice;
+        sc.speed = Number(r.speed || 1) || 1;
+        sc.role = r.name;
+        if (r.prompt) {
+          const tag = String(r.prompt).slice(0, 12);
+          if (!String(sc.image_prompt || '').includes(tag)) {
+            sc.image_prompt = ((sc.image_prompt || '').trim() ? String(sc.image_prompt).trim() + ', ' : '') + r.prompt;
+          }
+        }
+      });
+      reRenderBoard();
+      scheduleSaveScene();
+    }
+    if (r.ref) {
+      try {
+        if (!S.sessionId) await ensureSession();
+        const res = await fetch(r.ref, { cache: 'no-store' });
+        if (res.ok) {
+          const blob = await res.blob();
+          const fd = new FormData();
+          fd.append('file', blob, 'role-' + String(r.id || 'x') + '.png');
+          const up = await fetch('/api/upload/' + encodeURIComponent(S.sessionId) + '?kind=ref', {
+            method: 'POST', body: fd, headers: apiHeaders(),
+          });
+          const d = await readJson(up, '角色参考图上传失败');
+          if (d && d.file) {
+            S.shots.refs = Object.assign({}, S.shots.refs, { main: Object.assign({}, d.file, { t: Date.now() }) });
+            if (S.plan) reRenderBoard();
+          }
+        }
+      } catch (_) { /* 形象参考图失败不影响角色音色套用 */ }
+    }
+    toast('已套用角色「' + r.name + '」：音色 ' + esc(r.voice) + ' · 语速 ' + Number(r.speed || 1).toFixed(2) + '×' +
+      (r.ref ? ' · 已设形象参考图' : '') + (r.prompt && S.plan ? ' · 形象描述已追加到画面提示词' : ''));
+    logLine('已套用角色卡「' + r.name + '」：' + r.voice + ' · ' + Number(r.speed || 1).toFixed(2) + '×');
+  }
+
+  async function deleteRoleById(rid) {
+    const r = (S.rolesLib || []).find((x) => x.id === rid);
+    try {
+      await postJson('/api/roles/delete', { id: rid });
+      toast('已删除角色「' + ((r && r.name) || '角色') + '」');
+      await loadRolesLib();
+    } catch (e) { toast('删除角色失败：' + humanError(e), true); }
+  }
+
+  // 分镜 AI 助手
+  function sbRender() {
+    const box = $('sbResult'); if (!box) return;
+    const list = S.sb.scenes || [];
+    if (!list.length) {
+      box.innerHTML = '<p class="pnote">输入主题后点「生成分镜」，会给出每镜的台词、画面描述与运镜；可单镜重写后套用到创作台分镜。</p>';
+      return;
+    }
+    box.innerHTML = '<div class="sb-toolbar">' +
+      '<button class="btn primary" type="button" id="sbApplyAll" data-sb-apply-all="1">全部套用到分镜方案</button>' +
+      '<button class="btn" type="button" id="sbCopy" data-sb-copy="1">复制脚本</button>' +
+      '<button class="btn" type="button" data-sb-regen="1">换一批</button>' +
+      '</div>' +
+      list.map((sc, i) =>
+        '<div class="sb-item" data-sbi="' + i + '">' +
+          '<div class="sb-head"><b>第 ' + (i + 1) + ' 镜</b>' +
+            '<span class="tag-soft">' + esc(sc.shot || '中景') + (sc.camera ? ' · ' + esc(sc.camera) : '') +
+            ' · ' + Number(sc.duration_seconds || 5) + 's</span>' +
+            '<button class="mini" type="button" data-sb-rewrite="' + (i + 1) + '">重写这一镜</button>' +
+          '</div>' +
+          '<p class="sb-line"><b>台词：</b>' + esc(sc.narration || '（无）') + '</p>' +
+          '<p class="sb-line"><b>画面：</b>' + esc(sc.image_prompt || '') + '</p>' +
+          '<p class="sb-line"><b>运镜：</b>' + esc(sc.motion_prompt || '') + '</p>' +
+        '</div>').join('');
+  }
+
+  async function sbGenerate(rewriteIndex) {
+    const topic = (($('sbTopic') && $('sbTopic').value) || '').trim() || (S.topic || '').trim();
+    if (!topic) { toast('先输入一个主题，如：雨夜霓虹街道的赛博猫', true); if ($('sbTopic')) $('sbTopic').focus(); return; }
+    if (S.sb.busy) return;
+    S.sb.busy = true;
+    const rewrite = Number(rewriteIndex) || 0;
+    const nReq = Math.max(1, Math.min(8, Number(($('sbScenes') && $('sbScenes').value) || 3) || 3));
+    const n = rewrite ? Math.max(nReq, (S.sb.scenes || []).length || nReq) : nReq;
+    const style = ($('sbStyle') && $('sbStyle').value) || S.settings.style || 'cinematic';
+    const pill = $('sbPill');
+    if (pill) { pill.textContent = rewrite ? '重写第 ' + rewrite + ' 镜…' : '生成中…'; pill.className = 'pill run'; }
+    try {
+      const body = {
+        topic, brief: S.brief || '', style, ratio: S.settings.ratio, scenes: n,
+        tone: S.settings.tone, rewrite_index: rewrite,
+      };
+      if (rewrite) body.existing = S.sb.scenes || [];
+      const d = await postJson('/api/storyboard/assist', body);
+      const got = Array.isArray(d.scenes) ? d.scenes : [];
+      if (rewrite && got.length) {
+        // 单镜重写：把重写结果合并回当前列表
+        const list = (S.sb.scenes || []).slice();
+        const hit = got.find((x) => Number(x.index) === rewrite) || got[0];
+        if (hit) {
+          if (list.length >= rewrite) list[rewrite - 1] = hit;
+          else list.push(hit);
+          S.sb.scenes = list;
+        } else S.sb.scenes = got;
+      } else {
+        S.sb.scenes = got;
+        S.sb.topic = topic;
+      }
+      if (pill) { pill.textContent = d.engine || '内置模板'; pill.className = 'pill ok'; }
+      sbRender();
+      toast(rewrite ? ('已重写第 ' + rewrite + ' 镜（' + (d.engine || '内置模板') + '）')
+        : ('已生成 ' + S.sb.scenes.length + ' 镜分镜（' + (d.engine || '内置模板') + '）'));
+      logLine('分镜助手' + (rewrite ? ('重写第 ' + rewrite + ' 镜') : ('生成 ' + S.sb.scenes.length + ' 镜')));
+    } catch (e) {
+      if (pill) { pill.textContent = '失败'; pill.className = 'pill low'; }
+      toast('分镜助手失败：' + humanError(e), true);
+    } finally { S.sb.busy = false; }
+  }
+
+  function sbApplyAll() {
+    const list = S.sb.scenes || [];
+    if (!list.length) { toast('先生成一份分镜脚本', true); return; }
+    const topic = (S.sb.topic || (($('sbTopic') && $('sbTopic').value) || '').trim() || S.topic || '分镜脚本').slice(0, 40);
+    if (!S.plan) {
+      S.topic = S.topic || topic;
+      S.plan = { topic, scenes: [] };
+      if (!S.planStatus || S.planStatus === 'idle') S.planStatus = 'completed';
+      if ($('projectTitle')) $('projectTitle').textContent = S.topic.slice(0, 22) + (S.topic.length > 22 ? '…' : '');
+    }
+    const camMap = { '缓慢推近': 'push', '缓慢拉远': 'pull', '横向跟拍': 'pan_r', '轻微环绕': 'orbit' };
+    S.plan.scenes = list.map((sc) => ({
+      narration: sc.narration || '', image_prompt: sc.image_prompt || '', motion_prompt: sc.motion_prompt || '',
+      duration_seconds: Number(sc.duration_seconds) || 5,
+      camera: camMap[sc.camera] || sc.camera || 'push',
+      shot: sc.shot || '',
+    }));
+    S.sb.topic = topic;
+    renderThread(true);
+    updatePills();
+    scheduleSaveScene();
+    toast('已套用分镜助手脚本：' + S.plan.scenes.length + ' 幕（可逐幕再改提示词 / 台词 / 运镜）');
+    logLine('已把分镜助手脚本套用到创作台分镜方案（' + S.plan.scenes.length + ' 幕）', 'ok');
+  }
+
+  async function sbCopyScript() {
+    const list = S.sb.scenes || [];
+    if (!list.length) { toast('先生成分镜', true); return; }
+    const text = list.map((sc, i) => '第 ' + (i + 1) + ' 镜（' + (sc.shot || '') + ' / ' + (sc.camera || '') + '）\n' +
+      '台词：' + (sc.narration || '') + '\n画面：' + (sc.image_prompt || '') + '\n运镜：' + (sc.motion_prompt || '')).join('\n\n');
+    try { await navigator.clipboard.writeText(text); toast('分镜脚本已复制'); }
+    catch (_) { toast('复制失败，请手动选择文本复制', true); }
+  }
+
+  // 内置 BGM / 音效素材库
+  function renderAudioLibrary() {
+    const bgm = (S.audioLib && S.audioLib.bgm) || [];
+    const sfx = (S.audioLib && S.audioLib.sfx) || [];
+    const sel = $('bgmPresetSel');
+    if (sel) {
+      const cur = sel.value;
+      sel.innerHTML = bgm.length
+        ? bgm.map((b) => '<option value="' + esc(b.key) + '">' + esc(b.name) + '</option>').join('')
+        : '<option value="">无内置 BGM</option>';
+      if (cur && bgm.some((b) => b.key === cur)) sel.value = cur;
+    }
+    const chips = $('sfxChips');
+    if (chips) {
+      chips.innerHTML = sfx.map((x) =>
+        '<button type="button" class="chip' + (S.sfxSel === x.key ? ' active' : '') + '" data-sfx="' + esc(x.key) +
+        '" title="' + esc(x.desc || '') + '">♪ ' + esc(x.name) + '</button>').join('');
+    }
+    const desc = $('sfxDesc');
+    if (desc) {
+      const x = sfx.find((z) => z.key === S.sfxSel) || sfx[0];
+      desc.textContent = x ? (x.name + '：' + (x.desc || '')) : '内置音效素材';
+    }
+  }
+
+  async function loadAudioLibrary() {
+    let lib = (S.config && S.config.audio_library) || null;
+    if (!lib || (!(lib.bgm || []).length && !(lib.sfx || []).length)) {
+      try {
+        const d = await getJson('/api/audio/library');
+        lib = { bgm: d.bgm || [], sfx: d.sfx || [] };
+        if (S.config) S.config.audio_library = lib;
+      } catch (_) { lib = lib || { bgm: [], sfx: [] }; }
+    }
+    S.audioLib = lib;
+    renderAudioLibrary();
+  }
+
+  async function bgmPreview() {
+    const k = ($('bgmPresetSel') && $('bgmPresetSel').value) || 'calm';
+    const btn = $('bgmPresetTry'); if (btn) btn.disabled = true;
+    try {
+      const d = await postJson('/api/audio/library/generate', { kind: 'bgm', style: k, duration: 12, save: false });
+      const au = $('bgmPresetAudio');
+      if (au) { au.src = d.url + '?t=' + Date.now(); const p = au.play(); if (p && p.catch) p.catch(() => {}); }
+      toast('试听内置 BGM：' + (d.name || k));
+    } catch (e) { toast('试听 BGM 失败：' + humanError(e), true); }
+    finally { if (btn) btn.disabled = false; }
+  }
+
+  async function bgmApplyPreset() {
+    const k = ($('bgmPresetSel') && $('bgmPresetSel').value) || 'calm';
+    const btn = $('bgmPresetApply'); if (btn) btn.disabled = true;
+    try {
+      if (!S.sessionId) await ensureSession();
+      const gen = await postJson('/api/audio/library/generate', { kind: 'bgm', style: k, duration: 12, save: true });
+      const d = await postJson('/api/canvas/apply-audio', { session_id: S.sessionId, kind: 'bgm', style: k, duration: 12 });
+      S.shots.meta = S.shots.meta || {};
+      S.shots.meta.bgm = d.file;
+      const nm = $('bgmName'); if (nm) nm.textContent = d.file || 'bgm.mp3';
+      refreshAssetBadge();
+      const item = (S.config.audio_library && S.config.audio_library.bgm || []).find((b) => b.key === k);
+      toast('已应用内置 BGM「' + ((item && item.name) || k) + '」：合成时自动混入并按音量压低，有旁白会闪避');
+      logLine('已应用素材库 BGM：' + ((item && item.name) || k) + (gen && gen.item ? '（已存入资产库）' : ''));
+    } catch (e) { toast('应用 BGM 失败：' + humanError(e), true); }
+    finally { if (btn) btn.disabled = false; }
+  }
+
+  async function sfxPreview(style) {
+    const k = style || S.sfxSel || 'ding';
+    S.sfxSel = k;
+    renderAudioLibrary();
+    try {
+      const d = await postJson('/api/audio/library/generate', { kind: 'sfx', style: k, save: false });
+      const au = $('sfxAudio');
+      if (au) { au.src = d.url + '?t=' + Date.now(); const p = au.play(); if (p && p.catch) p.catch(() => {}); }
+      toast('试听音效：' + (d.name || k));
+    } catch (e) { toast('试听音效失败：' + humanError(e), true); }
+  }
+
+  async function sfxSave() {
+    const k = S.sfxSel || 'ding';
+    try {
+      const d = await postJson('/api/audio/library/generate', { kind: 'sfx', style: k, save: true });
+      refreshAssetBadge();
+      toast('音效已存入资产库：' + (d.name || k));
+      logLine('内置音效已存入资产库：' + (d.name || k));
+    } catch (e) { toast('存入资产库失败：' + humanError(e), true); }
+  }
+
+  // 多语言版本
+  function renderLangResult(engine) {
+    const box = $('langResult'); if (!box) return;
+    const lines = S.langLines || [];
+    if (!lines.length) { box.innerHTML = ''; return; }
+    const target = S.langTarget || 'en';
+    const label = target === 'ja' ? '日文' : target === 'en' ? '英文' : '中文';
+    box.innerHTML = '<div class="lang-note">' + esc(engine || '内置翻译') + ' · 目标：' + label + '</div>' +
+      lines.map((t, i) => '<div class="lang-line"><b>第 ' + (i + 1) + ' 幕</b><span>' + esc(t || '（空）') + '</span></div>').join('') +
+      '<div class="lang-ops">' +
+        '<button class="mini go" type="button" data-lang-apply="1">应用为分镜旁白（' + label + '版）</button>' +
+        '<button class="mini" type="button" data-lang-restore="1">恢复中文原稿</button>' +
+        '<button class="mini" type="button" data-lang-copy="1">复制译文</button>' +
+      '</div>';
+  }
+
+  async function translateNarrations() {
+    const scenes = (S.plan && S.plan.scenes) || [];
+    if (!scenes.length) { toast('先生成方案（有旁白文案）再生成多语言版本', true); return; }
+    const lines = scenes.map((s) => String((s && s.narration) || '').trim());
+    if (!lines.some(Boolean)) { toast('当前各幕还没有旁白文案，先写旁白再翻译', true); return; }
+    const target = ($('langTarget') && $('langTarget').value) || S.settings.langTarget || 'en';
+    const btn = $('langGenBtn'); if (btn) btn.disabled = true;
+    try {
+      const d = await postJson('/api/translate', {
+        lines, target, text: '', api_key: mediaKey(),
+        llm: { preset: S.settings.preset, base_url: S.settings.base, model: S.settings.model, api_key: S.settings.llmKey },
+      });
+      S.langLines = Array.isArray(d.lines) ? d.lines : [];
+      S.langTarget = target;
+      saveSetting('langTarget', target);
+      renderLangResult(d.engine || '内置翻译');
+      toast('已生成 ' + (target === 'ja' ? '日文' : target === 'en' ? '英文' : '中文') + '译文（' + (d.engine || '内置翻译') + '）：可应用为分镜旁白或复制');
+      logLine('多语言版本已生成：' + target + '（' + (d.engine || '内置翻译') + '）');
+    } catch (e) { toast('翻译失败：' + humanError(e), true); }
+    finally { if (btn) btn.disabled = false; }
+  }
+
+  function applyLangVersion() {
+    const scenes = (S.plan && S.plan.scenes) || [];
+    const lines = S.langLines || [];
+    if (!scenes.length || !lines.length) { toast('先生成翻译结果', true); return; }
+    const target = S.langTarget || 'en';
+    let n = 0;
+    scenes.forEach((s, i) => {
+      if (!s || lines[i] == null) return;
+      if (s.narration_zh == null) s.narration_zh = s.narration || '';
+      s.narration = String(lines[i] || '');
+      s.lang = target;
+      n += 1;
+    });
+    reRenderBoard();
+    scheduleSaveScene();
+    toast('已应用 ' + (target === 'ja' ? '日文' : target === 'en' ? '英文' : '中文') + '版旁白（' + n + ' 幕）：重新合成配音/成片后生效，原中文可随时恢复');
+    logLine('已应用多语言旁白：' + target + ' 版（' + n + ' 幕）');
+  }
+
+  function restoreLangVersion() {
+    const scenes = (S.plan && S.plan.scenes) || [];
+    let n = 0;
+    scenes.forEach((s) => {
+      if (s && s.narration_zh != null && s.narration_zh !== '') {
+        s.narration = s.narration_zh;
+        delete s.narration_zh; delete s.lang;
+        n += 1;
+      }
+    });
+    if (!n) { toast('没有可恢复的中文原稿', true); return; }
+    reRenderBoard();
+    scheduleSaveScene();
+    toast('已恢复中文原稿（' + n + ' 幕）');
+  }
+
+  async function copyLangLines() {
+    const text = (S.langLines || []).join('\n');
+    if (!text) { toast('还没有译文', true); return; }
+    try { await navigator.clipboard.writeText(text); toast('译文已复制'); }
+    catch (_) { toast('复制失败，请手动复制', true); }
+  }
+
+  function bindStudioExtras() {
+    const rs = $('roleSpeed');
+    if (rs) rs.addEventListener('input', () => { const lab = $('roleSpeedVal'); if (lab) lab.textContent = Number(rs.value).toFixed(2) + '×'; });
+    const rb = $('roleSaveBtn'); if (rb) rb.addEventListener('click', saveRoleFromPanel);
+    const rr = $('roleReloadBtn');
+    if (rr) rr.addEventListener('click', () => { loadRolesLib(); loadRoleAssets(); toast('已刷新角色库'); });
+    const rbox = $('rolesBox');
+    if (rbox) rbox.addEventListener('click', (e) => {
+      const ap = e.target.closest('[data-role-apply]');
+      if (ap) { applyRoleById(ap.dataset.roleApply); return; }
+      const dl = e.target.closest('[data-role-del]');
+      if (dl) deleteRoleById(dl.dataset.roleDel);
+    });
+
+    const dk = $('duckOn');
+    if (dk) dk.addEventListener('change', (e) => {
+      saveSetting('duck', !!e.target.checked);
+      toast(e.target.checked ? '已开启：有旁白时自动压低 BGM（闪避）' : '已关闭 BGM 自动闪避（合成时生效）');
+    });
+    const vv = $('voiceVol');
+    if (vv) vv.addEventListener('input', (e) => {
+      const n = Math.max(0, Math.min(200, Number(e.target.value) || 0));
+      saveSetting('voiceVolume', n / 100);
+      const lab = $('voiceVolVal'); if (lab) lab.textContent = n + '%';
+    });
+    const bi = $('subBi');
+    if (bi) bi.addEventListener('change', (e) => {
+      saveSetting('subBilingual', !!e.target.checked);
+      toast(e.target.checked ? '已开启中英双语字幕：每句字幕下附英文译文（合成时生效）' : '已关闭中英双语字幕');
+    });
+    const vsp = $('voiceSpeed');
+    if (vsp) vsp.addEventListener('change', (e) => {
+      const v = Math.max(0.5, Math.min(2, Number(e.target.value) || 1));
+      saveSetting('speed', v);
+      if (S.plan && Array.isArray(S.plan.scenes)) {
+        S.plan.scenes.forEach((sc) => { if (sc) sc.speed = v; });
+        reRenderBoard();
+        scheduleSaveScene();
+      }
+      toast('旁白语速已统一为 ' + v.toFixed(2) + '×（重新合成旁白后生效）');
+    });
+
+    const sbg = $('sbGenBtn'); if (sbg) sbg.addEventListener('click', () => sbGenerate(0));
+    const sbt = $('sbTopic');
+    if (sbt) sbt.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); sbGenerate(0); }
+    });
+    const sbr = $('sbResult');
+    if (sbr) sbr.addEventListener('click', (e) => {
+      const rw = e.target.closest('[data-sb-rewrite]');
+      if (rw) { sbGenerate(Number(rw.dataset.sbRewrite)); return; }
+      if (e.target.closest('[data-sb-apply-all]')) { sbApplyAll(); return; }
+      if (e.target.closest('[data-sb-copy]')) { sbCopyScript(); return; }
+      if (e.target.closest('[data-sb-regen]')) { sbGenerate(0); return; }
+    });
+
+    const btry = $('bgmPresetTry'); if (btry) btry.addEventListener('click', bgmPreview);
+    const bap = $('bgmPresetApply'); if (bap) bap.addEventListener('click', bgmApplyPreset);
+    const sfc = $('sfxChips');
+    if (sfc) sfc.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-sfx]'); if (!b) return;
+      sfxPreview(b.dataset.sfx);
+    });
+    const sfs = $('sfxSaveBtn'); if (sfs) sfs.addEventListener('click', sfxSave);
+
+    const lt = $('langTarget');
+    if (lt) lt.addEventListener('change', (e) => {
+      S.langTarget = e.target.value || 'en';
+      saveSetting('langTarget', S.langTarget);
+      if (S.langLines && S.langLines.length) renderLangResult('已切换目标语言');
+    });
+    const lgb = $('langGenBtn'); if (lgb) lgb.addEventListener('click', translateNarrations);
+    const lgr = $('langResult');
+    if (lgr) lgr.addEventListener('click', (e) => {
+      if (e.target.closest('[data-lang-apply]')) { applyLangVersion(); return; }
+      if (e.target.closest('[data-lang-restore]')) { restoreLangVersion(); return; }
+      if (e.target.closest('[data-lang-copy]')) { copyLangLines(); }
+    });
+  }
+
+  function initStudioExtras() {
+    const sbSc = $('sbScenes');
+    if (sbSc) sbSc.innerHTML = [1, 2, 3, 4, 5, 6].map((n) =>
+      '<option value="' + n + '"' + (n === 3 ? ' selected' : '') + '>' + n + ' 镜</option>').join('');
+    const sbSt = $('sbStyle');
+    if (sbSt) {
+      const styles = (S.config && S.config.styles) || [];
+      sbSt.innerHTML = styles.length
+        ? styles.map((x) => '<option value="' + esc(x.v) + '">' + esc(x.t) + '</option>').join('')
+        : '<option value="cinematic">电影感</option>';
+      if (S.settings.style) sbSt.value = S.settings.style;
+    }
+    const rs = $('roleSpeed');
+    if (rs) {
+      rs.value = String(S.settings.speed || 1);
+      const lab = $('roleSpeedVal'); if (lab) lab.textContent = Number(rs.value).toFixed(2) + '×';
+    }
+    loadRolesLib();
+    loadRoleAssets();
+    loadAudioLibrary();
   }
 
   // ---------------------------------------------------------------- 面板
@@ -2240,7 +2866,7 @@
   async function boot() {
     syncCanvasEntry();
     loadSettings();
-    const BUILD = '20261217c';
+    const BUILD = '20261222a';
     const bt = $('buildTag');
     if (bt) bt.textContent = 'v' + BUILD;
 
@@ -2286,6 +2912,8 @@
     renderTaskStages(-1, '');
     updatePills();
     renderThread(true);
+    bindStudioExtras();
+    initStudioExtras();
     refreshAssetBadge();
 
     if (!online) {

@@ -33,6 +33,9 @@
     seq: 1,
     savedAt: 0,
     timeline: null,
+    jobs: {},
+    stopRequested: false,
+    currentJob: '',
   };
 
   // ---------------------------------------------------------------- 工具
@@ -94,6 +97,21 @@
       throw new Error(data.detail || data.message || ('请求失败 ' + res.status));
     }
     return data;
+  }
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  function cancelledError() {
+    const e = new Error('已取消');
+    e.cancelled = true;
+    return e;
+  }
+
+  async function getJsonNoCache(path) {
+    const res = await cvFetch(path, { cache: 'no-store', headers: libHeaders() }, 2);
+    let d = {};
+    try { d = await res.json(); } catch (_) { d = {}; }
+    if (!res.ok) throw new Error(d.detail || d.message || ('请求失败 ' + res.status));
+    return d;
   }
 
   // ---------------------------------------------------------------- 存储
@@ -312,7 +330,7 @@
     return true;
   }
 
-  function importProjectText(text) {
+  function importProjectText(text, merge) {
     let d = null;
     try { d = JSON.parse(text); } catch (_) { toast('导入失败：文件不是有效的 JSON', true); return false; }
     if (!d || typeof d !== 'object' || !Array.isArray(d.nodes)) { toast('导入失败：不是画布工程文件（缺少 nodes）', true); return false; }
@@ -330,6 +348,46 @@
     const edges = (Array.isArray(d.edges) ? d.edges : [])
       .filter((e) => e && typeof e === 'object' && ids.has(e.from) && ids.has(e.to))
       .map((e) => ({ id: e.id || uid('e'), from: e.from, to: e.to }));
+    if (merge) {
+      // 追加合并：保留当前画布，把导入工程的节点/连线重映射 ID 后并进来（放到现有内容右侧）
+      const existingIds = new Set(S.nodes.map((n) => n.id));
+      const maxX = S.nodes.reduce((mx, n) => Math.max(mx, Number(n.x) || 0), 0);
+      const shiftX = S.nodes.length ? maxX + 380 : 0;
+      const idMap = {};
+      const addedNodes = [];
+      let total = S.nodes.length;
+      nodes.forEach((nm) => {
+        if (nm.id === 'out0' && existingIds.has('out0')) { idMap[nm.id] = 'out0'; return; }
+        if (total >= 80) return;
+        const copy = JSON.parse(JSON.stringify(nm));
+        const nid = uid(nm.type[0]);
+        idMap[nm.id] = nid;
+        copy.id = nid;
+        copy.x = Math.round((Number(copy.x) || 0) + shiftX);
+        copy.y = Math.round(Number(copy.y) || 0);
+        addedNodes.push(copy);
+        existingIds.add(nid);
+        total += 1;
+      });
+      const validIds = new Set([...S.nodes.map((n) => n.id), ...addedNodes.map((n) => n.id)]);
+      const addedEdges = [];
+      edges.forEach((e) => {
+        const from = idMap[e.from] || e.from;
+        const to = idMap[e.to] || e.to;
+        if (validIds.has(from) && validIds.has(to)) addedEdges.push({ id: uid('e'), from, to });
+      });
+      if (!addedNodes.length) { toast('导入失败：当前画布已达 80 个节点上限', true); return false; }
+      snapshot();
+      S.nodes = S.nodes.concat(addedNodes);
+      S.edges = S.edges.concat(addedEdges);
+      S.seq = Math.max(Number(S.seq) || 0, S.nodes.length + S.edges.length + 1);
+      S.sel = null; S.selEdge = null;
+      renderAll(); fitsSoon(); save();
+      closeBoardModal();
+      const ttl = String(d.title || '导入的工程').trim().slice(0, 40) || '导入的工程';
+      toast('已追加导入工程「' + ttl + '」：' + addedNodes.length + ' 个节点（可撤销）');
+      return true;
+    }
     snapshot();
     S.title = String(d.title || '导入的画布').trim().slice(0, 40) || '导入的画布';
     S.nodes = nodes;
@@ -575,6 +633,209 @@
   }
   function closePngModal() { const m = $('cvPngModal'); if (m) m.classList.add('hidden'); }
 
+  // ---------------------------------------------------------------- 云端历史版本
+  function fmtWhen(ts) {
+    if (!ts) return '';
+    try {
+      const ms = Number(ts) > 1e12 ? Number(ts) : Number(ts) * 1000;
+      return new Date(ms).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    } catch (_) { return ''; }
+  }
+
+  async function openHistoryModal() {
+    const m = $('cvHistoryModal'); if (!m) return;
+    m.classList.remove('hidden');
+    const list = $('cvHistoryList');
+    if (list) list.innerHTML = '<div class="cv-lib-empty">读取历史版本…</div>';
+    try {
+      const cid = await ensureCanvas();
+      await pushCloud();
+      const d = await getJsonNoCache('/api/canvas/history/' + encodeURIComponent(cid));
+      const items = Array.isArray(d.items) ? d.items : [];
+      if (!list) return;
+      if (!items.length) {
+        list.innerHTML = '<div class="cv-lib-empty">还没有历史版本：画布修改并自动保存后，这里会留存最近 ' +
+          (Number(d.max) || 6) + ' 版，可一键恢复。</div>';
+        return;
+      }
+      list.innerHTML = items.map((it) => {
+        const when = fmtWhen(it.saved_at || it.updated_at);
+        const cur = (Number(it.updated_at) || 0) > 0 && S.savedAt && Math.abs((Number(it.updated_at) || 0) * 1000 - S.savedAt) < 2500;
+        return '<div class="cv-hist-item" data-hid="' + esc(it.id) + '">' +
+          '<div class="cv-hist-info"><b>' + esc(it.title || '未命名画布') + '</b>' +
+          '<span>' + esc(when || '未知时间') + ' · ' + Number(it.node_count || 0) + ' 个节点 · ' +
+          Number(it.edge_count || 0) + ' 条连线' + (cur ? ' · 与当前内容相近' : '') + '</span></div>' +
+          '<button class="cv-btn tiny" data-hist-restore="' + esc(it.id) + '">恢复这个版本</button>' +
+          '</div>';
+      }).join('');
+    } catch (e) {
+      if (list) list.innerHTML = '<div class="cv-lib-empty">读取历史版本失败：' + esc((e && e.message) || '未知错误') + '</div>';
+    }
+  }
+  function closeHistoryModal() { const m = $('cvHistoryModal'); if (m) m.classList.add('hidden'); }
+
+  function bindHistoryUI() {
+    const b = $('cvHistoryBtn');
+    if (b) b.addEventListener('click', openHistoryModal);
+    const c = $('cvHistoryClose');
+    if (c) c.addEventListener('click', closeHistoryModal);
+    const m = $('cvHistoryModal');
+    if (m) m.addEventListener('click', async (e) => {
+      if (e.target.closest('[data-histclose]')) { closeHistoryModal(); return; }
+      const btn = e.target.closest('[data-hist-restore]');
+      if (!btn) return;
+      const hid = btn.dataset.histRestore;
+      if (!hid || btn.disabled) return;
+      btn.disabled = true;
+      try {
+        const cid = await ensureCanvas();
+        const d = await api('/api/canvas/history/restore', { canvas_id: cid, id: hid });
+        if (!d || !d.state) throw new Error('恢复失败');
+        adoptState(d.state);
+        syncCanvasUrl();
+        closeHistoryModal();
+        toast('已恢复到历史版本（当前版本已留快照，可再次切换）');
+        pushCloud();
+      } catch (err) {
+        btn.disabled = false;
+        toast('恢复历史版本失败：' + ((err && err.message) || '未知错误'), true);
+      }
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      const hm = $('cvHistoryModal');
+      if (hm && !hm.classList.contains('hidden')) { e.preventDefault(); closeHistoryModal(); }
+    });
+  }
+
+  // ---------------------------------------------------------------- 只读分享链接
+  const SHARE_KIND_LABEL = { canvas: '画布', final: '成片', template: '模板' };
+  S.lastExportFile = '';
+
+  async function copyText(text) {
+    const s = String(text || '');
+    if (!s) return false;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(s);
+        return true;
+      }
+    } catch (_) { /* 回退到 execCommand */ }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = s;
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.focus(); ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return !!ok;
+    } catch (_) { return false; }
+  }
+
+  async function loadShareList() {
+    const box = $('cvShareList'); if (!box) return;
+    try {
+      const d = await getJsonNoCache('/api/share/list');
+      const items = Array.isArray(d.items) ? d.items : [];
+      if (!items.length) { box.innerHTML = '<div class="cv-lib-empty">还没有分享链接：点上方按钮生成一个只读链接</div>'; return; }
+      box.innerHTML = items.map((it) => {
+        const when = fmtWhen(it.created_at);
+        const label = SHARE_KIND_LABEL[it.kind] || it.kind || '分享';
+        const url = it.url || ('/share?t=' + it.token);
+        return '<div class="cv-share-item">' +
+          '<div class="cv-share-info"><b>' + esc(it.title || '未命名分享') + '</b>' +
+          '<span>' + esc(label) + (when ? ' · ' + esc(when) : '') + '</span></div>' +
+          '<div class="cv-share-btns">' +
+          '<button class="cv-btn tiny" data-sh-copy="' + esc(url) + '">复制链接</button>' +
+          '<a class="cv-btn tiny" href="' + esc(url) + '" target="_blank" rel="noopener">打开</a>' +
+          '<button class="cv-btn tiny" data-sh-del="' + esc(it.token || '') + '">删除</button>' +
+          '</div></div>';
+      }).join('');
+    } catch (e) {
+      box.innerHTML = '<div class="cv-lib-empty">读取分享列表失败：' + esc((e && e.message) || '未知错误') + '</div>';
+    }
+  }
+
+  async function openShareModal(kind, payload) {
+    const m = $('cvShareModal'); if (!m) return;
+    m.classList.remove('hidden');
+    const inp = $('cvShareUrl');
+    const openA = $('cvShareOpen');
+    const copyB = $('cvShareCopy');
+    const note = $('cvShareNote');
+    if (inp) inp.value = '生成中…';
+    if (openA) openA.classList.add('disabled');
+    if (copyB) copyB.disabled = true;
+    if (note) note.textContent = '正在生成只读链接…';
+    loadShareList();
+    try {
+      const d = await api('/api/share/create', Object.assign({ kind }, payload || {}));
+      const abs = location.origin + (d.url || ('/share?t=' + d.token));
+      if (inp) inp.value = abs;
+      if (openA) { openA.href = abs; openA.classList.remove('disabled'); }
+      if (copyB) copyB.disabled = false;
+      const label = SHARE_KIND_LABEL[d.kind || kind] || '内容';
+      if (note) note.textContent = '已生成' + label + '「' + (d.title || '') + '」的只读链接：别人免登录可看，但不能修改。';
+      toast('已生成只读分享链接：可复制发给别人查看');
+      loadShareList();
+    } catch (e) {
+      if (inp) inp.value = '';
+      if (note) note.textContent = '生成失败：' + ((e && e.message) || '未知错误');
+      toast('生成分享链接失败：' + ((e && e.message) || '未知错误'), true);
+    }
+  }
+  function closeShareModal() { const m = $('cvShareModal'); if (m) m.classList.add('hidden'); }
+
+  function bindShareUI() {
+    const b = $('cvShareBtn');
+    if (b) b.addEventListener('click', async () => {
+      try {
+        const cid = await ensureCanvas();
+        await pushCloud();
+        openShareModal('canvas', { canvas_id: cid });
+      } catch (e) { toast('生成分享失败：' + ((e && e.message) || '未知错误'), true); }
+    });
+    const eb = $('cvExportShare');
+    if (eb) eb.addEventListener('click', () => {
+      if (!S.canvasId) return toast('当前画布还没保存到云端，先运行一次再分享', true);
+      openShareModal('final', { session_id: S.canvasId, file: S.lastExportFile || '' });
+    });
+    const c = $('cvShareClose'); if (c) c.addEventListener('click', closeShareModal);
+    const cp = $('cvShareCopy');
+    if (cp) cp.addEventListener('click', async () => {
+      const inp = $('cvShareUrl');
+      const ok = await copyText(inp ? inp.value : '');
+      toast(ok ? '链接已复制，发给别人即可只读查看' : '复制失败，请手动选中链接复制', !ok);
+    });
+    const m = $('cvShareModal');
+    if (m) m.addEventListener('click', async (e) => {
+      if (e.target.closest('[data-shclose]')) { closeShareModal(); return; }
+      const cb = e.target.closest('[data-sh-copy]');
+      if (cb) {
+        const ok = await copyText(location.origin + cb.dataset.shCopy);
+        toast(ok ? '链接已复制' : '复制失败，请手动复制', !ok);
+        return;
+      }
+      const db = e.target.closest('[data-sh-del]');
+      if (db) {
+        const tok = db.dataset.shDel;
+        if (!tok) return;
+        try {
+          await api('/api/share/delete', { token: tok });
+          toast('已删除分享链接');
+          loadShareList();
+        } catch (err) { toast('删除分享失败：' + ((err && err.message) || '未知错误'), true); }
+      }
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      const sm = $('cvShareModal');
+      if (sm && !sm.classList.contains('hidden')) { e.preventDefault(); closeShareModal(); }
+    });
+  }
+
   function bindCloudUI() {
     const bb = $('cvBoardBtn'); if (bb) bb.addEventListener('click', openBoardModal);
     const bc = $('cvBoardClose'); if (bc) bc.addEventListener('click', closeBoardModal);
@@ -597,19 +858,25 @@
     const pc = $('cvPngClose'); if (pc) pc.addEventListener('click', closePngModal);
     const pm = $('cvPngModal');
     if (pm) pm.addEventListener('click', (e) => { if (e.target.closest('[data-pngclose]')) closePngModal(); });
-    const bf = $('cvBoardImportFile');
-    if (bf) bf.addEventListener('change', async () => {
-      const f = bf.files && bf.files[0];
-      if (!f) return;
-      if (f.size > 3 * 1024 * 1024) { toast('导入失败：工程文件过大（上限 3MB）', true); bf.value = ''; return; }
-      try {
-        const txt = await f.text();
-        importProjectText(txt);
-      } catch (e) {
-        toast('读取工程文件失败：' + (e.message || '未知错误'), true);
-      }
-      bf.value = '';
-    });
+    const bindImport = (inp, merge) => {
+      if (!inp) return;
+      inp.addEventListener('change', async () => {
+        const f = inp.files && inp.files[0];
+        if (!f) return;
+        if (f.size > 3 * 1024 * 1024) { toast('导入失败：工程文件过大（上限 3MB）', true); inp.value = ''; return; }
+        try {
+          const txt = await f.text();
+          importProjectText(txt, !!merge);
+        } catch (e) {
+          toast('读取工程文件失败：' + (e.message || '未知错误'), true);
+        }
+        inp.value = '';
+      });
+    };
+    bindImport($('cvBoardImportFile'), false);
+    bindImport($('cvBoardImportMergeFile'), true);
+    bindHistoryUI();
+    bindShareUI();
     const ec = $('cvExportClose');
     if (ec) ec.addEventListener('click', () => { $('cvExportModal').classList.add('hidden'); $('cvExportVideo').pause(); });
     const em = $('cvExportModal');
@@ -780,6 +1047,8 @@
         <span class="node-title">${esc(t.title)}</span>
         <span class="node-status" data-status>${n.out ? '已完成' : '待运行'}</span>
         ${n.type === 'text' ? '' : '<button class="node-run" data-run title="单独运行">▶</button>'}
+        ${(n.type === 'image' || n.type === 'video') ? '<button class="node-mini" data-cand title="一次生成 2 个候选，点缩略图挑选">候选×2</button>' : ''}
+        ${n.type === 'video' ? '<button class="node-mini" data-ext title="抽当前视频末帧续写延长">＋延长</button>' : ''}
         <button class="node-dup" data-dup title="复制节点（也可 Ctrl+C / Ctrl+V）">⧉</button>
         <button class="node-del" data-del title="删除">×</button>
       </div>`;
@@ -823,14 +1092,20 @@
             <select data-f="resolution">${resOptions(d.resolution)}</select>
           </label>
         </div>
+        <div class="node-ref" data-refbox>${refBoxHtml(d)}</div>
         <div class="node-thumb empty" data-thumb>未生成</div>
       </div>`;
     } else if (n.type === 'audio') {
       body = `<div class="node-body">
         <textarea data-f="text" placeholder="旁白文案（留空则用上游文本）">${esc(d.text)}</textarea>
-        <label class="mini-field"><span>音色</span>
-          <input type="text" data-f="voice" list="cvVoices" placeholder="female / male…" value="${esc(d.voice)}" />
-        </label>
+        <div class="row2">
+          <label class="mini-field"><span>音色</span>
+            <input type="text" data-f="voice" list="cvVoices" placeholder="female / male…" value="${esc(d.voice)}" />
+          </label>
+          <label class="mini-field"><span>语速</span>
+            <select data-f="speed">${[0.7, 0.85, 1, 1.15, 1.3, 1.5].map((v) => `<option value="${v}"${Number(d.speed || 1) === v ? ' selected' : ''}>${v}×</option>`).join('')}</select>
+          </label>
+        </div>
         <div class="node-thumb audio empty" data-thumb>未生成</div>
       </div>`;
     } else {
@@ -858,18 +1133,22 @@
         : '<span class="node-ref-off">未设参考图</span>');
   }
   function bindRef(el, n) {
-    const box = el.querySelector('[data-refbox]');
-    if (!box) return;
-    box.querySelector('[data-pickref]').addEventListener('click', (ev) => {
-      ev.stopPropagation(); openCvLib('ref', n);
-    });
-    const clr = box.querySelector('[data-clearref]');
-    if (clr) clr.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      delete n.data.ref; delete n.data.refUrl;
-      box.innerHTML = refBoxHtml(n.data); bindRef(el, n);
-      save();
-      toast('已清除参考图');
+    el.querySelectorAll('[data-refbox]').forEach((box) => {
+      const pick = box.querySelector('[data-pickref]');
+      if (pick) pick.addEventListener('click', (ev) => {
+        ev.stopPropagation(); openCvLib('ref', n);
+      });
+      const clr = box.querySelector('[data-clearref]');
+      if (clr) clr.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        delete n.data.ref; delete n.data.refUrl;
+        box.innerHTML = refBoxHtml(n.data);
+        // 重新绑定该节点里所有参考图区域（图像/视频节点）
+        el.querySelectorAll('[data-refbox]').forEach((b) => { if (b !== box) b.innerHTML = refBoxHtml(n.data); });
+        bindRef(el, n);
+        save();
+        toast('已清除参考图');
+      });
     });
   }
 
@@ -960,6 +1239,10 @@
     if (dupBtn) dupBtn.addEventListener('click', (ev) => { ev.stopPropagation(); duplicateNode(n); });
     const runBtn = el.querySelector('[data-run]');
     if (runBtn) runBtn.addEventListener('click', (ev) => { ev.stopPropagation(); runNode(n, true); });
+    const candBtn = el.querySelector('[data-cand]');
+    if (candBtn) candBtn.addEventListener('click', (ev) => { ev.stopPropagation(); runNode(n, true, 2); });
+    const extBtn = el.querySelector('[data-ext]');
+    if (extBtn) extBtn.addEventListener('click', (ev) => { ev.stopPropagation(); extendNode(n); });
     bindRef(el, n);
 
     // 连线
@@ -986,13 +1269,29 @@
     const el = els[0];
     const st = el.querySelector('[data-status]');
     if (st) {
-      st.className = 'node-status' + (n.status === 'ok' ? ' ok' : (n.status === 'err' ? ' err' : ''));
-      st.textContent = n.status === 'running' ? '生成中…'
+      st.className = 'node-status' + (n.status === 'ok' ? ' ok' : (n.status === 'err' ? ' err' : (n.status === 'running' ? ' run' : '')));
+      st.textContent = n.status === 'running'
+        ? (n.phase === 'queued' ? '排队中…' : ('生成中' + (n.progress ? ' ' + Math.round(n.progress) + '%' : '…')))
         : n.status === 'ok' ? (n.note || '已完成')
         : n.status === 'err' ? '失败' : (n.out ? '已完成' : '待运行');
     }
     el.classList.toggle('running', n.status === 'running');
     el.classList.toggle('err', n.status === 'err');
+    // 运行进度条：排队/生成中显示
+    let pb = el.querySelector('[data-prog]');
+    if (n.status === 'running') {
+      if (!pb) {
+        pb = document.createElement('div');
+        pb.className = 'node-prog';
+        pb.dataset.prog = '1';
+        pb.innerHTML = '<i></i>';
+        el.appendChild(pb);
+      }
+      const bar = pb.querySelector('i');
+      if (bar) bar.style.width = Math.max(4, Math.min(100, Number(n.progress) || (n.phase === 'queued' ? 4 : 12))) + '%';
+    } else if (pb) {
+      pb.remove();
+    }
 
     const thumb = el.querySelector('[data-thumb]');
     if (thumb && n.out) {
@@ -1010,6 +1309,23 @@
         thumb.className = 'node-thumb empty';
         thumb.textContent = (o.text || '').slice(0, 60) || '空';
       }
+      // 多候选：缩略图下方列出候选，点一下切换当前采用的那张/那段
+      if (Array.isArray(o.candidates) && o.candidates.length > 1) {
+        const bar = document.createElement('div');
+        bar.className = 'node-cands';
+        bar.innerHTML = o.candidates.map((c, i) => {
+          const on = c.file && c.file === o.file ? ' on' : '';
+          const inner = o.kind === 'video'
+            ? '<video src="' + esc(c.url) + '" muted loop playsinline preload="metadata"></video>'
+            : '<img src="' + esc(c.url) + '" alt="候选 ' + (i + 1) + '" loading="lazy" />';
+          return '<button type="button" class="node-cand' + on + '" data-ci="' + i + '" title="选用候选 ' + (i + 1) + '">' +
+            inner + '<span>' + (i + 1) + '</span></button>';
+        }).join('');
+        thumb.appendChild(bar);
+        bar.querySelectorAll('[data-ci]').forEach((b) => {
+          b.addEventListener('click', (ev) => { ev.stopPropagation(); pickCandidate(n, Number(b.dataset.ci)); });
+        });
+      }
     }
     // 多次生成的节点：缩略图上叠版本切换条（‹ 2/4 ›），切哪版下游就用哪版
     if (thumb && Array.isArray(n.vers) && n.vers.length > 1) {
@@ -1022,6 +1338,21 @@
       bar.querySelector('[data-vnext]').addEventListener('click', (ev) => { ev.stopPropagation(); switchVer(n, 1); });
       thumb.appendChild(bar);
     }
+  }
+
+  function pickCandidate(n, idx) {
+    const o = n.out;
+    const list = o && Array.isArray(o.candidates) ? o.candidates : null;
+    if (!list || !list[idx]) return;
+    const c = list[idx];
+    o.url = c.url;
+    o.file = c.file;
+    if (c.duration) o.duration = c.duration;
+    if (Array.isArray(n.vers)) n.vers.forEach((v) => {
+      if (v && v.candidates === list) { v.url = o.url; v.file = o.file; if (o.duration) v.duration = o.duration; }
+    });
+    paintNode(n); drawEdges(); save();
+    toast('已选用候选 ' + (idx + 1) + '/' + list.length);
   }
 
   function setNodeOut(n, out) {
@@ -1170,8 +1501,84 @@
     return S.canvasId;
   }
 
-  async function execNode(n) {
+  async function waitJob(n, jobId) {
+    let fails = 0;
+    for (let t = 0; t < 3600; t++) {
+      if (S.stopRequested) {
+        try { await api('/api/job/' + encodeURIComponent(jobId) + '/cancel', {}); } catch (_) { /* 忽略 */ }
+        throw cancelledError();
+      }
+      let jb = null;
+      try {
+        jb = await getJsonNoCache('/api/job/' + encodeURIComponent(jobId));
+        fails = 0;
+      } catch (e) {
+        fails += 1;
+        if (fails > 10) throw new Error('任务状态查询失败：' + ((e && e.message) || '网络异常'));
+        await sleep(650);
+        continue;
+      }
+      const stt = String(jb.status || '').toLowerCase();
+      if (stt === 'completed') return jb;
+      if (stt === 'failed' || stt === 'lost') throw new Error(jb.error || jb.message || '生成失败');
+      if (stt === 'cancelled') throw cancelledError();
+      n.status = 'running';
+      n.phase = stt === 'queued' ? 'queued' : 'running';
+      n.progress = Number(jb.progress || 0) || 0;
+      n.note = jb.message || (stt === 'queued' ? '排队中…' : '生成中…');
+      paintNode(n);
+      await sleep(220);
+    }
+    throw new Error('任务等待超时，请稍后重试');
+  }
+
+  async function submitAndWait(n, body) {
+    if (S.stopRequested) throw cancelledError();
+    n.status = 'running'; n.phase = 'queued'; n.progress = 0; n.note = '排队中…';
+    paintNode(n);
+    const info = await api('/api/canvas/node', Object.assign({}, body, { background: true }));
+    const jobId = info && info.job_id;
+    if (!jobId) throw new Error('任务创建失败：未返回 job_id');
+    S.jobs[n.id] = jobId;
+    S.currentJob = jobId;
+    try {
+      return await waitJob(n, jobId);
+    } finally {
+      if (S.currentJob === jobId) S.currentJob = '';
+      delete S.jobs[n.id];
+    }
+  }
+
+  function outFromJob(kind, jb) {
+    const out = { kind, url: jb.url, file: jb.file };
+    if (kind === 'audio' || kind === 'video' || kind === 'image') {
+      if (jb.duration != null) out.duration = jb.duration;
+    }
+    if (Array.isArray(jb.candidates) && jb.candidates.length > 1) out.candidates = jb.candidates;
+    return out;
+  }
+
+  function applyJobOut(n, jb) {
+    const kind = String(jb.kind || '').replace(/^canvas_/, '') || n.type;
+    const out = outFromJob(kind, jb);
+    setNodeOut(n, out);
+    if (kind === 'image') {
+      n.note = jb.engine === 'free' ? (n.data.ref ? '免费出图 · 带参考' : '免费出图') : (n.data.ref ? '模型出图 · 带参考' : '模型出图');
+    } else if (kind === 'audio') {
+      n.note = '配音完成';
+    } else if (kind === 'video') {
+      n.note = jb.engine === 'free' ? '免费出片' : '模型出片';
+    }
+    n.status = 'ok';
+    delete n.phase;
+    n.progress = 100;
+    paintNode(n); drawEdges();
+  }
+
+  async function execNode(n, opts) {
     const key = mediaKey();
+    const o = opts || {};
+    const cands = Math.max(1, Math.min(4, Number(o.candidates || 1) || 1));
     if (n.type === 'text') {
       n.out = { kind: 'text', text: n.data.text || '' };
       n.status = 'ok'; n.note = '文本就绪';
@@ -1198,71 +1605,123 @@
     if (n.type === 'image') {
       const prompt = (n.data.prompt || upstreamText(n.id) || '').trim();
       if (!prompt) throw new Error('请填写提示词，或先接一个文本节点');
-      n.status = 'running'; paintNode(n);
-      const d = await api('/api/canvas/node', {
+      const jb = await submitAndWait(n, {
         ...base, kind: 'image', prompt, model: n.data.model || '', unique: true,
-        ref: n.data.ref || '', seed: null,
+        ref: n.data.ref || '', seed: null, candidates: cands,
       });
-      setNodeOut(n, { kind: 'image', url: d.url, file: d.file });
-      n.note = d.engine === 'free' ? (n.data.ref ? '免费出图 · 带参考' : '免费出图') : (n.data.ref ? '模型出图 · 带参考' : '模型出图');
+      const out = outFromJob('image', jb);
+      setNodeOut(n, out);
+      n.note = jb.engine === 'free' ? (n.data.ref ? '免费出图 · 带参考' : '免费出图') : (n.data.ref ? '模型出图 · 带参考' : '模型出图');
     } else if (n.type === 'audio') {
       const text = (n.data.text || upstreamText(n.id) || '').trim();
       if (!text) throw new Error('请填写旁白，或先接一个文本节点');
-      n.status = 'running'; paintNode(n);
-      const d = await api('/api/canvas/node', {
-        ...base, kind: 'audio', text, voice: n.data.voice || '', model: n.data.model || '', unique: true,
+      const jb = await submitAndWait(n, {
+        ...base, kind: 'audio', text, voice: n.data.voice || '', model: n.data.model || '',
+        speed: Number(n.data.speed || 1) || 1, unique: true,
       });
-      setNodeOut(n, { kind: 'audio', url: d.url, file: d.file, duration: d.duration });
+      setNodeOut(n, outFromJob('audio', jb));
       n.note = '配音完成';
     } else if (n.type === 'video') {
       const prompt = (n.data.prompt || upstreamText(n.id) || '').trim();
       const imgs = upstreamImages(n.id);
-      n.status = 'running'; paintNode(n);
-      const d = await api('/api/canvas/node', {
+      const jb = await submitAndWait(n, {
         ...base, kind: 'video', prompt, model: n.data.model || '', unique: true,
         duration: Number(n.data.duration || 5), resolution: n.data.resolution || '720p',
         camera: n.data.camera || '', first: imgs[0] || '', last: imgs[1] || '',
+        ref: n.data.ref || '', candidates: cands,
       });
-      setNodeOut(n, { kind: 'video', url: d.url, file: d.file, duration: d.duration });
-      n.note = d.engine === 'free' ? '免费出片' : '模型出片';
+      setNodeOut(n, outFromJob('video', jb));
+      n.note = jb.engine === 'free' ? '免费出片' : '模型出片';
     }
     n.status = 'ok';
+    delete n.phase;
+    n.progress = 100;
     paintNode(n); drawEdges(); save();
   }
 
-  async function runNode(n, solo) {
+  async function extendNode(n) {
     if (S.running) return toast('正在运行中，请稍候');
-    S.running = true; setRunState(true);
+    if (!n || n.type !== 'video') return;
+    if (!n.out || n.out.kind !== 'video' || !n.out.file) return toast('先生成一段视频，再点「＋延长」续写', true);
+    const prompt = (n.data.prompt || upstreamText(n.id) || '').trim();
+    n.status = 'running'; n.phase = 'running'; n.progress = 40; n.note = '续写延长中…';
+    paintNode(n);
+    try {
+      const cid = await ensureCanvas();
+      const d = await api('/api/canvas/extend', {
+        canvas_id: cid, node_id: n.id, file: n.out.file, prompt: prompt,
+        model: n.data.model || '', ratio: n.data.ratio || '16:9',
+        resolution: n.data.resolution || '720p', duration: Number(n.data.duration || 5),
+        camera: n.data.camera || '', api_key: mediaKey(),
+      });
+      setNodeOut(n, { kind: 'video', url: d.url, file: d.file, duration: d.duration });
+      n.status = 'ok'; n.note = '已延长至 ' + Number(d.duration || 0).toFixed(1) + 's';
+      delete n.phase; n.progress = 100;
+      paintNode(n); drawEdges(); save();
+      toast('已续写延长：' + Number(d.base_duration || 0).toFixed(1) + 's → ' + Number(d.duration || 0).toFixed(1) + 's（旧版保留在版本条）');
+    } catch (e) {
+      markRunFail(n, e);
+      updateRetryBtn();
+      toast('续写失败：' + ((e && e.message) || '未知错误'), true);
+    }
+  }
+
+  async function runNode(n, solo, candsOpt) {
+    if (S.running) return toast('正在运行中，请稍候');
+    S.running = true; S.stopRequested = false; setRunState(true);
     try {
       if (solo && n.type !== 'text' && n.type !== 'out') {
         // 单独运行：先确保上游有产物
         const ups = incoming(n.id).map(nodeById).filter(Boolean);
         for (const u of ups) {
-          if (!u.out) await execNode(u);
+          if (S.stopRequested) break;
+          if (!u.out) {
+            u.status = 'running'; u.phase = 'queued'; u.progress = 0; paintNode(u);
+            await execNode(u, {});
+          }
         }
       }
-      await execNode(n);
+      if (!S.stopRequested) await execNode(n, { candidates: Number(candsOpt) || 1 });
+      if (S.stopRequested) { toast('已停止运行'); return; }
       S.runFail = (S.runFail || []).filter((id) => id !== n.id);
       updateRetryBtn();
-      toast('「' + TYPES[n.type].title + '」完成');
+      toast('「' + TYPES[n.type].title + '」完成' + (Number(candsOpt) > 1 ? '：已生成 ' + candsOpt + ' 个候选，点缩略图挑选' : ''));
     } catch (e) {
-      n.status = 'err'; paintNode(n);
-      toast(e.message || '执行失败', true);
+      if (e && e.cancelled) {
+        n.status = 'idle'; delete n.phase; n.note = '已取消'; n.progress = 0; paintNode(n);
+        toast('已取消运行');
+      } else {
+        n.status = 'err'; n.note = (e && e.message) || '失败'; paintNode(n);
+        toast(e.message || '执行失败', true);
+      }
     } finally {
-      S.running = false; setRunState(false);
-      drawEdges();
+      S.running = false; S.stopRequested = false; setRunState(false);
+      drawEdges(); save();
     }
   }
 
   function setRunState(on) {
     const b = $('cvRun');
-    b.disabled = on;
-    b.innerHTML = on ? '<span>■</span> 运行中…' : '<span>▶</span> 运行工作流';
+    if (b) {
+      b.disabled = on;
+      b.innerHTML = on ? '<span>■</span> 运行中…' : '<span>▶</span> 运行工作流';
+    }
+    const sp = $('cvStop');
+    if (sp) sp.classList.toggle('hidden', !on);
+  }
+
+  function stopRun() {
+    if (!S.running) return;
+    S.stopRequested = true;
+    const jid = S.currentJob || (Object.values(S.jobs || {})[0] || '');
+    if (jid) api('/api/job/' + encodeURIComponent(jid) + '/cancel', {}).catch(() => {});
+    toast('正在停止运行…');
   }
 
   function markRunFail(n, e) {
     if (!S.runFail.includes(n.id)) S.runFail.push(n.id);
     n.status = 'err';
+    delete n.phase;
     n.note = (e && e.message) || '失败';
     paintNode(n);
   }
@@ -1278,22 +1737,29 @@
   async function runAll() {
     if (S.running) return;
     if (!S.nodes.length) return toast('先加几个节点吧');
-    S.running = true; setRunState(true);
+    S.running = true; S.stopRequested = false; setRunState(true);
     S.runFail = []; updateRetryBtn();
     const list = order();
     try {
       await ensureCanvas();
       for (const n of list) {
+        if (S.stopRequested) break;
         try {
-          await execNode(n);
+          await execNode(n, {});
         } catch (e) {
+          if (e && e.cancelled) {
+            n.status = 'idle'; delete n.phase; n.note = '已取消'; n.progress = 0; paintNode(n);
+            break;
+          }
           markRunFail(n, e);
           toast('「' + TYPES[n.type].title + '」失败：' + ((e && e.message) || ''), true);
         }
       }
-      if (!S.runFail.length) toast('工作流跑完了');
+      if (S.stopRequested) toast('已停止运行（已完成的节点保留，再点运行会继续补跑未完成的）');
+      else if (!S.runFail.length) toast('工作流跑完了');
       else toast('有 ' + S.runFail.length + ' 个节点失败，点顶部「重试失败」只重跑这些节点', true);
     } finally {
+      S.stopRequested = false;
       updateRetryBtn();
       S.running = false; setRunState(false);
       drawEdges(); save(true);
@@ -1305,25 +1771,95 @@
     if (S.running) return toast('正在运行中，请稍候');
     const ids = S.runFail.slice();
     if (!ids.length) return;
-    S.running = true; setRunState(true);
+    S.running = true; S.stopRequested = false; setRunState(true);
     const nodes = order().filter((n) => ids.includes(n.id));
     S.runFail = [];
     try {
       await ensureCanvas();
       for (const n of nodes) {
+        if (S.stopRequested) break;
         try {
-          await execNode(n);
+          await execNode(n, {});
         } catch (e) {
+          if (e && e.cancelled) {
+            n.status = 'idle'; delete n.phase; n.note = '已取消'; n.progress = 0; paintNode(n);
+            break;
+          }
           markRunFail(n, e);
           toast('「' + TYPES[n.type].title + '」仍失败：' + ((e && e.message) || ''), true);
         }
       }
-      toast(S.runFail.length ? '还有 ' + S.runFail.length + ' 个节点失败' : '失败的节点已全部重试成功');
+      if (S.stopRequested) toast('已停止重试运行');
+      else toast(S.runFail.length ? '还有 ' + S.runFail.length + ' 个节点失败' : '失败的节点已全部重试成功');
     } finally {
+      S.stopRequested = false;
       updateRetryBtn();
       S.running = false; setRunState(false);
       drawEdges(); save(true);
     }
+  }
+
+  // 刷新/断网恢复：接续服务端仍在排队/生成中的画布任务；中断的任务标失败可重试
+  function resumeWatch(n, jobId) {
+    (async () => {
+      try {
+        const jb = await waitJob(n, jobId);
+        applyJobOut(n, jb);
+        updateRetryBtn();
+        save(true);
+        toast('已接续完成任务：' + TYPES[n.type].title + (jb.candidates && jb.candidates.length > 1 ? '（' + jb.candidates.length + ' 个候选）' : ''));
+      } catch (e) {
+        if (e && e.cancelled) {
+          n.status = 'idle'; delete n.phase; n.note = '已取消'; n.progress = 0; paintNode(n);
+        } else {
+          markRunFail(n, e);
+          updateRetryBtn();
+          toast('任务已中断：' + ((e && e.message) || '请重试'), true);
+        }
+        save();
+      } finally {
+        delete S.jobs[n.id];
+        if (S.currentJob === jobId) S.currentJob = '';
+      }
+    })();
+  }
+
+  async function resumeJobs() {
+    if (!S.canvasId) return;
+    try {
+      const d = await getJsonNoCache('/api/canvas/jobs/' + encodeURIComponent(S.canvasId));
+      const jobs = Array.isArray(d.jobs) ? d.jobs : [];
+      const seen = new Set();
+      const activeByNode = {};
+      jobs.forEach((j) => {
+        if (['queued', 'running'].includes(j.status) && j.node_id && !activeByNode[j.node_id]) activeByNode[j.node_id] = j;
+      });
+      jobs.forEach((j) => {
+        if (!['queued', 'running', 'lost'].includes(j.status)) return;
+        const n = nodeById(j.node_id);
+        if (!n || seen.has(n.id) || S.jobs[n.id]) return;
+        seen.add(n.id);
+        if (j.status === 'lost') {
+          markRunFail(n, new Error(j.error || j.message || '任务已中断，请点重试失败重跑'));
+          updateRetryBtn(); save();
+          return;
+        }
+        n.status = 'running';
+        n.phase = j.status === 'queued' ? 'queued' : 'running';
+        n.progress = Number(j.progress || 0) || 0;
+        n.note = j.message || (j.status === 'queued' ? '排队中…' : '生成中…');
+        paintNode(n);
+        S.jobs[n.id] = j.job_id;
+        resumeWatch(n, j.job_id);
+      });
+      // 本地记录为运行中但服务端已无对应任务：标记中断，给出重试入口
+      S.nodes.forEach((n) => {
+        if (n.status === 'running' && !activeByNode[n.id] && !S.jobs[n.id]) {
+          markRunFail(n, new Error('任务已中断（页面刷新/服务重启），请点重试失败重跑'));
+        }
+      });
+      updateRetryBtn();
+    } catch (_) { /* 旧后端或离线时忽略 */ }
   }
 
   // ---------------------------------------------------------------- 交互
@@ -1367,6 +1903,7 @@
     $('cvUndo').addEventListener('click', undo);
     $('cvRedo').addEventListener('click', redo);
     $('cvRun').addEventListener('click', runAll);
+    const stp = $('cvStop'); if (stp) stp.addEventListener('click', stopRun);
     const rt = $('cvRetry'); if (rt) rt.addEventListener('click', retryFailed);
     $('cvClear').addEventListener('click', () => {
       if (!S.nodes.length) return;
@@ -1398,11 +1935,23 @@
     if (tpn) tpn.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); saveMyTemplate(); }
     });
+    const tsi = $('cvTplSearch');
+    if (tsi) tsi.addEventListener('input', () => { tplQ = tsi.value.trim(); renderTplModal(); });
+    const tcats = $('cvTplCats');
+    if (tcats) tcats.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-tplcat]');
+      if (!b) return;
+      tplCat = b.dataset.tplcat || 'all';
+      tcats.querySelectorAll('[data-tplcat]').forEach((x) => x.classList.toggle('on', x === b));
+      renderTplModal();
+    });
     const tpm = $('cvTplModal');
     if (tpm) {
       tpm.addEventListener('click', (e) => {
         if (e.target.closest('[data-tplclose]')) { closeTplModal(); return; }
         if (e.target.closest('[data-tplmretry]')) { loadMyTemplates(true); return; }
+        const tsv = e.target.closest('[data-tpl-save]');
+        if (tsv) { saveBuiltinAsMine(tsv.dataset.tplSave); return; }
         const use = e.target.closest('[data-tpl-use]');
         if (use) { useTemplate(use.dataset.tplUse); return; }
         const mu = e.target.closest('[data-my-use]');
@@ -1466,30 +2015,31 @@
 
   // ---------------------------------------------------------------- 模板中心
   const CV_TPL = [
-    { id: 't2v', name: '文生视频', icon: '▶', flow: ['文本', '图像', '视频', '输出'],
+    { id: 't2v', cat: 'video', name: '文生视频', icon: '▶', flow: ['文本', '图像', '视频', '输出'],
       desc: '一句话 → 首帧画面 → 图生视频，最短路径验证想法。', tip: '' },
-    { id: 'i2v', name: '首尾帧视频', icon: '▣', flow: ['文本', '首帧', '尾帧', '视频', '输出'],
+    { id: 'i2v', cat: 'video', name: '首尾帧视频', icon: '▣', flow: ['文本', '首帧', '尾帧', '视频', '输出'],
       desc: '给首帧和尾帧两张图，视频在两幅画面之间自然过渡，起止都由你定。', tip: '' },
-    { id: 'ref', name: '角色一致性视频', icon: '☺', flow: ['文本', '图像 · 带参考图', '视频', '输出'],
+    { id: 'ref', cat: 'image', name: '角色一致性视频', icon: '☺', flow: ['文本', '图像 · 带参考图', '视频', '输出'],
       desc: '图像节点从资产库挑一张角色参考图，跨镜头保持同一张脸和画风。',
       tip: '套用后点图像节点「选参考图」从资产库挑一张角色图，再运行。' },
-    { id: 'voice', name: '旁白配音卡', icon: '♪', flow: ['文本', '配音', '输出'],
+    { id: 'voice', cat: 'voice', name: '旁白配音卡', icon: '♪', flow: ['文本', '配音', '输出'],
       desc: '把文案合成一段旁白配音，可单独下载，也能在时间线里加给任意镜头。', tip: '' },
-    { id: 'story', name: '三镜故事', icon: '▤', flow: ['3×文本', '3×图像', '3×视频', '输出'],
+    { id: 'story', cat: 'story', name: '三镜故事', icon: '▤', flow: ['3×文本', '3×图像', '3×视频', '输出'],
       desc: '三幕故事各生成一个镜头并汇入输出，点顶部「时间线导出」裁剪排序加字幕成片。',
       tip: '套用后直接点运行；三个镜头都好了再进「时间线导出」。' },
   ];
 
-  function buildTemplate(kind, replace) {
-    snapshot();
-    if (replace) {
-      world.innerHTML = '';
-      S.nodes = []; S.edges = []; S.sel = null; S.selEdge = null;
-      drawEdges();
-    }
-    // 整张模板作为一个撤销步：外层已 snapshot，批量建节点不再逐个入栈
-    const mk = (type, x, y, data) => addNode(type, x, y, data, true);
-    const link = (a, b) => S.edges.push({ id: uid('e'), from: a.id, to: b.id });
+  function builtinTemplateGraph(kind) {
+    const nodes = [];
+    const edges = [];
+    let seq = 0;
+    const mk = (type, x, y, data) => {
+      seq += 1;
+      const nd = { id: 'bt' + seq, type, x, y, data: data || {} };
+      nodes.push(nd);
+      return nd;
+    };
+    const link = (a, b) => edges.push({ from: a.id, to: b.id });
     if (kind === 't2v') {
       const text = mk('text', 90, 210, { text: '雨夜霓虹街道，一只赛博朋克猫缓缓走过，湿润路面映着灯光' });
       const img = mk('image', 430, 180, { ratio: '16:9' });
@@ -1537,6 +2087,26 @@
       const out = mk('out', 1050, 370, {});
       vids.forEach((v) => link(v, out));
     }
+    return { nodes, edges };
+  }
+
+  function buildTemplate(kind, replace) {
+    snapshot();
+    if (replace) {
+      world.innerHTML = '';
+      S.nodes = []; S.edges = []; S.sel = null; S.selEdge = null;
+      drawEdges();
+    }
+    // 整张模板作为一个撤销步：外层已 snapshot，批量建节点不再逐个入栈
+    const g = builtinTemplateGraph(kind);
+    const idMap = {};
+    g.nodes.forEach((nd) => {
+      const n = addNode(nd.type, nd.x, nd.y, JSON.parse(JSON.stringify(nd.data || {})), true);
+      idMap[nd.id] = n.id;
+    });
+    g.edges.forEach((e) => {
+      if (idMap[e.from] && idMap[e.to]) S.edges.push({ id: uid('e'), from: idMap[e.from], to: idMap[e.to] });
+    });
     S.runFail = []; updateRetryBtn();
     drawEdges(); syncHint(); fitsSoon(); save();
   }
@@ -1545,16 +2115,50 @@
     buildTemplate(kind, false);
   }
 
+  let tplQ = '';
+  let tplCat = 'all';
+
   function renderTplModal() {
     const grid = $('cvTplGrid'); if (!grid) return;
-    grid.innerHTML = CV_TPL.map((t) =>
+    const q = tplQ.trim().toLowerCase();
+    const list = CV_TPL.filter((t) => {
+      if (tplCat !== 'all' && t.cat !== tplCat) return false;
+      if (!q) return true;
+      return (t.name + ' ' + t.desc + ' ' + t.flow.join(' ') + ' ' + (t.tip || '')).toLowerCase().includes(q);
+    });
+    if (!list.length) {
+      grid.innerHTML = '<div class="cv-lib-empty cv-tpl-empty">没有匹配的内置模板：换个关键词，或点「全部」查看全部模板</div>';
+      return;
+    }
+    grid.innerHTML = list.map((t) =>
       '<article class="cv-tpl-card" data-tpl-card="' + esc(t.id) + '">' +
         '<div class="cv-tpl-top"><i class="cv-tpl-ic">' + t.icon + '</i><b>' + esc(t.name) + '</b></div>' +
         '<div class="cv-tpl-flow">' + t.flow.map((x) => '<span>' + esc(x) + '</span>').join('<em>→</em>') + '</div>' +
         '<p class="cv-tpl-desc">' + esc(t.desc) + '</p>' +
         (t.tip ? '<div class="cv-tpl-tip">' + esc(t.tip) + '</div>' : '') +
-        '<button class="cv-btn" data-tpl-use="' + esc(t.id) + '">用这个模板</button>' +
+        '<div class="cv-tpl-actions">' +
+          '<button class="cv-btn" data-tpl-use="' + esc(t.id) + '">用这个模板</button>' +
+          '<button class="cv-tpl-mini" data-tpl-save="' + esc(t.id) + '" title="把内置模板另存为我的模板，之后可改参数反复用">另存为我的模板</button>' +
+        '</div>' +
       '</article>').join('');
+  }
+
+  async function saveBuiltinAsMine(kind) {
+    const def = CV_TPL.find((t) => t.id === kind);
+    if (!def) return;
+    if (MY_TPL.length >= 30) { toast('我的模板已达上限 30 个，请先删除不用的模板', true); return; }
+    try {
+      const g = builtinTemplateGraph(kind);
+      const name = (def.name + '副本').slice(0, 24);
+      const r = await api('/api/canvas/templates/save', { name, nodes: g.nodes, edges: g.edges });
+      if (!r || !r.item) throw new Error('保存失败');
+      MY_TPL = [r.item].concat(MY_TPL.filter((t) => t.id !== r.item.id));
+      myTplLoaded = true;
+      renderTplMine();
+      toast('已另存为我的模板「' + r.item.name + '」：可在「我的模板」里改名/覆盖更新');
+    } catch (e) {
+      toast('另存模板失败：' + ((e && e.message) || '未知错误'), true);
+    }
   }
 
   // ---------------------------------------------------------------- 我的模板（保存当前画布，云端按账号同步）
@@ -1757,6 +2361,10 @@
 
   function openTplModal() {
     editingTplId = null;
+    tplQ = ''; tplCat = 'all';
+    const si = $('cvTplSearch'); if (si) si.value = '';
+    const cats = $('cvTplCats');
+    if (cats) cats.querySelectorAll('[data-tplcat]').forEach((b) => b.classList.toggle('on', b.dataset.tplcat === 'all'));
     renderTplModal();
     const inp = $('cvTplName'); if (inp) inp.value = '';
     $('cvTplModal').classList.remove('hidden');
@@ -1997,7 +2605,8 @@
 
   function tlDefaultOpts() {
     return { ratio: '16:9', resolution: '720p', transition: 'cut', subtitle_style: 'classic',
-             label: true, bgm: '', bgm_id: '', bgm_name: '', bgm_volume: 0.22, clean_export: false };
+             label: true, bgm: '', bgm_id: '', bgm_name: '', bgm_volume: 0.22, clean_export: false,
+             subtitle_pos: 'bottom', subtitle_bi: false, duck: true, voice_volume: 1.0 };
   }
 
   function tlEnsure() {
@@ -2006,6 +2615,10 @@
     if (!Array.isArray(t.clips)) t.clips = [];
     if (!Array.isArray(t.subs)) t.subs = [];
     t.opts = Object.assign(tlDefaultOpts(), t.opts || {});
+    if (!['bottom', 'middle', 'top'].includes(t.opts.subtitle_pos)) t.opts.subtitle_pos = 'bottom';
+    t.opts.subtitle_bi = !!t.opts.subtitle_bi;
+    t.opts.duck = t.opts.duck !== false;
+    t.opts.voice_volume = Math.max(0, Math.min(2, Number(t.opts.voice_volume == null ? 1 : t.opts.voice_volume) || 0));
     t.clips.forEach((c, i) => {
       if (!c.id) c.id = tlUid() + i;
       c.node_id = c.node_id || ''; c.file = c.file || ''; c.url = c.url || ''; c.name = c.name || '';
@@ -2091,6 +2704,12 @@
     const vol = Math.round(Math.max(0, Math.min(1, Number(o.bgm_volume) || 0)) * 100);
     const vr = $('cvTlBgmVol'); if (vr) vr.value = String(vol);
     const vv = $('cvTlBgmVolVal'); if (vv) vv.textContent = vol + '%';
+    const spEl = $('cvTlSubPos'); if (spEl) spEl.value = o.subtitle_pos || 'bottom';
+    const biEl = $('cvTlSubBi'); if (biEl) biEl.checked = !!o.subtitle_bi;
+    const dkEl = $('cvTlDuck'); if (dkEl) dkEl.checked = o.duck !== false;
+    const vvol = Math.round(Math.max(0, Math.min(2, Number(o.voice_volume == null ? 1 : o.voice_volume) || 0)) * 100);
+    const vvIn = $('cvTlVoiceVol'); if (vvIn) vvIn.value = String(vvol);
+    const vvLab = $('cvTlVoiceVolVal'); if (vvLab) vvLab.textContent = vvol + '%';
     tlRenderBgmOptions();
   }
 
@@ -2273,9 +2892,7 @@
     return out.map(tlCleanSub).filter(Boolean);
   }
 
-  function tlRegenSubs() {
-    const t = tlEnsure();
-    if (!t.clips.length) { toast('时间线还没有镜头，先加镜头再生成字幕', true); return; }
+  function tlLocalSubs(t) {
     const items = [];
     let cursor = 0;
     t.clips.forEach((c) => {
@@ -2287,16 +2904,46 @@
         let pos = cursor;
         chunks.forEach((ch) => {
           const seg = span * ch.length / totalChars;
-          const s = Math.round(pos * 10) / 10;
+          const st = Math.round(pos * 10) / 10;
           const eRaw = Math.min(clipEnd, Math.max(pos + 0.3, pos + seg));
-          const e = Math.round(eRaw * 10) / 10;
-          const end = Math.max(s + 0.2, e);
-          items.push({ start: s, end: Math.round(end * 10) / 10, text: ch });
+          const en = Math.round(eRaw * 10) / 10;
+          const end = Math.max(st + 0.2, en);
+          items.push({ start: st, end: Math.round(end * 10) / 10, text: ch });
           pos += seg;
         });
       }
       cursor += span;
     });
+    return items;
+  }
+
+  async function tlRegenSubs() {
+    const t = tlEnsure();
+    if (!t.clips.length) { toast('时间线还没有镜头，先加镜头再生成字幕', true); return; }
+    let items = [];
+    let aligned = false, method = '';
+    try {
+      const cid = await ensureCanvas();
+      const entries = [];
+      let cursor = 0;
+      t.clips.forEach((c) => {
+        const span = tlSpan(c);
+        const narr = String(c.narration || '').trim();
+        if (narr) entries.push({ audio: c.audio || '', text: narr,
+          start: Math.round(cursor * 100) / 100, duration: Math.round(span * 100) / 100 });
+        cursor += span;
+      });
+      if (entries.length) {
+        const d = await api('/api/subtitle/align', { canvas_id: cid, entries });
+        if (d && Array.isArray(d.items) && d.items.length) {
+          items = d.items.map((x) => ({ start: tlRound(x.start), end: tlRound(x.end),
+            text: String(x.text || '').trim() })).filter((x) => x.text);
+          aligned = items.length > 0;
+          method = d.method || 'proportional';
+        }
+      }
+    } catch (_) { /* 后端不可用或超时：回退本地按字数估算 */ }
+    if (!aligned) items = tlLocalSubs(t);
     if (!items.length) {
       toast('各段旁白还是空的：先在下方的旁白文案里写句子，再点「按旁白重新生成」', true);
       return;
@@ -2304,7 +2951,8 @@
     t.subs = items;
     renderTlSubs();
     save();
-    toast('已按旁白拆成 ' + items.length + ' 句字幕：可逐句改起止秒数与文案');
+    toast('已按旁白拆成 ' + items.length + ' 句字幕' +
+      (aligned && method === 'silence' ? '（按配音真实停顿对齐）' : '') + '：可逐句改起止秒数与文案');
   }
 
   function tlAddSub() {
@@ -2542,9 +3190,14 @@
         subtitle_style: o.subtitle_style || 'classic', subtitle_items: subs.length ? subs : null,
         bgm: o.bgm || '', bgm_volume: Math.max(0, Math.min(1, Number(o.bgm_volume) || 0)),
         label: !!o.label, clean_export: !!o.clean_export,
+        subtitle_pos: ['bottom', 'middle', 'top'].includes(o.subtitle_pos) ? o.subtitle_pos : 'bottom',
+        subtitle_bi: !!o.subtitle_bi,
+        duck: o.duck !== false,
+        voice_volume: Math.max(0, Math.min(3, Number(o.voice_volume) || 0)),
       };
       await pushCloud();
       const d = await api('/api/canvas/compose', body);
+      S.lastExportFile = d.file || 'canvas-final.mp4';
       const secs = Number(d.duration || 0).toFixed(1);
       const v = $('cvExportVideo');
       if (v) { try { v.pause(); } catch (_) {} v.src = d.url; try { v.load(); } catch (_) {} }
@@ -2566,7 +3219,8 @@
       const parts = [];
       if (d.note) parts.push(d.note);
       if (d.bgm) parts.push('已按设定音量混入 BGM（有旁白时自动闪避）');
-      parts.push(subs.length ? ('字幕按自定义时间轴 ' + subs.length + ' 句烧录') : '字幕按各段旁白自动生成');
+      parts.push(subs.length ? ('字幕按自定义时间轴 ' + subs.length + ' 句烧录' + (o.subtitle_bi ? '（中英双语）' : '')) : ('字幕按各段旁白自动生成' + (o.subtitle_bi ? '（中英双语）' : '')));
+      if (o.duck === false) parts.push('已关闭 BGM 自动闪避');
       if (d.clean_url) parts.push('已另出无损版（不烧字幕 / 标识，适合二次剪辑）');
       parts.push('成片已自动存入资产库「成片 · 视频」');
       const note = $('cvExportNote'); if (note) note.textContent = parts.join('；') + '。';
@@ -2609,6 +3263,19 @@
     bindSel('cvTlClipFile', 'change', (e) => { tlUploadClip(e.target.files && e.target.files[0]); });
     bindSel('cvTlSubAdd', 'click', tlAddSub);
     bindSel('cvTlSubRegen', 'click', tlRegenSubs);
+    bindSel('cvTlSubPos', 'change', (e) => {
+      const v = e.target.value;
+      tlEnsure().opts.subtitle_pos = ['bottom', 'middle', 'top'].includes(v) ? v : 'bottom';
+      save();
+    });
+    bindSel('cvTlSubBi', 'change', (e) => { tlEnsure().opts.subtitle_bi = !!e.target.checked; save(); });
+    bindSel('cvTlDuck', 'change', (e) => { tlEnsure().opts.duck = !!e.target.checked; save(); });
+    bindSel('cvTlVoiceVol', 'input', (e) => {
+      const n = Math.max(0, Math.min(200, Number(e.target.value) || 0));
+      tlEnsure().opts.voice_volume = n / 100;
+      const lab = $('cvTlVoiceVolVal'); if (lab) lab.textContent = n + '%';
+      tlSaveSoon();
+    });
 
     const clipsBox = $('cvTlClips');
     if (clipsBox) {
@@ -2817,7 +3484,7 @@
       fitsSoon();
     }
     // 首次启动确保画布目录存在，并把当前状态同步到云端
-    ensureCanvas().catch(() => {});
+    ensureCanvas().then(() => resumeJobs()).catch(() => {});
     window.addEventListener('resize', onResize);
     // 离开页面保存
     window.addEventListener('beforeunload', () => save(true));

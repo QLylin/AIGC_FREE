@@ -485,7 +485,7 @@ async def gen_audio(client: httpx.AsyncClient, cfg: PipelineConfig, scenes: list
     async def synth(voice: str, text: str, dest: Path, speed: float) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)
         if free:
-            await asyncio.to_thread(free_media.make_voice, dest, text)
+            await asyncio.to_thread(free_media.make_voice, dest, text, speed or 1.0)
             return
         payload = {
             "model": cfg.tts_model,
@@ -568,6 +568,9 @@ def _video_payload(cfg: PipelineConfig, scene: Scene, prompt: str) -> dict:
         images.append({"url": _to_data_uri(scene.image_path), "role": "first_frame"})
     if scene.end_image and scene.end_image.is_file():
         images.append({"url": _to_data_uri(scene.end_image), "role": "last_frame"})
+    # 参考图接入图生视频：作为 reference_image 角色随请求发送（厂商不支持时 submit_video 自动降级去掉）
+    if scene.ref_image and scene.ref_image.is_file():
+        images.append({"url": _to_data_uri(scene.ref_image), "role": "reference_image"})
     payload = {
         "model": cfg.video_model,
         "prompt": prompt[:1800],
@@ -603,8 +606,24 @@ async def render_video_free(cfg: PipelineConfig, scene: Scene, dest: Path,
 
 
 async def submit_video(client: httpx.AsyncClient, cfg: PipelineConfig, scene: Scene, prompt: str) -> str:
-    submit = await _post_json(client, "/video/submit", cfg.api_key,
-                              _video_payload(cfg, scene, prompt), "GENERATING_VIDEOS")
+    payload = _video_payload(cfg, scene, prompt)
+    has_ref = any(isinstance(x, dict) and x.get("role") == "reference_image"
+                  for x in (payload.get("images") or []))
+    try:
+        submit = await _post_json(client, "/video/submit", cfg.api_key, payload, "GENERATING_VIDEOS")
+    except PipelineError as first:
+        msg = str(first)
+        if has_ref and any(code in msg for code in ("（400）", "（404）", "（422）")):
+            # 厂商不支持 reference_image 角色：自动去掉参考图重试，不影响首尾帧出片
+            logger.info("图生视频厂商不接受参考图角色，降级为首尾帧请求：%s", msg[:120])
+            payload = dict(payload)
+            payload["images"] = [x for x in (payload.get("images") or [])
+                                 if not (isinstance(x, dict) and x.get("role") == "reference_image")]
+            if not payload["images"]:
+                payload.pop("images", None)
+            submit = await _post_json(client, "/video/submit", cfg.api_key, payload, "GENERATING_VIDEOS")
+        else:
+            raise
     rid = submit.get("requestId") or submit.get("request_id") or submit.get("id")
     if not rid:
         raise PipelineError("GENERATING_VIDEOS", "视频提交响应缺少 requestId")

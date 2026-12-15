@@ -75,15 +75,63 @@ def make_image(dest: Path, w: int, h: int, label: str, seed: str = "",
     return dest
 
 
-def make_voice(dest: Path, text: str) -> Path:
-    """按字数造一段有时长的「语音」，让字幕与补末帧能按真实时长对齐。"""
-    dur = max(1.2, min(12.0, len(str(text or "")) * 0.16))
+def make_voice(dest: Path, text: str, speed: float = 1.0) -> Path:
+    """按字数造一段有时长的「语音」，让字幕与补末帧能按真实时长对齐。
+    语速 speed（0.5–2.0）会按比例缩短/拉长配音时长。"""
+    try:
+        sp = max(0.5, min(2.0, float(speed or 1.0)))
+    except (TypeError, ValueError):
+        sp = 1.0
+    dur = max(1.0, min(14.0, len(str(text or "")) * 0.16 / sp))
     dest.parent.mkdir(parents=True, exist_ok=True)
     r = _run([FF, "-nostdin", "-y", "-hide_banner", "-f", "lavfi", "-i",
               f"sine=frequency=220:duration={dur:.2f}:sample_rate=44100",
-              "-af", f"volume=0.18,afade=t=in:d=0.2,afade=t=out:st={dur - 0.3:.2f}:d=0.3,"
+              "-af", f"volume=0.18,afade=t=in:d=0.2,afade=t=out:st={max(0.1, dur - 0.3):.2f}:d=0.3,"
                      f"tremolo=f=4:d=0.3",
               "-c:a", "libmp3lame", "-b:a", "96k", str(dest)])
+    if r.returncode != 0 or not dest.is_file():
+        raise RuntimeError((r.stderr or "")[-400:])
+    return dest
+
+
+def make_bgm(dest: Path, style: str = "calm", dur: float = 12.0) -> Path:
+    """内置免版权 BGM 素材：几组正弦和弦叠成循环底乐，本地免费生成不花额度。"""
+    tones = {
+        "calm": [(220, 0.15), (330, 0.11), (440, 0.07)],
+        "upbeat": [(262, 0.15), (330, 0.12), (392, 0.11), (523, 0.07)],
+        "ambient": [(196, 0.14), (294, 0.10), (392, 0.06)],
+        "warm": [(247, 0.14), (311, 0.10), (370, 0.08), (494, 0.05)],
+    }.get(style, [(220, 0.15), (330, 0.11), (440, 0.07)])
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    d = max(4.0, min(30.0, float(dur or 12.0)))
+    cmd = [FF, "-nostdin", "-y", "-hide_banner"]
+    parts = []
+    for i, (freq, vol) in enumerate(tones):
+        cmd += ["-f", "lavfi", "-i", f"sine=frequency={freq}:duration={d:.2f}:sample_rate=44100"]
+        parts.append(f"[{i}:a]volume={vol}[t{i}]")
+    mix = "".join(f"[t{i}]" for i in range(len(tones)))
+    filt = ";".join(parts) + f";{mix}amix=inputs={len(tones)}:normalize=0," \
+           f"tremolo=f=1.5:d=0.25,afade=t=in:d=0.5,afade=t=out:st={max(0.5, d - 0.8):.2f}:d=0.8,volume=0.9[a]"
+    cmd += ["-filter_complex", filt, "-map", "[a]", "-c:a", "libmp3lame", "-b:a", "128k", str(dest)]
+    r = _run(cmd, timeout=120)
+    if r.returncode != 0 or not dest.is_file():
+        raise RuntimeError((r.stderr or "")[-400:])
+    return dest
+
+
+def make_sfx(dest: Path, kind: str = "ding") -> Path:
+    """内置音效素材：提示音 / 转场嗖声 / 弹跳声（合成的演示音效）。"""
+    freq, dur, extra = {
+        "ding": (880, 0.8, "volume=0.25"),
+        "pop": (420, 0.35, "volume=0.3"),
+        "whoosh": (260, 1.0, "volume=0.28,highpass=f=200"),
+        "boom": (110, 1.2, "volume=0.35"),
+    }.get(kind, (880, 0.8, "volume=0.25"))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fade = f"afade=t=in:d=0.05,afade=t=out:st={max(0.05, dur - min(0.4, dur * 0.5)):.2f}:d={min(0.4, dur * 0.5):.2f}"
+    r = _run([FF, "-nostdin", "-y", "-hide_banner", "-f", "lavfi", "-i",
+              f"sine=frequency={freq}:duration={dur:.2f}:sample_rate=44100",
+              "-af", f"{extra},{fade}", "-c:a", "libmp3lame", "-b:a", "128k", str(dest)])
     if r.returncode != 0 or not dest.is_file():
         raise RuntimeError((r.stderr or "")[-400:])
     return dest

@@ -351,8 +351,10 @@ a { color: var(--accent); text-decoration: none; }
 .field input:focus, .field select:focus { border-color: #c3c6ee; background: #fff; }
 .field input[type="range"] { width: 100%; accent-color: var(--accent); }
 .field-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.field-grid > .field { min-width: 0; }
+.field input[type="file"] { max-width: 100%; min-width: 0; }
 .key-row { display: flex; gap: 6px; }
-.key-row input { flex: 1; }
+.key-row input { flex: 1; min-width: 0; }
 .pnote { margin: 8px 0 0; font-size: 10.5px; line-height: 1.6; color: var(--muted); }
 
 .bar { height: 6px; border-radius: 999px; background: #eceef6; overflow: hidden; }
@@ -862,3 +864,49 @@ body.auth-locked .wb { filter: blur(3px); pointer-events: none; user-select: non
 .cast-row input:focus, .cast-row select:focus { outline: none; border-color: #c3c6ee; box-shadow: 0 0 0 3px rgba(91,91,214,.1); }
 .cast-row button { width: 26px; height: 26px; border-radius: 7px; color: var(--muted); font-size: 14px; line-height: 1; }
 .cast-row button:hover { color: var(--danger, #d64545); background: #fdf0f0; }
+
+/* ---------------------------------------------------------------- P6-P8 创作台增强 */
+.pnote-inline { font-weight: 400; color: var(--muted); font-size: 11px; }
+.lib-audio { width: 100%; height: 32px; margin-top: 4px; }
+.lang-result { margin-top: 6px; display: flex; flex-direction: column; gap: 6px; }
+.lang-line { display: flex; gap: 6px; font-size: 12px; color: var(--text-2); line-height: 1.5; }
+.lang-line b { flex: none; color: var(--muted); font-weight: 600; font-size: 11px; padding-top: 1px; }
+.lang-ops { display: flex; gap: 6px; flex-wrap: wrap; }
+.lang-note { font-size: 11px; color: var(--muted); }
+.role-lib { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.role-card { display: flex; align-items: center; gap: 8px; padding: 7px 9px; border: 1px solid var(--line);
+  border-radius: 10px; background: var(--side); }
+.role-card-main { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; }
+.role-card-main img, .role-ava { width: 34px; height: 34px; border-radius: 9px; object-fit: cover; flex: none;
+  display: grid; place-items: center; background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  color: #fff; font-size: 13px; font-weight: 700; }
+.role-card-main > div { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.role-card-main b { font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.role-card-main span { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.role-card-ops { display: flex; gap: 4px; flex: none; }
+.sb-result { margin-top: 8px; display: flex; flex-direction: column; gap: 7px; }
+.sb-toolbar { display: flex; gap: 6px; flex-wrap: wrap; }
+.sb-item { border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; background: var(--side); }
+.sb-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; }
+.sb-head b { font-size: 12.5px; }
+.sb-head .mini { margin-left: auto; }
+.sb-line { margin: 2px 0 0; font-size: 11.5px; color: var(--text-2); line-height: 1.55; word-break: break-word; }
+.sb-line b { color: var(--muted); font-weight: 600; }
+.asset-bulk { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 8px 18px 0; font-size: 11.5px; color: var(--muted); }
+.asset-bulk-ops { display: flex; gap: 6px; flex-wrap: wrap; }
+.asset-bulk .btn.ghost { height: 28px; padding: 0 10px; font-size: 11.5px; }
+.asset-bulk .btn.danger { color: var(--danger); border-color: #f0c9c9; }
+.asset-bulk .btn.danger:disabled { opacity: .45; cursor: default; }
+.asset-card { position: relative; }
+.asset-card.picked { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(91,91,214,.14); }
+.asset-pick { position: absolute; left: 8px; top: 8px; z-index: 2; display: inline-flex; align-items: center; gap: 3px;
+  padding: 2px 6px; border-radius: 999px; background: rgba(255,255,255,.9); color: var(--text-2);
+  font-size: 10.5px; cursor: pointer; box-shadow: 0 2px 8px rgba(20,24,40,.12); }
+.asset-pick input { margin: 0; accent-color: var(--accent); width: 13px; height: 13px; }
+@media (max-width: 640px) {
+  .asset-bulk { padding: 8px 12px 0; }
+  .asset-pick span { display: none; }
+  .role-card { align-items: flex-start; }
+  .role-card-ops { flex-direction: column; }
+}

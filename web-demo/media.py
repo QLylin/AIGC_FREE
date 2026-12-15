@@ -225,6 +225,12 @@ SUBTITLE_THEMES = {
                 "back": "&H96000000", "bold": -1, "border": 1, "ow": 2.8, "shadow": 1.2, "pad": 0},
     "card":    {"t": "白底黑字", "primary": "&H00101010", "outline": "&H00F4F4F4",
                 "back": "&H00F4F4F4", "bold": 0, "border": 3, "ow": 11, "shadow": 0, "pad": -4},
+    "neon":    {"t": "霓虹青字", "primary": "&H00FFF200", "outline": "&H00C040D0",
+                "back": "&H66000000", "bold": -1, "border": 1, "ow": 3.2, "shadow": 1.5, "pad": 0},
+    "outline": {"t": "粗描边白字", "primary": "&H00FFFFFF", "outline": "&H00000000",
+                "back": "&H96000000", "bold": -1, "border": 1, "ow": 4.6, "shadow": 1.0, "pad": 2},
+    "green":   {"t": "荧幕绿字", "primary": "&H0040FF8A", "outline": "&H00102010",
+                "back": "&H66000000", "bold": -1, "border": 1, "ow": 2.4, "shadow": 0.8, "pad": 0},
 }
 
 
@@ -234,7 +240,7 @@ def write_ass(items: list[tuple[float, float, str]], path: Path, tw: int, th: in
     """烧进画面用的 ASS：显式写死 PlayRes，字号才是「像素」，不会被 libass 按 288 行再放大。"""
     st = SUBTITLE_THEMES.get(theme or "classic") or SUBTITLE_THEMES["classic"]
     margin_v = max(18, int(th * 0.045) + int(st["pad"]))
-    align = 2 if pos == "bottom" else 5
+    align = 2 if pos == "bottom" else (8 if pos == "top" else 5)
     head = (
         "[Script Info]\nScriptType: v4.00+\n"
         f"PlayResX: {tw}\nPlayResY: {th}\n"
@@ -306,6 +312,9 @@ class ComposeOptions:
     preset: str = "medium"
     clean_export: bool = False    # 另出一份不烧字幕/标识的流拷贝无损版
     subtitle_items: list | None = None  # 自定义字幕时间轴 [(start, end, text)]，None 时按旁白自动生成
+    subtitle_bi: bool = False     # 中英双语字幕：每句下方自动附英文译文
+    duck: bool = True             # 有旁白时自动压低 BGM（sidechaincompress 闪避）
+    voice_volume: float = 0.0     # 旁白统一音量倍率（0 = 不调整）
 
 
 def _target_size(ratio: str, resolution: str) -> tuple[int, int]:
@@ -404,6 +413,26 @@ def compose(clips: list[Clip], opts: ComposeOptions, workdir: Path, font: Path) 
     else:
         timeline = [(offsets[i], offsets[i] + clips[i].duration, clips[i].narration)
                     for i in range(len(clips))]
+        # 有配音的片段：按配音真实时长 + 静音检测切字幕时间轴，避免字幕和声音对不上
+        refined: list[tuple[float, float, str]] = []
+        for i, c in enumerate(clips):
+            txt = str(c.narration or "").strip()
+            if c.audio and c.audio.is_file() and txt:
+                try:
+                    tl = speech_timeline(c.audio, txt)
+                    for it in tl.get("items") or []:
+                        s0 = offsets[i] + float(it.get("start") or 0)
+                        e0 = offsets[i] + float(it.get("end") or 0)
+                        if e0 > offsets[i] + 0.05:
+                            refined.append((s0, min(offsets[i] + c.duration, max(s0 + 0.35, e0)), it.get("text") or ""))
+                    continue
+                except Exception:  # noqa: BLE001
+                    logger.warning("配音字幕识别失败，退回按幕时长", exc_info=True)
+            refined.append((offsets[i], offsets[i] + c.duration, txt))
+        timeline = refined
+    if opts.subtitle_bi and opts.subtitle != "none":
+        timeline = [(s, e, (t + "\n" + translate_text(t, "en")) if t.strip() else t)
+                    for s, e, t in timeline]
     srt = write_srt(timeline, workdir / "subs.srt")
     fontdir = workdir / "fonts"
     fontdir.mkdir(parents=True, exist_ok=True)
@@ -490,18 +519,21 @@ def compose(clips: list[Clip], opts: ComposeOptions, workdir: Path, font: Path) 
             vlabel = "vout"
         vmap = f"[{vlabel}]"
 
-    # 7) 音频：旁白按幕起点铺开，BGM 压低并在有旁白时自动闪避
+    # 7) 音频：旁白按幕起点铺开，BGM 压低并在有旁白时自动闪避（可关闭 ducking）
     labels = []
+    vv = max(0.0, min(3.0, float(opts.voice_volume or 0.0)))
+    vvol = f",volume={vv:.3f}" if vv > 0 else ""
     for n, (ain, start, dur) in enumerate(audio_in):
         ms = int(round(start * 1000))
-        graph.append(f"[{ain}:a]atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,aresample=48000,"
+        graph.append(f"[{ain}:a]atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,aresample=48000{vvol},"
                      f"adelay={ms}|{ms}[a{n}]")
         labels.append(f"[a{n}]")
     voice = None
     has_bgm = opts.bgm is not None and Path(opts.bgm).is_file()
+    has_duck = has_bgm and bool(opts.duck)
     if labels:
-        # 有 BGM 时旁白要拆两路：一路做闪避侧链，一路进最终混音（一路流不能被两个滤镜同时消费）
-        tail = ",asplit=2[voice][vsc]" if has_bgm else "[voice]"
+        # 有 BGM 且开启闪避时旁白要拆两路：一路做侧链，一路进最终混音（一路流不能被两个滤镜同时消费）
+        tail = ",asplit=2[voice][vsc]" if has_duck else "[voice]"
         graph.append(f"{''.join(labels)}amix=inputs={len(labels)}:normalize=0,alimiter=limit=0.95{tail}")
         voice = "[voice]"
 
@@ -510,9 +542,11 @@ def compose(clips: list[Clip], opts: ComposeOptions, workdir: Path, font: Path) 
         vol = max(0.0, min(1.0, float(opts.bgm_volume)))
         graph.append(f"[{bgm_pos}:a]aresample=48000,atrim=0:{total:.3f},asetpts=PTS-STARTPTS,"
                      f"volume={vol:.3f}[bg0]")
-        if voice:
+        if voice and has_duck:
             graph.append("[bg0][vsc]sidechaincompress=threshold=0.035:ratio=8:attack=8:release=320[bg]")
             graph.append("[voice][bg]amix=inputs=2:normalize=0,alimiter=limit=0.95[aout]")
+        elif voice:
+            graph.append("[voice][bg0]amix=inputs=2:normalize=0,alimiter=limit=0.95[aout]")
         else:
             graph.append("[bg0]alimiter=limit=0.95[aout]")
         amap = "[aout]"
@@ -588,13 +622,14 @@ def compose(clips: list[Clip], opts: ComposeOptions, workdir: Path, font: Path) 
                 cbgm = cpos
                 cpos += 1
             cf, cl = [], []
+            cduck = cbgm is not None and bool(opts.duck)
             for n, (ain, start, dur) in enumerate(cidx):
                 ms = int(round(start * 1000))
-                cf.append(f"[{ain}:a]atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,aresample=48000,adelay={ms}|{ms}[ca{n}]")
+                cf.append(f"[{ain}:a]atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,aresample=48000{vvol},adelay={ms}|{ms}[ca{n}]")
                 cl.append(f"[ca{n}]")
             cvoice = None
             if cl:
-                tail = ",asplit=2[cvoice][cvsc]" if cbgm is not None else "[cvoice]"
+                tail = ",asplit=2[cvoice][cvsc]" if cduck else "[cvoice]"
                 cf.append(f"{''.join(cl)}amix=inputs={len(cl)}:normalize=0,alimiter=limit=0.95{tail}")
                 cvoice = "[cvoice]"
             camap = None
@@ -602,9 +637,11 @@ def compose(clips: list[Clip], opts: ComposeOptions, workdir: Path, font: Path) 
                 vol = max(0.0, min(1.0, float(opts.bgm_volume)))
                 cf.append(f"[{cbgm}:a]aresample=48000,atrim=0:{total:.3f},asetpts=PTS-STARTPTS,"
                           f"volume={vol:.3f}[cbg0]")
-                if cvoice:
+                if cvoice and cduck:
                     cf.append("[cbg0][cvsc]sidechaincompress=threshold=0.035:ratio=8:attack=8:release=320[cbg]")
                     cf.append("[cvoice][cbg]amix=inputs=2:normalize=0,alimiter=limit=0.95[caout]")
+                elif cvoice:
+                    cf.append("[cvoice][cbg0]amix=inputs=2:normalize=0,alimiter=limit=0.95[caout]")
                 else:
                     cf.append("[cbg0]alimiter=limit=0.95[caout]")
                 camap = "[caout]"
@@ -641,3 +678,215 @@ def compose(clips: list[Clip], opts: ComposeOptions, workdir: Path, font: Path) 
                 logger.warning("无损版补出失败，已跳过", exc_info=True)
 
     return result
+
+
+# ---------------------------------------------------------------- 字幕时间轴自动识别
+def split_subtitle_text(text: str, max_chars: int = 16) -> list[str]:
+    """把一段旁白按标点拆成适合一屏一句的字幕；短句保持完整不拆。"""
+    raw = str(text or "").replace("\r", "\n").strip()
+    if not raw:
+        return []
+    pieces: list[str] = []
+    buf = ""
+    for ch in raw:
+        if ch == "\n":
+            if buf.strip():
+                pieces.append(buf.strip())
+            buf = ""
+            continue
+        buf += ch
+        if ch in "。！？!?；;":
+            if buf.strip():
+                pieces.append(buf.strip())
+            buf = ""
+        elif ch in "，,、：" and len(buf) >= max_chars:
+            pieces.append(buf.strip())
+            buf = ""
+        elif len(buf) >= max_chars:
+            # 没有标点也按长度切，尽量在最近的自然断点切
+            cut = max(buf.rfind(" "), buf.rfind("，"), buf.rfind(","))
+            if cut < max_chars * 0.5:
+                cut = len(buf) - 1
+            pieces.append(buf[: cut + 1].strip())
+            buf = buf[cut + 1:]
+    if buf.strip():
+        pieces.append(buf.strip())
+    out: list[str] = []
+    for p in pieces:
+        p = p.strip()
+        if not p:
+            continue
+        if len(p) > max_chars * 2:
+            for i in range(0, len(p), max_chars):
+                out.append(p[i:i + max_chars])
+        else:
+            out.append(p)
+    return out
+
+
+def detect_speech_spans(audio: Path, duration: float) -> list[tuple[float, float]]:
+    """用 ffmpeg silencedetect 检测配音里的有声区间（无静音信息时返回整段）。"""
+    dur = max(0.2, float(duration or 0))
+    try:
+        r = _run([FFMPEG, "-nostdin", "-hide_banner", "-i", str(audio),
+                  "-af", "silencedetect=noise=-34dB:d=0.22", "-f", "null", "-"], timeout=90)
+    except Exception:  # noqa: BLE001
+        return [(0.0, dur)]
+    log = (r.stderr or "") + "\n" + (r.stdout or "")
+    starts = [float(x) for x in re.findall(r"silence_start:\s*([0-9.]+)", log)]
+    ends = [float(x) for x in re.findall(r"silence_end:\s*([0-9.]+)", log)]
+    if not starts:
+        return [(0.0, dur)]
+    silences: list[tuple[float, float]] = []
+    for i, s in enumerate(starts):
+        e = ends[i] if i < len(ends) else dur
+        s, e = max(0.0, min(s, dur)), max(0.0, min(e, dur))
+        if e > s + 0.05:
+            silences.append((s, e))
+    spans: list[tuple[float, float]] = []
+    cur = 0.0
+    for s, e in silences:
+        if s > cur + 0.12:
+            spans.append((cur, s))
+        cur = max(cur, e)
+    if cur < dur - 0.12:
+        spans.append((cur, dur))
+    spans = [(a, b) for a, b in spans if b - a >= 0.12]
+    return spans or [(0.0, dur)]
+
+
+def speech_timeline(audio: Path, text: str, offset: float = 0.0) -> dict:
+    """根据配音真实时长 + 静音检测，把旁白拆成逐句字幕时间轴。"""
+    rd = duration_of(audio, 0.0)
+    if rd <= 0.1:
+        rd = max(1.2, len(str(text or "")) * 0.16)
+    chunks = split_subtitle_text(text)
+    if not chunks:
+        return {"items": [], "duration": round(rd, 3), "speech": 1, "method": "empty"}
+    spans = detect_speech_spans(audio, rd)
+    weighted = [max(1, len(c)) for c in chunks]
+    total_w = sum(weighted)
+    items: list[tuple[float, float, str]] = []
+    if len(spans) >= 2 and len(chunks) <= len(spans):
+        # 静音段数足够：把句子按顺序塞进有声段（按字数比例分配不够的段）
+        idx = 0
+        for si, (a, b) in enumerate(spans):
+            remain_spans = len(spans) - si
+            remain_chunks = len(chunks) - idx
+            if remain_chunks <= 0:
+                break
+            take = max(1, round(remain_chunks / remain_spans)) if remain_spans > 1 else remain_chunks
+            if remain_spans > 1 and remain_spans > remain_chunks:
+                take = 0
+            group = chunks[idx: idx + take]
+            if not group:
+                continue
+            gw = sum(max(1, len(c)) for c in group)
+            cur = a
+            for c in group:
+                cd = (b - a) * max(1, len(c)) / gw
+                items.append((offset + cur, offset + min(b, cur + cd), c))
+                cur += cd
+            idx += len(group)
+        if idx < len(chunks):
+            # 剩余句子追加到最后一个有声段之后按字数均分
+            last_end = spans[-1][1]
+            rest = chunks[idx:]
+            rw = sum(max(1, len(c)) for c in rest)
+            cur = min(rd, last_end)
+            for c in rest:
+                cd = max(0.3, (rd - cur) * 0.99 * max(1, len(c)) / max(1, rw)) if rd > cur else 0.4
+                cd = min(cd, rd - cur) if rd - cur > 0.2 else cd
+                items.append((offset + cur, offset + cur + max(0.2, cd), c))
+                cur += cd
+        method = "silence"
+    else:
+        # 按字数比例在整段时长内切分
+        cur = 0.0
+        for c in chunks:
+            cd = rd * max(1, len(c)) / total_w
+            items.append((offset + cur, offset + cur + cd, c))
+            cur += cd
+        method = "proportional"
+    # 规整：确保每句 end > start 且不超出音频尾部太多
+    fixed = []
+    for s, e, t in items:
+        s = round(max(0.0, s), 2)
+        e = round(max(s + 0.25, e), 2)
+        fixed.append({"start": s, "end": e, "text": t})
+    return {"items": fixed, "duration": round(rd, 3), "speech": len(spans), "method": method}
+
+
+# ---------------------------------------------------------------- 轻量翻译（离线兜底，配置 LLM 时走模型）
+_ZH_EN = {
+    "你好": "Hello", "大家好": "Hello everyone", "欢迎来到": "Welcome to", "欢迎": "Welcome", "世界": "world",
+    "今天": "today", "明天": "tomorrow", "早上": "morning", "晚上": "evening", "夜晚": "night",
+    "我们": "we", "我": "I", "你": "you", "他": "he", "她": "she", "他们": "they",
+    "一起": "together", "去": "go to", "来": "come", "到": "arrive", "看": "see",
+    "散步": "take a walk", "公园": "the park", "咖啡": "coffee", "热": "hot",
+    "买": "buy", "两杯": "two cups", "好": "good", "很": "very", "好主意": "Good idea",
+    "马上": "right away", "楼下": "downstairs", "等": "wait for", "这是": "This is",
+    "一个": "a", "一只": "a", "猫": "cat", "缓缓": "slowly", "走过": "walks past",
+    "雨夜": "rainy night", "霓虹": "neon", "街道": "street", "湿润": "wet",
+    "路面": "road", "映着": "reflecting", "灯光": "lights", "镜头": "shot",
+    "故事": "story", "开始": "begins", "结束": "ends", "第一": "first", "第二": "second",
+    "第三": "third", "幕": "scene", "的": " of ", "了": "", "吗": "", "呢": "",
+    "，": ", ", "。": ". ", "！": "! ", "？": "? ", "：": ": ", "、": ", ",
+}
+_ZH_JA = {
+    "你好": "こんにちは", "世界": "世界", "欢迎": "ようこそ", "今天": "今日",
+    "我们": "私たち", "一起": "一緒に", "去": "行く", "公园": "公園", "散步": "散歩",
+    "咖啡": "コーヒー", "买": "買う", "好": "いい", "故事": "物語", "开始": "始まり",
+    "结束": "終わり", "镜头": "カメラ", "雨夜": "雨の夜", "街道": "街", "霓虹": "ネオン",
+    "，": "、", "。": "。", "！": "！", "？": "？", "：": "：", "的": "の",
+}
+_EN_ZH = {}
+for _k, _v in _ZH_EN.items():
+    for _w in str(_v).split():
+        _w = _w.strip(".,!?:;").lower()
+        if len(_w) > 1 and _w not in _EN_ZH:
+            _EN_ZH[_w] = _k
+
+
+def _dict_translate(text: str, target: str) -> str:
+    src = str(text or "")
+    table = _ZH_JA if target in ("ja", "jp", "ja-JP", "日语") else _ZH_EN
+    if target in ("zh", "zh-CN", "zh-Hans", "中文", "汉语"):
+        # 英文 → 中文：按单词查反向词表
+        def rep(m: re.Match) -> str:
+            w = m.group(0)
+            hit = _EN_ZH.get(w.lower())
+            return hit or w
+        return re.sub(r"[A-Za-z']+", rep, src)
+    keys = sorted(table.keys(), key=len, reverse=True)
+    out = src
+    ja = target in ("ja", "jp", "ja-JP", "日语")
+    for k in keys:
+        if k in out:
+            v = table[k]
+            if not ja and v.strip():
+                v = " " + v.strip() + " "
+            out = out.replace(k, v)
+    if not ja:
+        out = re.sub(r"\s+([,.!?;:])", r"\1", out)
+        out = re.sub(r"([,.!?;:])(?=[A-Za-z])", r"\1 ", out)
+        out = re.sub(r"[ \t]{2,}", " ", out).strip()
+    else:
+        out = out.strip()
+    return out or src
+
+
+def translate_text(text: str, target: str = "en") -> str:
+    """离线轻量翻译：中→英/日、英→中常用词替换；配置了 LLM 时由服务端调用模型覆盖。"""
+    raw = str(text or "")
+    if not raw.strip():
+        return raw
+    try:
+        out = _dict_translate(raw, target or "en")
+        return out if out.strip() else raw
+    except Exception:  # noqa: BLE001
+        return raw
+
+
+def translate_lines(lines: list[str], target: str = "en") -> list[str]:
+    return [translate_text(x, target) for x in (lines or [])]
