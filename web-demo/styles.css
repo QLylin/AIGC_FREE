@@ -142,6 +142,12 @@ a { color: var(--accent); text-decoration: none; }
 }
 .btn:hover { border-color: #cfd3e6; }
 .btn.ghost { background: #fff; }
+.canvas-entry { display: inline-flex; align-items: center; gap: 6px; text-decoration: none; }
+.canvas-entry-dot {
+  width: 7px; height: 7px; border-radius: 2px;
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+}
+.canvas-entry:hover { color: var(--accent); border-color: #c9cdf0; }
 .btn.primary {
   background: linear-gradient(135deg, var(--accent), var(--accent-2));
   color: #fff; border-color: transparent;

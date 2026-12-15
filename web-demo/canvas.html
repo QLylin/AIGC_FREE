@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>画布工作流 · 智绘工坊</title>
+<link rel="stylesheet" href="./canvas.css?v=20261218a" />
+</head>
+<body>
+<header class="cv-top">
+  <a class="cv-back" href="/" title="回到创作台">‹</a>
+  <div class="cv-name">
+    <b id="cvTitle">未命名画布</b>
+    <span class="cv-saved" id="cvSaved">已保存</span>
+  </div>
+  <div class="cv-actions">
+    <button class="cv-btn" id="cvUndo" title="撤销 (Ctrl+Z)">撤销</button>
+    <button class="cv-btn" id="cvRedo" title="重做 (Ctrl+Shift+Z)">重做</button>
+    <span class="cv-sep"></span>
+    <button class="cv-btn" id="cvFit" title="适应画布 (F)">适应</button>
+    <div class="cv-zoom">
+      <button id="cvZoomOut" title="缩小">−</button>
+      <b id="cvZoomVal">100%</b>
+      <button id="cvZoomIn" title="放大">+</button>
+    </div>
+    <span class="cv-sep"></span>
+    <button class="cv-btn" id="cvClear" title="清空画布">清空</button>
+    <button class="cv-run" id="cvRun"><span>▶</span> 运行工作流</button>
+  </div>
+</header>
+
+<aside class="cv-dock">
+  <div class="dock-head">节点</div>
+  <button class="dock-item" data-add="text"><i class="di di-text">文</i><span>文本 · 灵感<small>写提示词</small></span></button>
+  <button class="dock-item" data-add="image"><i class="di di-img">图</i><span>图像生成<small>文生图 / 首帧</small></span></button>
+  <button class="dock-item" data-add="video"><i class="di di-vid">影</i><span>视频生成<small>首尾帧 / 运镜</small></span></button>
+  <button class="dock-item" data-add="audio"><i class="di di-aud">音</i><span>配音<small>TTS 旁白</small></span></button>
+  <button class="dock-item" data-add="out"><i class="di di-out">出</i><span>输出预览<small>成片预览</small></span></button>
+  <div class="dock-head">一键模板</div>
+  <button class="dock-item tpl" data-tpl="t2v"><i class="di di-tpl">▶</i><span>文生视频<small>文本→图像→视频</small></span></button>
+  <button class="dock-item tpl" data-tpl="i2v"><i class="di di-tpl">▣</i><span>图生视频<small>图像→视频（含尾帧）</small></span></button>
+  <div class="dock-foot">
+    <label class="dock-key"><span>媒体密钥</span>
+      <input id="cvKey" type="password" placeholder="留空=本地免费模型" autocomplete="off" />
+    </label>
+    <p class="dock-hint" id="cvEngineHint">未填密钥 → 免费引擎，零额度</p>
+  </div>
+</aside>
+
+<div class="cv-stage" id="cvStage">
+  <svg class="cv-edges" id="cvEdges">
+    <defs>
+      <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0,0 L10,5 L0,10 z" fill="#b9bce0"></path>
+      </marker>
+    </defs>
+    <g id="cvEdgeLayer"></g>
+  </svg>
+  <div class="cv-world" id="cvWorld"></div>
+  <div class="cv-hint" id="cvHint">
+    <b>画布工作流</b>
+    <span>从左侧拖入节点 · 连线即数据流 · 点「运行工作流」一键跑完</span>
+  </div>
+</div>
+
+<div class="cv-toast" id="cvToast"></div>
+
+<script src="./canvas.js?v=20261218a"></script>
+</body>
+</html>

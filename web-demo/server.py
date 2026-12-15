@@ -41,6 +41,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import agents
+import free_media
 import media
 import pipeline
 from llm import PRESETS, LLMConfig, LLMError, chat as llm_chat
@@ -1210,6 +1211,141 @@ async def asset(sid: str, name: str):
     return FileResponse(p, media_type=mime, headers=headers)
 
 
+# ---------------------------------------------------------------- 画布工作流（对标即梦画布）
+# 每个画布一个工作目录 canvas-<id>，节点产物直接落盘，用 /api/asset 同一个路由回放。
+class CanvasNodeIn(BaseModel):
+    canvas_id: str = ""
+    node_id: str = ""
+    kind: str = "image"          # image | video | audio
+    prompt: str = ""
+    text: str = ""
+    model: str = ""
+    ratio: str = "16:9"
+    resolution: str = "720p"
+    duration: float = 5.0
+    voice: str = ""
+    camera: str = ""
+    first: str = ""              # 首帧文件名（同画布目录内）
+    last: str = ""               # 尾帧文件名
+    seed: int | None = None
+    api_key: str = ""
+
+
+def _canvas_cfg(req: "CanvasNodeIn", key: str) -> PipelineConfig:
+    model = (req.model or "").strip()
+    return PipelineConfig(
+        topic="", style="cinematic", ratio=req.ratio or "16:9", api_key=key,
+        image_model=model or pipeline.IMAGE_MODEL,
+        video_model=model or pipeline.VIDEO_MODEL,
+        tts_model=model or pipeline.TTS_MODEL,
+        voice=req.voice or pipeline.TTS_VOICE,
+        resolution=req.resolution or "720p", subtitle="zh", style_prefix=False,
+    )
+
+
+def _node_name(req: "CanvasNodeIn", ext: str) -> str:
+    nid = re.sub(r"[^A-Za-z0-9_-]", "", req.node_id or "")[:32] or uuid.uuid4().hex[:8]
+    return f"node-{nid}.{ext}"
+
+
+def _asset_url(dir_name: str, name: str) -> str:
+    return f"/api/asset/{dir_name}/{name}?v={int(time.time())}"
+
+
+@app.post("/api/canvas/new")
+async def canvas_new():
+    cid = "canvas-" + uuid.uuid4().hex[:10]
+    (WORK_ROOT / cid).mkdir(parents=True, exist_ok=True)
+    return {"canvas_id": cid}
+
+
+@app.post("/api/canvas/node")
+async def canvas_node(req: CanvasNodeIn):
+    """执行画布里的一个节点：一次只做一件事，前端串起来就是工作流。"""
+    d = _session_dir(req.canvas_id)
+    if not d:
+        raise HTTPException(404, "画布不存在或已过期，请新建画布")
+    key = normalize_api_key(req.api_key)
+    cfg = _canvas_cfg(req, key)
+    kind = (req.kind or "image").lower()
+    prompt = (req.prompt or req.text or "").strip()[:1800]
+    if kind in ("image", "video", "audio") and not (prompt or req.text):
+        raise HTTPException(400, "请先写提示词")
+
+    if kind == "image":
+        dest = d / _node_name(req, "png")
+        try:
+            async with httpx.AsyncClient(timeout=pipeline.HTTP_TIMEOUT) as client:
+                await pipeline._fetch_image(client, cfg, prompt, dest, seed=req.seed)
+        except pipeline.PipelineError as exc:
+            raise HTTPException(400, str(exc))
+        return {"url": _asset_url(d.name, dest.name), "file": dest.name,
+                "engine": pipeline.engine_of(cfg, "image"), "model": cfg.image_model}
+
+    if kind == "audio":
+        dest = d / _node_name(req, "mp3")
+        text = (req.text or req.prompt or "").strip()[:600]
+        try:
+            if pipeline.use_free(cfg.api_key, cfg.tts_model):
+                await asyncio.to_thread(free_media.make_voice, dest, text)
+            else:
+                payload = {"model": cfg.tts_model, "input": text,
+                           "voice": req.voice or cfg.voice, "response_format": "mp3"}
+                async with httpx.AsyncClient(timeout=pipeline.HTTP_TIMEOUT) as client:
+                    resp = await client.post(pipeline.SF_BASE + "/audio/speech", json=payload,
+                                             headers=pipeline._auth(cfg.api_key))
+                if not resp.is_success:
+                    raise pipeline.PipelineError("GENERATING_AUDIO",
+                                                 f"配音失败（{resp.status_code}）")
+                dest.write_bytes(resp.content)
+        except pipeline.PipelineError as exc:
+            raise HTTPException(400, str(exc))
+        return {"url": _asset_url(d.name, dest.name), "file": dest.name,
+                "duration": media.duration_of(dest, max(1.0, req.duration)),
+                "engine": pipeline.engine_of(cfg, "audio"), "model": cfg.tts_model}
+
+    if kind == "video":
+        first = d / Path(req.first).name if req.first else None
+        last = d / Path(req.last).name if req.last else None
+        if first and not first.is_file():
+            first = None
+        if last and not last.is_file():
+            last = None
+        dest = d / _node_name(req, "mp4")
+        scene = pipeline.Scene(
+            index=1, narration="", image_prompt="", motion_prompt=prompt,
+            duration=max(1.0, min(15.0, float(req.duration or 5))),
+            image_path=first, end_image=last, camera=req.camera or "",
+        )
+        video_prompt = pipeline.camera_hint(req.camera or "", 0,
+                                            prompt or "slow cinematic camera move")
+        try:
+            async with VIDEO_GATE:
+                if pipeline.use_free(cfg.api_key, cfg.video_model):
+                    await pipeline.render_video_free(cfg, scene, dest, video_prompt)
+                else:
+                    if not first:
+                        # 厂商图生视频必须有首帧：没有就先按同一提示词补一张
+                        tmp = d / _node_name(req, "first.png")
+                        async with httpx.AsyncClient(timeout=pipeline.HTTP_TIMEOUT) as client:
+                            await pipeline._fetch_image(client, cfg, prompt, tmp, seed=req.seed)
+                        scene.image_path = tmp
+                    async with httpx.AsyncClient(timeout=pipeline.HTTP_TIMEOUT) as client:
+                        rid = await pipeline.submit_video(client, cfg, scene, video_prompt)
+                        remote = await pipeline.poll_video(client, cfg.api_key, rid, 1,
+                                                          lambda *_: None, 1, 1)
+                        await pipeline.download_video(client, cfg, scene, remote, dest)
+        except pipeline.PipelineError as exc:
+            raise HTTPException(400, str(exc))
+        if not dest.is_file():
+            raise HTTPException(500, "镜头生成失败：未产出文件")
+        return {"url": _asset_url(d.name, dest.name), "file": dest.name,
+                "duration": round(media.duration_of(dest, scene.duration), 2),
+                "engine": pipeline.engine_of(cfg, "video"), "model": cfg.video_model}
+
+    raise HTTPException(400, f"未知节点类型：{req.kind}")
+
+
 # 静态资源与首页：放在最后，避免覆盖 API 路由
 app.mount("/assets", StaticFiles(directory=str(STATIC / "assets")), name="assets")
 app.mount("/vendor", StaticFiles(directory=str(STATIC / "vendor")), name="vendor")
@@ -1230,6 +1366,21 @@ async def cloud_js():
 @app.get("/styles.css")
 async def styles_css():
     return FileResponse(STATIC / "styles.css", media_type="text/css", headers=NO_STORE)
+
+
+@app.get("/canvas")
+async def canvas_page():
+    return FileResponse(STATIC / "canvas.html", headers=NO_STORE)
+
+
+@app.get("/canvas.js")
+async def canvas_js():
+    return FileResponse(STATIC / "canvas.js", media_type="application/javascript", headers=NO_STORE)
+
+
+@app.get("/canvas.css")
+async def canvas_css():
+    return FileResponse(STATIC / "canvas.css", media_type="text/css", headers=NO_STORE)
 
 
 @app.get("/")
