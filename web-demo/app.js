@@ -57,6 +57,7 @@
   const S = {
     config: null,
     topic: '', brief: '',
+    projectTitle: '', projectJustCreated: false,  // 自定义创作名 / 新建后尚未生成的空白项目
     plan: null, planId: null, planStatus: 'idle', steps: [], activeRole: '',
     fallback: false,
     taskId: null, taskStatus: 'idle', timer: null, planTimer: null, planT0: 0,
@@ -87,6 +88,7 @@
     set(k, v) { try { localStorage.setItem(k, v); } catch (_) {} },
     bool(k, d) { const v = store.get(k, d ? '1' : '0'); return v === '1' || v === 'true'; },
   };
+  S.projectTitle = String(store.get('aigc.project.title', '') || '').slice(0, 40);
 
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -122,6 +124,47 @@
     el.className = 'toast' + (isErr ? ' err' : '');
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => el.classList.add('hidden'), 3600);
+  }
+
+  // ---------------------------------------------------------------- 创作命名（点标题改名，回车/失焦保存）
+  function projectTitleText() {
+    return (S.projectTitle || '').trim() || (S.topic || '').trim() || (S.brief || '').trim().slice(0, 22) || '未命名创作';
+  }
+  function syncProjectTitle() {
+    const el = $('projectTitle');
+    if (!el) return;
+    const full = projectTitleText();
+    el.textContent = full.length > 22 ? full.slice(0, 22) + '…' : full;
+    el.title = '点击给这次创作起个名字（当前：' + full + '）';
+  }
+  function openTitleEdit() {
+    const b = $('projectTitle'), input = $('projectTitleEdit');
+    if (!b || !input) return;
+    const full = projectTitleText();
+    input.value = full === '未命名创作' ? '' : full;
+    b.classList.add('hidden');
+    input.classList.remove('hidden');
+    input.focus();
+    input.select();
+  }
+  async function commitTitleEdit(save) {
+    const b = $('projectTitle'), input = $('projectTitleEdit');
+    if (!b || !input || input.classList.contains('hidden')) return;
+    const raw = save ? input.value.trim().slice(0, 40) : S.projectTitle;
+    input.classList.add('hidden');
+    b.classList.remove('hidden');
+    S.projectTitle = raw;
+    store.set('aigc.project.title', raw);
+    syncProjectTitle();
+    if (!save) return;
+    if (cloudOn()) {
+      try {
+        await ensureCloudProject();
+        cloudSyncProject();
+        await loadGallery();
+      } catch (e) { logLine('创作名云端保存失败：' + humanError(e), 'err'); }
+    }
+    toast(raw ? '已改名为「' + raw + '」' : '已恢复自动命名');
   }
 
   // ---------------------------------------------------------------- 请求封装
@@ -512,7 +555,7 @@
     S.cloudProjectPromise = (async () => {
       try {
         const p = await Cloud.saveProject({
-          topic: S.topic || (S.brief || '').slice(0, 80) || '未命名创作',
+          topic: projectTitleText(),
           brief: S.brief, settings: S.settings, plan: S.plan,
         });
         S.cloudProjectId = p && p.id || null;
@@ -530,7 +573,7 @@
   function cloudSyncProject() {
     if (!cloudOn() || !S.cloudProjectId) return;
     Cloud.saveProject({
-      id: S.cloudProjectId, topic: S.topic, brief: S.brief,
+      id: S.cloudProjectId, topic: projectTitleText(), brief: S.brief,
       settings: S.settings, plan: S.plan,
     }).catch(() => {});
   }
@@ -1726,14 +1769,18 @@
     S.planT0 = Date.now();
     S.activeRole = 'director'; S.stepCount = -1;
     S.taskId = null; S.taskStatus = 'idle'; S.fallback = false;
-    S.sessionId = null; S.cloudProjectId = null; S.cloudProjectPromise = null;
+    S.sessionId = null;
+    // 已改名或刚新建的空白创作继续用同一个云端项目，避免作品库里留下空条目
+    if (!S.cloudProjectId || (!S.projectTitle && !S.projectJustCreated)) {
+      S.cloudProjectId = null; S.cloudProjectPromise = null;
+    }
     S.shots = { images: {}, candidates: {}, audios: {}, videos: {}, endframes: {}, refs: {},
                 parts: {}, final: null, finalClean: null, picked: {}, srt: null, meta: {} };
     S.ui = { running: false, stop: false, status: {}, logs: [], lastJobMsg: '',
              stageNote: '', advOpen: {}, saveTimer: null };
     $('player').removeAttribute('src');
     if ($('player').load) $('player').load();
-    $('projectTitle').textContent = S.topic.slice(0, 22) + (S.topic.length > 22 ? '…' : '');
+    syncProjectTitle();
     $('mainSub').textContent = '团队正在接力策划…';
     $('videoBlock').classList.add('hidden');
     $('taskPill').textContent = '规划中';
@@ -1773,6 +1820,14 @@
           if (d.degraded) toast('策划模型不可用，已自动改用内置模板：' + (d.error || '请检查密钥'), true);
           try { await ensureSession(true); await reloadSession(); } catch (_) {}
           await ensureCloudProject();
+          // 新建的空白项目沿用同一个 id，方案就绪后把标题/brief/方案回写一遍
+          if (S.cloudProjectId && cloudOn()) {
+            try {
+              await Cloud.saveProject({ id: S.cloudProjectId, topic: projectTitleText(), brief: S.brief,
+                                        settings: S.settings, plan: S.plan });
+            } catch (_) { /* 留痕失败不影响出片 */ }
+          }
+          S.projectJustCreated = false;
           renderRoles();
           renderThread(true);
           $('mainSub').textContent = '方案已就绪：可逐幕调参，也可一键跑完';
@@ -2483,7 +2538,7 @@
       S.topic = S.topic || topic;
       S.plan = { topic, scenes: [] };
       if (!S.planStatus || S.planStatus === 'idle') S.planStatus = 'completed';
-      if ($('projectTitle')) $('projectTitle').textContent = S.topic.slice(0, 22) + (S.topic.length > 22 ? '…' : '');
+      syncProjectTitle();
     }
     const camMap = { '缓慢推近': 'push', '缓慢拉远': 'pull', '横向跟拍': 'pan_r', '轻微环绕': 'orbit' };
     S.plan.scenes = list.map((sc) => ({
@@ -2866,7 +2921,8 @@
   async function boot() {
     syncCanvasEntry();
     loadSettings();
-    const BUILD = '20261222a';
+    syncProjectTitle();
+    const BUILD = '20261215b';
     const bt = $('buildTag');
     if (bt) bt.textContent = 'v' + BUILD;
 
@@ -3038,6 +3094,12 @@
     });
 
     document.querySelectorAll('.panel-tab').forEach((b) => b.addEventListener('click', () => openTab(b.dataset.tab)));
+    $('projectTitle').addEventListener('click', openTitleEdit);
+    $('projectTitleEdit').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); commitTitleEdit(true); }
+      else if (e.key === 'Escape') { e.preventDefault(); commitTitleEdit(false); }
+    });
+    $('projectTitleEdit').addEventListener('blur', () => commitTitleEdit(true));
     $('btnPanel').addEventListener('click', () => showPanel(!$('sidePanel').classList.contains('open')));
     $('panelClose').addEventListener('click', () => showPanel(false));
     $('panelMask').addEventListener('click', () => showPanel(false));
@@ -3046,16 +3108,19 @@
     $('sideClose').addEventListener('click', () => { $('sideBar').classList.remove('open'); $('sideMask').classList.remove('show'); });
     $('sideMask').addEventListener('click', () => { $('sideBar').classList.remove('open'); $('sideMask').classList.remove('show'); });
 
-    $('newProject').addEventListener('click', () => {
+    $('newProject').addEventListener('click', async () => {
       stopTimers();
       S.topic = ''; S.brief = ''; S.plan = null; S.steps = []; S.planStatus = 'idle';
       S.sessionId = null; S.taskId = null; S.taskStatus = 'idle';
+      S.cloudProjectId = null; S.cloudProjectPromise = null;
+      S.projectTitle = ''; S.projectJustCreated = false;
+      store.set('aigc.project.title', '');
       S.shots = { images: {}, candidates: {}, audios: {}, videos: {}, endframes: {}, refs: {},
                   parts: {}, final: null, finalClean: null, picked: {}, srt: null, meta: {} };
       S.ui = { running: false, stop: false, status: {}, logs: [], lastJobMsg: '',
                stageNote: '', advOpen: {}, saveTimer: null };
       $('brief').value = '';
-      $('projectTitle').textContent = '未命名创作';
+      syncProjectTitle();
       $('mainSub').textContent = '描述创意，让导演、编剧、分镜、抽卡、音频一起把它做成视频';
       $('videoBlock').classList.add('hidden');
       $('taskPill').textContent = '待机'; $('taskPill').className = 'pill';
@@ -3063,6 +3128,23 @@
       markStages(-1, '');
       renderThread(true);
       updateGenerateBtn();
+      // 真正落一条新创作到云端，作品库立即出现空项目；点顶部标题即可改名
+      if (cloudOn()) {
+        try {
+          const p = await ensureCloudProject();
+          if (p) {
+            S.projectJustCreated = true;
+            await loadGallery();
+            toast('已新建创作「未命名创作」：点顶部标题可改名');
+          } else {
+            toast('已新建创作，但云端登记失败：仅本次会话有效', true);
+          }
+        } catch (e) {
+          toast('已新建创作，但云端登记失败：' + humanError(e), true);
+        }
+      } else {
+        toast('已新建创作：点顶部标题可改名');
+      }
     });
 
     const brief = $('brief');
