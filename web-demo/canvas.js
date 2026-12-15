@@ -287,6 +287,62 @@
   }
   function closeBoardModal() { const m = $('cvBoardModal'); if (m) m.classList.add('hidden'); }
 
+  // ---------------------------------------------------------------- 工程文件导出 / 导入（JSON 备份与迁移）
+  function exportProject() {
+    const payload = {
+      app: 'zhihui-canvas', version: 1, exported_at: new Date().toISOString(),
+      title: S.title, view: S.view, seq: S.seq, timeline: S.timeline || null,
+      nodes: S.nodes, edges: S.edges,
+    };
+    let text = '';
+    try { text = JSON.stringify(payload, null, 2); } catch (_) {
+      toast('导出失败：画布数据无法序列化', true); return false;
+    }
+    const blob = new Blob([text], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = ((S.title || '未命名画布').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 24) || '未命名画布') + '-工程.json';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_) {} }, 3000);
+    toast('已导出工程 JSON：' + S.nodes.length + ' 个节点 · ' + S.edges.length + ' 条连线');
+    return true;
+  }
+
+  function importProjectText(text) {
+    let d = null;
+    try { d = JSON.parse(text); } catch (_) { toast('导入失败：文件不是有效的 JSON', true); return false; }
+    if (!d || typeof d !== 'object' || !Array.isArray(d.nodes)) { toast('导入失败：不是画布工程文件（缺少 nodes）', true); return false; }
+    if (!d.nodes.length) { toast('导入失败：工程文件里没有节点', true); return false; }
+    if (d.nodes.length > 80 || (Array.isArray(d.edges) && d.edges.length > 200)) {
+      toast('导入失败：工程过大（上限 80 节点 / 200 连线）', true); return false;
+    }
+    let nodes = [];
+    try {
+      nodes = normNodes(d.nodes.filter((n) => n && typeof n === 'object' && TYPES[n.type])
+        .map((n) => JSON.parse(JSON.stringify(n))));
+    } catch (_) { nodes = []; }
+    if (!nodes.length) { toast('导入失败：没有可识别的节点类型', true); return false; }
+    const ids = new Set(nodes.map((n) => n.id));
+    const edges = (Array.isArray(d.edges) ? d.edges : [])
+      .filter((e) => e && typeof e === 'object' && ids.has(e.from) && ids.has(e.to))
+      .map((e) => ({ id: e.id || uid('e'), from: e.from, to: e.to }));
+    snapshot();
+    S.title = String(d.title || '导入的画布').trim().slice(0, 40) || '导入的画布';
+    S.nodes = nodes;
+    S.edges = edges;
+    S.seq = Math.max(Number(d.seq) || 0, S.nodes.length + S.edges.length + 1);
+    S.view = (d.view && typeof d.view.k === 'number') ? d.view : { x: 80, y: 60, k: 1 };
+    S.timeline = (d.timeline && typeof d.timeline === 'object') ? d.timeline : null;
+    S.sel = null; S.selEdge = null;
+    renderAll(); fitsSoon(); save();
+    closeBoardModal();
+    toast('已导入工程「' + S.title + '」：' + S.nodes.length + ' 个节点（可撤销）');
+    return true;
+  }
+
   function bindCloudUI() {
     const bb = $('cvBoardBtn'); if (bb) bb.addEventListener('click', openBoardModal);
     const bc = $('cvBoardClose'); if (bc) bc.addEventListener('click', closeBoardModal);
@@ -304,6 +360,20 @@
       })();
     });
     const bn = $('cvBoardNew'); if (bn) bn.addEventListener('click', newBlankCanvas);
+    const be = $('cvBoardExport'); if (be) be.addEventListener('click', exportProject);
+    const bf = $('cvBoardImportFile');
+    if (bf) bf.addEventListener('change', async () => {
+      const f = bf.files && bf.files[0];
+      if (!f) return;
+      if (f.size > 3 * 1024 * 1024) { toast('导入失败：工程文件过大（上限 3MB）', true); bf.value = ''; return; }
+      try {
+        const txt = await f.text();
+        importProjectText(txt);
+      } catch (e) {
+        toast('读取工程文件失败：' + (e.message || '未知错误'), true);
+      }
+      bf.value = '';
+    });
     const ec = $('cvExportClose');
     if (ec) ec.addEventListener('click', () => { $('cvExportModal').classList.add('hidden'); $('cvExportVideo').pause(); });
     const em = $('cvExportModal');
@@ -313,22 +383,32 @@
   }
 
   function snapshot() {
-    S.undoStack.push(JSON.stringify({ nodes: S.nodes, edges: S.edges }));
+    S.undoStack.push(JSON.stringify({
+      nodes: S.nodes, edges: S.edges, title: S.title, timeline: S.timeline || null,
+    }));
     if (S.undoStack.length > 50) S.undoStack.shift();
     S.redoStack.length = 0;
   }
   function undo() {
     if (!S.undoStack.length) return toast('没有可撤销的操作');
-    S.redoStack.push(JSON.stringify({ nodes: S.nodes, edges: S.edges }));
+    S.redoStack.push(JSON.stringify({
+      nodes: S.nodes, edges: S.edges, title: S.title, timeline: S.timeline || null,
+    }));
     const d = JSON.parse(S.undoStack.pop());
     S.nodes = d.nodes; S.edges = d.edges; S.sel = null; S.selEdge = null;
+    if (typeof d.title === 'string' && d.title) S.title = d.title;
+    if ('timeline' in d) S.timeline = d.timeline || null;
     renderAll(); save();
   }
   function redo() {
     if (!S.redoStack.length) return toast('没有可重做的操作');
-    S.undoStack.push(JSON.stringify({ nodes: S.nodes, edges: S.edges }));
+    S.undoStack.push(JSON.stringify({
+      nodes: S.nodes, edges: S.edges, title: S.title, timeline: S.timeline || null,
+    }));
     const d = JSON.parse(S.redoStack.pop());
     S.nodes = d.nodes; S.edges = d.edges; S.sel = null; S.selEdge = null;
+    if (typeof d.title === 'string' && d.title) S.title = d.title;
+    if ('timeline' in d) S.timeline = d.timeline || null;
     renderAll(); save();
   }
 
@@ -1037,12 +1117,22 @@
     });
     const tpb = $('cvTplBtn'); if (tpb) tpb.addEventListener('click', openTplModal);
     const tpc = $('cvTplClose'); if (tpc) tpc.addEventListener('click', closeTplModal);
+    const tps = $('cvTplSaveBtn'); if (tps) tps.addEventListener('click', saveMyTemplate);
+    const tpn = $('cvTplName');
+    if (tpn) tpn.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); saveMyTemplate(); }
+    });
     const tpm = $('cvTplModal');
     if (tpm) {
       tpm.addEventListener('click', (e) => {
         if (e.target.closest('[data-tplclose]')) { closeTplModal(); return; }
+        if (e.target.closest('[data-tplmretry]')) { loadMyTemplates(true); return; }
         const use = e.target.closest('[data-tpl-use]');
-        if (use) useTemplate(use.dataset.tplUse);
+        if (use) { useTemplate(use.dataset.tplUse); return; }
+        const mu = e.target.closest('[data-my-use]');
+        if (mu) { applyMyTemplate(MY_TPL.find((t) => t.id === mu.dataset.myUse)); return; }
+        const md = e.target.closest('[data-my-del]');
+        if (md) deleteMyTemplate(md.dataset.myDel);
       });
     }
     document.addEventListener('keydown', (ev) => {
@@ -1172,7 +1262,148 @@
         '<button class="cv-btn" data-tpl-use="' + esc(t.id) + '">用这个模板</button>' +
       '</article>').join('');
   }
-  function openTplModal() { renderTplModal(); $('cvTplModal').classList.remove('hidden'); }
+
+  // ---------------------------------------------------------------- 我的模板（保存当前画布，云端按账号同步）
+  const TPL_SHORT = { text: '文本', image: '图像', video: '视频', audio: '配音', out: '输出' };
+  let MY_TPL = [];
+  let myTplLoaded = false;
+
+  function renderTplMine() {
+    const wrap = $('cvTplMineWrap'), grid = $('cvTplMineGrid'), cnt = $('cvTplMineCount');
+    if (!wrap || !grid) return;
+    if (!MY_TPL.length) {
+      wrap.classList.add('hidden'); grid.innerHTML = '';
+      if (cnt) cnt.textContent = '';
+      return;
+    }
+    wrap.classList.remove('hidden');
+    if (cnt) cnt.textContent = MY_TPL.length + ' 个 · 保存在当前账号云端，换设备也能套用';
+    grid.innerHTML = MY_TPL.map((t) => {
+      const nds = Array.isArray(t.nodes) ? t.nodes : [];
+      const eds = Array.isArray(t.edges) ? t.edges : [];
+      const counts = {};
+      nds.forEach((x) => { if (x && TYPES[x.type]) counts[x.type] = (counts[x.type] || 0) + 1; });
+      const flow = Object.keys(counts).map((k) => '<span>' + esc(TPL_SHORT[k] || k) + '×' + counts[k] + '</span>').join('');
+      let when = '';
+      try { when = t.updated_at ? new Date(Number(t.updated_at) * 1000).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ''; } catch (_) {}
+      return '<article class="cv-tpl-card cv-tpl-mine" data-my-tpl="' + esc(t.id) + '">' +
+        '<div class="cv-tpl-top"><i class="cv-tpl-ic">★</i><b>' + esc(t.name) + '</b></div>' +
+        '<div class="cv-tpl-flow">' + flow + '</div>' +
+        '<p class="cv-tpl-desc">' + nds.length + ' 个节点 · ' + eds.length + ' 条连线' + (when ? ' · ' + esc(when) + ' 更新' : '') + '</p>' +
+        '<div class="cv-tpl-actions">' +
+          '<button class="cv-btn" data-my-use="' + esc(t.id) + '">用这个模板</button>' +
+          '<button class="cv-tpl-del" data-my-del="' + esc(t.id) + '" title="删除这个模板">删除</button>' +
+        '</div></article>';
+    }).join('');
+  }
+
+  async function loadMyTemplates(force) {
+    const wrap = $('cvTplMineWrap'), grid = $('cvTplMineGrid'), cnt = $('cvTplMineCount');
+    if (myTplLoaded && !force) { renderTplMine(); return; }
+    if (wrap && grid) {
+      wrap.classList.remove('hidden');
+      if (cnt) cnt.textContent = '加载中…';
+      grid.innerHTML = '<div class="cv-lib-empty">读取我的模板…</div>';
+    }
+    try {
+      const res = await cvFetch('/api/canvas/templates', { cache: 'no-store', headers: libHeaders() }, 2);
+      if (!res.ok) throw new Error('读取失败 ' + res.status);
+      const d = await res.json();
+      MY_TPL = Array.isArray(d.items) ? d.items : [];
+      myTplLoaded = true;
+    } catch (e) {
+      MY_TPL = []; myTplLoaded = false;
+      if (wrap && grid) {
+        wrap.classList.remove('hidden');
+        if (cnt) cnt.textContent = '';
+        grid.innerHTML = '<div class="cv-lib-empty">我的模板加载失败：' + esc(e.message || '未知错误') +
+          '<br><button class="cv-btn" data-tplmretry="1" style="margin-top:8px">重新加载</button></div>';
+      }
+      return;
+    }
+    renderTplMine();
+  }
+
+  function editableCanvasData() {
+    const ids = new Set();
+    const nodes = S.nodes.map((n) => {
+      ids.add(n.id);
+      return { id: n.id, type: n.type, x: Math.round(n.x), y: Math.round(n.y),
+               data: JSON.parse(JSON.stringify(n.data || {})) };
+    });
+    const edges = S.edges.filter((e) => ids.has(e.from) && ids.has(e.to))
+      .map((e) => ({ id: e.id, from: e.from, to: e.to }));
+    return { nodes, edges };
+  }
+
+  async function saveMyTemplate() {
+    const inp = $('cvTplName'); if (!inp) return;
+    const name = (inp.value || '').trim();
+    if (!name) { toast('先给模板起个名字，再保存', true); inp.focus(); return; }
+    if (!S.nodes.length) { toast('画布还是空的：先搭好节点再存模板', true); return; }
+    const btn = $('cvTplSaveBtn'); if (btn) btn.disabled = true;
+    try {
+      const d = editableCanvasData();
+      const r = await api('/api/canvas/templates/save', { name, nodes: d.nodes, edges: d.edges });
+      if (!r || !r.item) throw new Error('保存失败');
+      MY_TPL = [r.item].concat(MY_TPL.filter((t) => t.id !== r.item.id));
+      myTplLoaded = true;
+      inp.value = '';
+      renderTplMine();
+      const wrap = $('cvTplMineWrap');
+      if (wrap && !wrap.classList.contains('hidden')) {
+        setTimeout(() => { try { wrap.scrollIntoView({ block: 'nearest' }); } catch (_) {} }, 20);
+      }
+      toast('已保存模板「' + r.item.name + '」：可在「我的模板」里随时套用');
+    } catch (e) {
+      toast('保存模板失败：' + (e.message || '未知错误'), true);
+    } finally { if (btn) btn.disabled = false; }
+  }
+
+  function applyMyTemplate(tpl) {
+    if (!tpl) return;
+    if (S.running) { toast('工作流正在运行，等跑完再换模板'); return; }
+    if (!Array.isArray(tpl.nodes) || !tpl.nodes.length) { toast('这个模板是空的', true); return; }
+    const had = S.nodes.length;
+    snapshot();
+    world.innerHTML = '';
+    S.nodes = []; S.edges = []; S.sel = null; S.selEdge = null;
+    drawEdges();
+    const idMap = {};
+    tpl.nodes.forEach((nd) => {
+      if (!nd || !TYPES[nd.type]) return;
+      const data = JSON.parse(JSON.stringify(nd.data || {}));
+      const n = addNode(nd.type, Number(nd.x) || 120, Number(nd.y) || 120, data, true);
+      idMap[nd.id] = n.id;
+    });
+    (tpl.edges || []).forEach((e) => {
+      const from = idMap[e.from], to = idMap[e.to];
+      if (from && to) S.edges.push({ id: uid('e'), from, to });
+    });
+    drawEdges(); syncHint(); fitsSoon(); save();
+    closeTplModal();
+    toast('已套用「' + tpl.name + '」模板' + (had ? '（原画布可撤销）' : ''));
+  }
+
+  async function deleteMyTemplate(id) {
+    const tpl = MY_TPL.find((t) => t.id === id);
+    if (!tpl) return;
+    try {
+      await api('/api/canvas/templates/delete', { id });
+      MY_TPL = MY_TPL.filter((t) => t.id !== id);
+      renderTplMine();
+      toast('已删除模板「' + tpl.name + '」');
+    } catch (e) {
+      toast('删除模板失败：' + (e.message || '未知错误'), true);
+    }
+  }
+
+  function openTplModal() {
+    renderTplModal();
+    const inp = $('cvTplName'); if (inp) inp.value = '';
+    $('cvTplModal').classList.remove('hidden');
+    loadMyTemplates(true);
+  }
   function closeTplModal() { const m = $('cvTplModal'); if (m) m.classList.add('hidden'); }
   function useTemplate(id) {
     const tpl = CV_TPL.find((t) => t.id === id);

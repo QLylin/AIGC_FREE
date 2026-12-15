@@ -416,3 +416,30 @@ a { color: var(--accent); text-decoration: none; }
   .cv-tpl-sheet { width: 100%; height: 100%; border-radius: 0; }
   .cv-tpl-grid { grid-template-columns: 1fr; padding: 12px; }
 }
+
+/* ---------------------------------------------------------------- 我的模板 / 工程导入导出 */
+.cv-tpl-sheet { display: block; overflow-y: auto; height: min(700px, 90vh); }
+.cv-tpl-sheet .cv-lib-head { position: sticky; top: 0; z-index: 2; background: var(--panel); }
+.cv-tpl-sheet > .cv-tpl-grid { overflow: visible; }
+.cv-tpl-save { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 18px 0; }
+.cv-tpl-save input { flex: 0 1 300px; min-width: 180px; height: 34px; border: 1px solid var(--line); border-radius: 9px;
+  padding: 0 10px; font-size: 12.5px; background: #fff; outline: none; color: var(--text); }
+.cv-tpl-save input:focus { border-color: #c3c6ef; }
+.cv-tpl-savehint { font-size: 11px; color: var(--muted); }
+.cv-tpl-mine { border-top: 1px dashed var(--line); margin: 10px 18px 0; padding: 14px 0 4px; }
+.cv-tpl-mine-head { display: flex; align-items: baseline; gap: 8px; }
+.cv-tpl-mine-head b { font-size: 13.5px; }
+.cv-tpl-mine-head span { font-size: 11px; color: var(--muted); }
+.cv-tpl-mine .cv-tpl-grid { padding: 12px 0 14px; }
+.cv-tpl-mine .cv-tpl-ic { background: linear-gradient(135deg, #f0b45a, #e0724a); }
+.cv-tpl-actions { display: flex; align-items: center; gap: 8px; }
+.cv-tpl-del { border: 1px solid var(--line); background: #fff; color: var(--muted); border-radius: 9px;
+  padding: 0 10px; height: 30px; font-size: 11.5px; cursor: pointer; }
+.cv-tpl-del:hover { color: var(--danger); border-color: #f2c6c6; background: #fdf0f0; }
+@media (max-width: 900px) {
+  .cv-tpl-save { padding: 10px 12px 0; }
+  .cv-tpl-save input { flex: 1 1 100%; }
+  .cv-tpl-mine { margin: 10px 12px 0; }
+  .cv-tpl-sheet > .cv-tpl-grid { padding: 12px; }
+  .cv-tpl-mine .cv-tpl-grid { padding: 12px 0 10px; }
+}

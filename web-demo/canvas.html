@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>画布工作流 · 智绘工坊</title>
-<link rel="stylesheet" href="./canvas.css?v=20261221b" />
+<link rel="stylesheet" href="./canvas.css?v=20261221c" />
 </head>
 <body>
 <header class="cv-top">
@@ -41,7 +41,7 @@
   <div class="dock-head">模板</div>
   <button class="dock-item tpl" data-tpl="t2v"><i class="di di-tpl">▶</i><span>文生视频<small>文本→图像→视频</small></span></button>
   <button class="dock-item tpl" data-tpl="i2v"><i class="di di-tpl">▣</i><span>首尾帧视频<small>首帧 + 尾帧 → 视频</small></span></button>
-  <button class="dock-item tpl" id="cvTplBtn" title="模板库：5 个场景模板，一键铺好节点和连线"><i class="di di-tpl">✦</i><span>模板库<small>5 个场景模板</small></span></button>
+  <button class="dock-item tpl" id="cvTplBtn" title="模板库：5 个场景模板 + 我的模板，一键铺好节点和连线"><i class="di di-tpl">✦</i><span>模板库<small>场景模板 + 我的模板</small></span></button>
   <div class="dock-head">资产</div>
   <button class="dock-item" id="cvLibBtn" title="资产库：生成过的图都在这里，可一键加入画布当首帧"><i class="di di-lib">库</i><span>资产库<small>用已存的图</small></span></button>
   <div class="dock-foot">
@@ -89,6 +89,8 @@
       <div class="cv-lib-title"><b>我的画布</b><span>已保存到云端，换设备打开同一账号即可继续</span></div>
       <div class="cv-lib-tools">
         <button class="cv-btn" id="cvBoardNew" title="新建一张空白画布">＋ 新建空白画布</button>
+        <button class="cv-btn" id="cvBoardExport" title="把当前画布（节点/连线/参数/时间线）导出为 JSON 工程文件">导出工程</button>
+        <label class="cv-btn" title="从工程 JSON 恢复画布（替换当前画布，可撤销）">导入工程<input type="file" id="cvBoardImportFile" accept=".json,application/json" hidden /></label>
         <button class="cv-btn" id="cvBoardClose" title="关闭">关闭</button>
       </div>
     </header>
@@ -164,10 +166,19 @@
   <div class="cv-lib-mask" data-tplclose="1"></div>
   <div class="cv-lib-sheet cv-tpl-sheet">
     <header class="cv-lib-head">
-      <div class="cv-lib-title"><b>模板库</b><span>选一个场景模板，节点与连线一次铺好；套用后可撤销</span></div>
+      <div class="cv-lib-title"><b>模板库</b><span>场景模板一键铺好节点与连线；也能把当前画布存成自己的模板</span></div>
       <div class="cv-lib-tools"><button class="cv-btn" id="cvTplClose" title="关闭">关闭</button></div>
     </header>
+    <div class="cv-tpl-save">
+      <input id="cvTplName" type="text" maxlength="24" placeholder="给当前画布起个模板名，例如：雨夜悬疑三镜" autocomplete="off" />
+      <button class="cv-btn cv-btn-main" id="cvTplSaveBtn" title="保存节点结构、参数与连线；产物不保存，套用后重新生成">保存当前画布为模板</button>
+      <span class="cv-tpl-savehint">只存节点 / 参数 / 连线，不存生成产物；保存在当前账号云端</span>
+    </div>
     <div class="cv-tpl-grid" id="cvTplGrid"></div>
+    <div class="cv-tpl-mine hidden" id="cvTplMineWrap">
+      <div class="cv-tpl-mine-head"><b>我的模板</b><span id="cvTplMineCount"></span></div>
+      <div class="cv-tpl-grid" id="cvTplMineGrid"></div>
+    </div>
   </div>
 </div>
 
@@ -175,6 +186,6 @@
 
 <div class="cv-toast" id="cvToast"></div>
 
-<script src="./canvas.js?v=20261221b"></script>
+<script src="./canvas.js?v=20261221c"></script>
 </body>
 </html>

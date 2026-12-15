@@ -1869,6 +1869,143 @@ async def canvas_list(request: Request):
     return {"items": items[:60], "total": len(items)}
 
 
+# ---------------------------------------------------------------- 我的模板（按账号存云端，复用画布结构）
+
+CANVAS_NODE_TYPES = {"text", "image", "video", "audio", "out"}
+CANVAS_TPL_MAX = 30
+
+
+class CanvasTemplateIn(BaseModel):
+    id: str = ""
+    name: str = ""
+    nodes: list = Field(default_factory=list)
+    edges: list = Field(default_factory=list)
+
+
+class CanvasTemplateDelIn(BaseModel):
+    id: str = ""
+
+
+def _tpl_path(owner: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9_-]", "", owner or "local")[:64] or "local"
+    return WORK_ROOT / "_canvas_templates" / (safe + ".json")
+
+
+def _tpl_read(owner: str) -> list[dict]:
+    p = _tpl_path(owner)
+    if not p.is_file():
+        return []
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    return [t for t in d if isinstance(t, dict)] if isinstance(d, list) else []
+
+
+def _tpl_write(owner: str, items: list[dict]) -> None:
+    p = _tpl_path(owner)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(p)
+
+
+def _tpl_num(v: object) -> float:
+    try:
+        n = float(v)  # type: ignore[arg-type]
+    except Exception:
+        return 0.0
+    if n != n or n in (float("inf"), float("-inf")):
+        return 0.0
+    return round(max(-10000.0, min(10000.0, n)), 1)
+
+
+def _tpl_clean(nodes: list, edges: list) -> tuple[list[dict], list[dict]]:
+    """只保留节点结构、位置与参数；产物（out/vers/status）不进模板，套用后重新生成。"""
+    out_nodes: list[dict] = []
+    ids: set[str] = set()
+    for n in nodes or []:
+        if not isinstance(n, dict):
+            continue
+        ty = n.get("type")
+        nid = str(n.get("id") or "")
+        if ty not in CANVAS_NODE_TYPES or not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", nid) or nid in ids:
+            continue
+        raw = n.get("data") if isinstance(n.get("data"), dict) else {}
+        try:
+            data = json.loads(json.dumps(raw, ensure_ascii=False))
+        except Exception:
+            data = {}
+        out_nodes.append({"id": nid, "type": ty,
+                          "x": _tpl_num(n.get("x")), "y": _tpl_num(n.get("y")),
+                          "data": data if isinstance(data, dict) else {}})
+        ids.add(nid)
+    out_edges: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for e in edges or []:
+        if not isinstance(e, dict):
+            continue
+        a, b = str(e.get("from") or ""), str(e.get("to") or "")
+        if a not in ids or b not in ids or a == b or (a, b) in seen:
+            continue
+        seen.add((a, b))
+        eid = str(e.get("id") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", eid):
+            eid = "e-" + uuid.uuid4().hex[:8]
+        out_edges.append({"id": eid, "from": a, "to": b})
+    return out_nodes, out_edges
+
+
+@app.get("/api/canvas/templates")
+async def canvas_templates(request: Request):
+    """当前账号保存的「我的模板」列表（按最近更新排序）。"""
+    items = _tpl_read(_owner_id(request))
+    items.sort(key=lambda t: t.get("updated_at") or 0, reverse=True)
+    return {"items": items[:50], "total": len(items)}
+
+
+@app.post("/api/canvas/templates/save")
+async def canvas_template_save(req: CanvasTemplateIn, request: Request):
+    """把当前画布存成模板（同名不合并；带 id 则更新已有模板）。"""
+    owner = _owner_id(request)
+    name = re.sub(r"\s+", " ", (req.name or "").strip())[:24].strip()
+    if not name:
+        raise HTTPException(400, "模板名称不能为空")
+    nodes, edges = _tpl_clean(req.nodes, req.edges)
+    if not nodes:
+        raise HTTPException(400, "画布还没有可保存的节点")
+    if len(nodes) > 60 or len(edges) > 150:
+        raise HTTPException(400, "模板过大（上限 60 个节点 / 150 条连线）")
+    items = _tpl_read(owner)
+    now = time.time()
+    rid = re.sub(r"[^A-Za-z0-9_-]", "", req.id or "")[:40]
+    tpl = next((t for t in items if t.get("id") == rid), None) if rid else None
+    if tpl:
+        tpl.update({"name": name, "nodes": nodes, "edges": edges, "updated_at": now})
+    else:
+        if len(items) >= CANVAS_TPL_MAX:
+            raise HTTPException(400, f"模板太多了（上限 {CANVAS_TPL_MAX} 个），请先删除不用的模板")
+        tpl = {"id": "tpl-" + uuid.uuid4().hex[:10], "name": name, "nodes": nodes, "edges": edges,
+               "created_at": now, "updated_at": now}
+        items.append(tpl)
+    if len(json.dumps(tpl, ensure_ascii=False).encode("utf-8")) > 512 * 1024:
+        raise HTTPException(400, "模板数据过大（上限 512KB）")
+    _tpl_write(owner, items)
+    return {"ok": True, "item": tpl, "total": len(items)}
+
+
+@app.post("/api/canvas/templates/delete")
+async def canvas_template_delete(req: CanvasTemplateDelIn, request: Request):
+    owner = _owner_id(request)
+    rid = (req.id or "").strip()
+    items = _tpl_read(owner)
+    left = [t for t in items if t.get("id") != rid]
+    if not rid or len(left) == len(items):
+        raise HTTPException(404, "模板不存在或已删除")
+    _tpl_write(owner, left)
+    return {"ok": True, "total": len(left)}
+
+
 class CanvasSubIn(BaseModel):
     start: float = 0.0
     end: float = 0.0
