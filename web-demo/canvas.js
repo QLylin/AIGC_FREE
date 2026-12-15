@@ -27,6 +27,7 @@
     view: { x: 80, y: 60, k: 1 },
     sel: null, selEdge: null,
     running: false,
+    runFail: [],
     undoStack: [], redoStack: [],
     cfg: null,
     seq: 1,
@@ -243,7 +244,7 @@
       const d = await api('/api/canvas/new', {});
       S.canvasId = d.canvas_id; S.nodes = []; S.edges = []; S.title = '未命名画布';
       S.undoStack = []; S.redoStack = []; S.sel = null; S.selEdge = null; S.seq = 1;
-      S.timeline = null;
+      S.timeline = null; S.runFail = []; updateRetryBtn();
       S.view = { x: 80, y: 60, k: 1 };
       writeLocal(); renderAll(); syncHint(); syncCanvasUrl();
       await pushCloud();
@@ -343,6 +344,237 @@
     return true;
   }
 
+  // ---------------------------------------------------------------- 画布预览图（PNG 导出）
+  function pngRound(ctx, x, y, w, h, r) {
+    const rr = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+  }
+  function pngWrap(ctx, text, maxW, maxLines) {
+    const s = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!s) return [];
+    const lines = [];
+    let cur = '';
+    let used = 0;
+    for (const ch of s) {
+      if (ctx.measureText(cur + ch).width > maxW && cur) {
+        lines.push(cur);
+        used += cur.length;
+        cur = ch;
+        if (lines.length >= maxLines) break;
+      } else { cur += ch; }
+    }
+    if (cur && lines.length < maxLines) { lines.push(cur); used += cur.length; }
+    if (lines.length >= maxLines && used < s.length) {
+      let last = lines[maxLines - 1] || '';
+      while (last && ctx.measureText(last + '…').width > maxW) last = last.slice(0, -1);
+      lines[maxLines - 1] = last + '…';
+    }
+    return lines;
+  }
+  function pngLoadImage(url, ms) {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (v) => { if (done) return; done = true; resolve(v); };
+      const timer = setTimeout(() => finish(null), ms || 2200);
+      const img = new Image();
+      img.onload = () => { clearTimeout(timer); finish(img); };
+      img.onerror = () => { clearTimeout(timer); finish(null); };
+      img.src = url;
+    });
+  }
+  function pngPreviewText(n) {
+    const d = n.data || {};
+    if (n.type === 'text') return d.text || '（还没写文案）';
+    if (n.type === 'audio') return d.text || '旁白配音 · TTS 合成';
+    if (n.type === 'image') return d.prompt || (d.ref ? '带参考图生图' : '文生图 / 首帧画面');
+    if (n.type === 'video') {
+      const meta = [d.duration ? d.duration + 's' : '', d.resolution || ''].filter(Boolean).join(' · ');
+      return (d.prompt || '图生视频') + (meta ? '（' + meta + '）' : '');
+    }
+    if (n.type === 'out') {
+      if (n.out) return n.note || '已连接上游产物';
+      return '把视频 / 图片 / 配音连过来，这里显示预览';
+    }
+    return '';
+  }
+  async function renderCanvasPng() {
+    const items = [];
+    S.nodes.forEach((n) => {
+      const el = document.querySelector('[data-node="' + n.id + '"]');
+      const w = (el && el.offsetWidth) || 264;
+      const h = (el && el.offsetHeight) || 170;
+      items.push({ n, x: n.x, y: n.y, w, h, img: null });
+    });
+    const imageJobs = items.map(async (it) => {
+      const n = it.n;
+      if (n.type !== 'image' || !n.out || n.out.kind !== 'image' || !n.out.url) return;
+      try {
+        const u = new URL(n.out.url, location.href);
+        if (u.origin !== location.origin) return;
+        const img = await pngLoadImage(u.href, 2200);
+        if (img && img.naturalWidth) it.img = img;
+      } catch (_) { /* 跨域或加载失败就不画缩略图 */ }
+    });
+    await Promise.all(imageJobs).catch(() => {});
+
+    const PAD = 48, TOP = 74;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    items.forEach((it) => {
+      minX = Math.min(minX, it.x); minY = Math.min(minY, it.y);
+      maxX = Math.max(maxX, it.x + it.w); maxY = Math.max(maxY, it.y + it.h);
+    });
+    const contentW = Math.max(1, maxX - minX), contentH = Math.max(1, maxY - minY);
+    const W = Math.max(760, contentW + PAD * 2);
+    const H = contentH + TOP + PAD;
+    let scale = 2;
+    if (W * scale > 4096) scale = 4096 / W;
+    if (H * scale > 4096) scale = Math.min(scale, 4096 / H);
+    scale = Math.max(0.5, Math.min(2, scale));
+    const cw = Math.max(1, Math.round(W * scale)), ch = Math.max(1, Math.round(H * scale));
+    const cvs = document.createElement('canvas');
+    cvs.width = cw; cvs.height = ch;
+    const ctx = cvs.getContext('2d');
+    if (!ctx) throw new Error('浏览器不支持画布渲染');
+    const FONT = '"PingFang SC", "Microsoft YaHei", "Segoe UI", -apple-system, sans-serif';
+    ctx.scale(scale, scale);
+
+    // 背景与标题栏
+    ctx.fillStyle = '#f2f3f8';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#1b1e26';
+    ctx.font = '700 22px ' + FONT;
+    const title = String(S.title || '未命名画布').slice(0, 40);
+    ctx.fillText(title, PAD, 38, W - PAD * 2 - 240);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#767c8c';
+    ctx.font = '400 12.5px ' + FONT;
+    ctx.fillText(S.nodes.length + ' 个节点 · ' + S.edges.length + ' 条连线 · 智绘工坊画布工作流', W - PAD, 40);
+
+    const ox = (W - contentW) / 2, oy = TOP;
+    const px = (x) => x - minX + ox;
+    const py = (y) => y - minY + oy;
+    const byId = {};
+    items.forEach((it) => { byId[it.n.id] = it; });
+
+    // 连线（贝塞尔 + 箭头）
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#b8bdd8';
+    ctx.fillStyle = '#b8bdd8';
+    S.edges.forEach((e) => {
+      const a = byId[e.from], b = byId[e.to];
+      if (!a || !b) return;
+      const sx = px(a.x) + a.w, sy = py(a.y) + 25;
+      const tx = px(b.x) - 2, ty = py(b.y) + 25;
+      const dx = Math.max(36, Math.abs(tx - sx) * 0.5);
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.bezierCurveTo(sx + dx, sy, tx - dx, ty, tx, ty);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(tx - 9, ty - 5.2);
+      ctx.lineTo(tx, ty);
+      ctx.lineTo(tx - 9, ty + 5.2);
+      ctx.closePath();
+      ctx.fill();
+    });
+
+    // 节点卡片
+    items.forEach((it) => {
+      const n = it.n, x = px(it.x), y = py(it.y), w = it.w, h = it.h;
+      const meta = TYPES[n.type] || { title: n.type, badge: '?', color: '#6b7280' };
+      ctx.save();
+      ctx.shadowColor = 'rgba(20,24,40,.12)';
+      ctx.shadowBlur = 16;
+      ctx.shadowOffsetY = 6;
+      pngRound(ctx, x, y, w, h, 14);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.restore();
+      pngRound(ctx, x, y, w, h, 14);
+      ctx.strokeStyle = n.status === 'err' ? '#f0c9c9' : '#e3e6f0';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      // 头部：类型徽标 + 标题
+      pngRound(ctx, x + 10, y + 9, 22, 22, 7);
+      ctx.fillStyle = meta.color;
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '700 11px ' + FONT;
+      ctx.textAlign = 'center';
+      ctx.fillText(meta.badge, x + 21, y + 20.5);
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#1b1e26';
+      ctx.font = '650 12.5px ' + FONT;
+      ctx.fillText(meta.title, x + 40, y + 20.5, w - 50);
+      ctx.strokeStyle = '#eef0f6';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(x + 10, y + 40.5);
+      ctx.lineTo(x + w - 10, y + 40.5);
+      ctx.stroke();
+
+      const bodyY = y + 48;
+      const bodyH = h - 56;
+      if (it.img && bodyH >= 52) {
+        const th = Math.min(124, bodyH - 26);
+        const tw = w - 20;
+        ctx.save();
+        pngRound(ctx, x + 10, bodyY, tw, th, 9);
+        ctx.clip();
+        const ir = it.img.naturalWidth / it.img.naturalHeight;
+        const tr = tw / th;
+        let sw = it.img.naturalWidth, sh = it.img.naturalHeight, sx0 = 0, sy0 = 0;
+        if (ir > tr) { sw = sh * tr; sx0 = (it.img.naturalWidth - sw) / 2; }
+        else { sh = sw / tr; sy0 = (it.img.naturalHeight - sh) / 2; }
+        ctx.drawImage(it.img, sx0, sy0, sw, sh, x + 10, bodyY, tw, th);
+        ctx.restore();
+        ctx.fillStyle = '#767c8c';
+        ctx.font = '400 11px ' + FONT;
+        ctx.fillText(n.note || '画面已生成', x + 10, bodyY + th + 13, w - 20);
+      } else {
+        const maxLines = Math.max(1, Math.min(4, Math.floor((bodyH - 4) / 17)));
+        ctx.fillStyle = n.type === 'text' ? '#3c4150' : '#5b6070';
+        ctx.font = '400 11.5px ' + FONT;
+        const lines = pngWrap(ctx, pngPreviewText(n), w - 22, maxLines);
+        lines.forEach((ln, i) => ctx.fillText(ln, x + 11, bodyY + 9 + i * 17));
+      }
+    });
+
+    let dataUrl = '';
+    try { dataUrl = cvs.toDataURL('image/png'); } catch (_) { dataUrl = ''; }
+    return { dataUrl, width: cw, height: ch };
+  }
+
+  async function openCanvasPng() {
+    if (!S.nodes.length) { toast('画布还没有节点，先搭好再导出预览图'); return; }
+    const btn = $('cvBoardPng'); if (btn) btn.disabled = true;
+    try {
+      const out = await renderCanvasPng();
+      if (!out || !out.dataUrl) throw new Error('生成图片失败');
+      const img = $('cvPngImg'); if (img) img.src = out.dataUrl;
+      const safeName = ((S.title || '未命名画布').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 24) || '画布') + '-画布预览.png';
+      const dl = $('cvPngDl');
+      if (dl) { dl.href = out.dataUrl; dl.setAttribute('download', safeName); }
+      const meta = $('cvPngMeta');
+      if (meta) meta.textContent = out.width + '×' + out.height + ' PNG · ' + S.nodes.length + ' 个节点 · ' + S.edges.length + ' 条连线';
+      closeBoardModal();
+      const m = $('cvPngModal'); if (m) m.classList.remove('hidden');
+      toast('已生成画布预览图，可下载 PNG 分享');
+    } catch (e) {
+      toast('导出预览图失败：' + (e.message || '未知错误'), true);
+    } finally { if (btn) btn.disabled = false; }
+  }
+  function closePngModal() { const m = $('cvPngModal'); if (m) m.classList.add('hidden'); }
+
   function bindCloudUI() {
     const bb = $('cvBoardBtn'); if (bb) bb.addEventListener('click', openBoardModal);
     const bc = $('cvBoardClose'); if (bc) bc.addEventListener('click', closeBoardModal);
@@ -361,6 +593,10 @@
     });
     const bn = $('cvBoardNew'); if (bn) bn.addEventListener('click', newBlankCanvas);
     const be = $('cvBoardExport'); if (be) be.addEventListener('click', exportProject);
+    const bp = $('cvBoardPng'); if (bp) bp.addEventListener('click', openCanvasPng);
+    const pc = $('cvPngClose'); if (pc) pc.addEventListener('click', closePngModal);
+    const pm = $('cvPngModal');
+    if (pm) pm.addEventListener('click', (e) => { if (e.target.closest('[data-pngclose]')) closePngModal(); });
     const bf = $('cvBoardImportFile');
     if (bf) bf.addEventListener('change', async () => {
       const f = bf.files && bf.files[0];
@@ -398,7 +634,7 @@
     S.nodes = d.nodes; S.edges = d.edges; S.sel = null; S.selEdge = null;
     if (typeof d.title === 'string' && d.title) S.title = d.title;
     if ('timeline' in d) S.timeline = d.timeline || null;
-    renderAll(); save();
+    S.runFail = []; renderAll(); save();
   }
   function redo() {
     if (!S.redoStack.length) return toast('没有可重做的操作');
@@ -409,7 +645,7 @@
     S.nodes = d.nodes; S.edges = d.edges; S.sel = null; S.selEdge = null;
     if (typeof d.title === 'string' && d.title) S.title = d.title;
     if ('timeline' in d) S.timeline = d.timeline || null;
-    renderAll(); save();
+    S.runFail = []; renderAll(); save();
   }
 
   // ---------------------------------------------------------------- 视图
@@ -1006,6 +1242,8 @@
         }
       }
       await execNode(n);
+      S.runFail = (S.runFail || []).filter((id) => id !== n.id);
+      updateRetryBtn();
       toast('「' + TYPES[n.type].title + '」完成');
     } catch (e) {
       n.status = 'err'; paintNode(n);
@@ -1022,31 +1260,67 @@
     b.innerHTML = on ? '<span>■</span> 运行中…' : '<span>▶</span> 运行工作流';
   }
 
+  function markRunFail(n, e) {
+    if (!S.runFail.includes(n.id)) S.runFail.push(n.id);
+    n.status = 'err';
+    n.note = (e && e.message) || '失败';
+    paintNode(n);
+  }
+  function updateRetryBtn() {
+    const b = $('cvRetry'); if (!b) return;
+    const alive = new Set(S.nodes.map((n) => n.id));
+    S.runFail = (S.runFail || []).filter((id) => alive.has(id));
+    const n = S.runFail.length;
+    b.classList.toggle('hidden', !n);
+    b.textContent = n ? '重试失败 (' + n + ')' : '重试失败';
+  }
+
   async function runAll() {
     if (S.running) return;
     if (!S.nodes.length) return toast('先加几个节点吧');
     S.running = true; setRunState(true);
+    S.runFail = []; updateRetryBtn();
     const list = order();
-    let failed = 0;
     try {
       await ensureCanvas();
       for (const n of list) {
-        if (n.type === 'text') { await execNode(n); continue; }
-        if (n.type === 'out') {
-          try { await execNode(n); } catch (_) { failed += 1; }
-          continue;
-        }
         try {
           await execNode(n);
         } catch (e) {
-          failed += 1;
-          n.status = 'err'; n.note = e.message || '失败';
-          paintNode(n);
-          toast('「' + TYPES[n.type].title + '」失败：' + (e.message || ''), true);
+          markRunFail(n, e);
+          toast('「' + TYPES[n.type].title + '」失败：' + ((e && e.message) || ''), true);
         }
       }
-      if (!failed) toast('工作流跑完了');
+      if (!S.runFail.length) toast('工作流跑完了');
+      else toast('有 ' + S.runFail.length + ' 个节点失败，点顶部「重试失败」只重跑这些节点', true);
     } finally {
+      updateRetryBtn();
+      S.running = false; setRunState(false);
+      drawEdges(); save(true);
+    }
+  }
+
+  // 只重跑上次失败的节点（不动已成功的节点）
+  async function retryFailed() {
+    if (S.running) return toast('正在运行中，请稍候');
+    const ids = S.runFail.slice();
+    if (!ids.length) return;
+    S.running = true; setRunState(true);
+    const nodes = order().filter((n) => ids.includes(n.id));
+    S.runFail = [];
+    try {
+      await ensureCanvas();
+      for (const n of nodes) {
+        try {
+          await execNode(n);
+        } catch (e) {
+          markRunFail(n, e);
+          toast('「' + TYPES[n.type].title + '」仍失败：' + ((e && e.message) || ''), true);
+        }
+      }
+      toast(S.runFail.length ? '还有 ' + S.runFail.length + ' 个节点失败' : '失败的节点已全部重试成功');
+    } finally {
+      updateRetryBtn();
       S.running = false; setRunState(false);
       drawEdges(); save(true);
     }
@@ -1093,10 +1367,12 @@
     $('cvUndo').addEventListener('click', undo);
     $('cvRedo').addEventListener('click', redo);
     $('cvRun').addEventListener('click', runAll);
+    const rt = $('cvRetry'); if (rt) rt.addEventListener('click', retryFailed);
     $('cvClear').addEventListener('click', () => {
       if (!S.nodes.length) return;
       snapshot();
       S.nodes = []; S.edges = []; S.sel = null; S.selEdge = null;
+      S.runFail = []; updateRetryBtn();
       world.innerHTML = ''; drawEdges(); syncHint(); save();
       toast('画布已清空（可撤销）');
     });
@@ -1131,8 +1407,25 @@
         if (use) { useTemplate(use.dataset.tplUse); return; }
         const mu = e.target.closest('[data-my-use]');
         if (mu) { applyMyTemplate(MY_TPL.find((t) => t.id === mu.dataset.myUse)); return; }
+        const mo = e.target.closest('[data-my-over]');
+        if (mo) { overwriteMyTemplate(mo.dataset.myOver); return; }
+        const mr = e.target.closest('[data-my-rename]');
+        if (mr) { startRenameTpl(mr.dataset.myRename); return; }
+        const ms = e.target.closest('[data-my-rnsave]');
+        if (ms) { commitRenameTpl(ms.dataset.myRnsave); return; }
+        if (e.target.closest('[data-my-rncancel]')) { cancelRenameTpl(); return; }
         const md = e.target.closest('[data-my-del]');
         if (md) deleteMyTemplate(md.dataset.myDel);
+      });
+      tpm.addEventListener('keydown', (e) => {
+        if (!e.target.closest || !e.target.closest('[data-my-rninput]')) return;
+        if (e.key === 'Enter') {
+          e.preventDefault(); e.stopPropagation();
+          commitRenameTpl(e.target.dataset.myRninput);
+        } else if (e.key === 'Escape') {
+          e.preventDefault(); e.stopPropagation();
+          cancelRenameTpl();
+        }
       });
     }
     document.addEventListener('keydown', (ev) => {
@@ -1244,6 +1537,7 @@
       const out = mk('out', 1050, 370, {});
       vids.forEach((v) => link(v, out));
     }
+    S.runFail = []; updateRetryBtn();
     drawEdges(); syncHint(); fitsSoon(); save();
   }
 
@@ -1267,11 +1561,13 @@
   const TPL_SHORT = { text: '文本', image: '图像', video: '视频', audio: '配音', out: '输出' };
   let MY_TPL = [];
   let myTplLoaded = false;
+  let editingTplId = null;
 
   function renderTplMine() {
     const wrap = $('cvTplMineWrap'), grid = $('cvTplMineGrid'), cnt = $('cvTplMineCount');
     if (!wrap || !grid) return;
     if (!MY_TPL.length) {
+      editingTplId = null;
       wrap.classList.add('hidden'); grid.innerHTML = '';
       if (cnt) cnt.textContent = '';
       return;
@@ -1286,15 +1582,74 @@
       const flow = Object.keys(counts).map((k) => '<span>' + esc(TPL_SHORT[k] || k) + '×' + counts[k] + '</span>').join('');
       let when = '';
       try { when = t.updated_at ? new Date(Number(t.updated_at) * 1000).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ''; } catch (_) {}
-      return '<article class="cv-tpl-card cv-tpl-mine" data-my-tpl="' + esc(t.id) + '">' +
-        '<div class="cv-tpl-top"><i class="cv-tpl-ic">★</i><b>' + esc(t.name) + '</b></div>' +
+      const editing = editingTplId === t.id;
+      const titleHtml = editing
+        ? '<input class="cv-tpl-rename" data-my-rninput="' + esc(t.id) + '" maxlength="24" value="' + esc(t.name) + '" placeholder="模板名称" autocomplete="off" />'
+        : '<b>' + esc(t.name) + '</b>';
+      const actions = editing
+        ? '<button class="cv-btn cv-btn-main" data-my-rnsave="' + esc(t.id) + '">保存名字</button>' +
+          '<button class="cv-tpl-del" data-my-rncancel="1" title="取消改名">取消</button>'
+        : '<button class="cv-btn" data-my-use="' + esc(t.id) + '">用这个模板</button>' +
+          '<button class="cv-tpl-mini" data-my-over="' + esc(t.id) + '" title="用当前画布内容覆盖这个模板（名称不变）">覆盖更新</button>' +
+          '<button class="cv-tpl-mini" data-my-rename="' + esc(t.id) + '" title="给这个模板改名">改名</button>' +
+          '<button class="cv-tpl-del" data-my-del="' + esc(t.id) + '" title="删除这个模板">删除</button>';
+      return '<article class="cv-tpl-card cv-tpl-mine' + (editing ? ' editing' : '') + '" data-my-tpl="' + esc(t.id) + '">' +
+        '<div class="cv-tpl-top"><i class="cv-tpl-ic">★</i>' + titleHtml + '</div>' +
         '<div class="cv-tpl-flow">' + flow + '</div>' +
         '<p class="cv-tpl-desc">' + nds.length + ' 个节点 · ' + eds.length + ' 条连线' + (when ? ' · ' + esc(when) + ' 更新' : '') + '</p>' +
-        '<div class="cv-tpl-actions">' +
-          '<button class="cv-btn" data-my-use="' + esc(t.id) + '">用这个模板</button>' +
-          '<button class="cv-tpl-del" data-my-del="' + esc(t.id) + '" title="删除这个模板">删除</button>' +
-        '</div></article>';
+        '<div class="cv-tpl-actions">' + actions + '</div></article>';
     }).join('');
+  }
+
+  function startRenameTpl(id) {
+    editingTplId = id;
+    renderTplMine();
+    const inp = document.querySelector('[data-my-rninput]');
+    if (inp) { inp.focus(); try { inp.select(); } catch (_) {} }
+  }
+  function scrollMineIntoView(id) {
+    setTimeout(() => {
+      const card = document.querySelector('#cvTplMineGrid [data-my-tpl="' + id + '"]');
+      if (card) { try { card.scrollIntoView({ block: 'nearest' }); } catch (_) {} }
+    }, 20);
+  }
+  function cancelRenameTpl() { editingTplId = null; renderTplMine(); }
+  async function commitRenameTpl(id) {
+    const tpl = MY_TPL.find((t) => t.id === id);
+    if (!tpl) { cancelRenameTpl(); return; }
+    const inp = document.querySelector('[data-my-rninput]');
+    const name = ((inp && inp.value) || '').replace(/\s+/g, ' ').trim().slice(0, 24);
+    if (!name) { toast('模板名称不能为空', true); if (inp) inp.focus(); return; }
+    if (name === tpl.name) { cancelRenameTpl(); return; }
+    try {
+      const r = await api('/api/canvas/templates/rename', { id, name });
+      const item = (r && r.item) || Object.assign({}, tpl, { name });
+      MY_TPL = MY_TPL.map((t) => (t.id === id ? item : t));
+      editingTplId = null;
+      renderTplMine();
+      scrollMineIntoView(id);
+      toast('已改名为「' + item.name + '」');
+    } catch (e) {
+      toast('改名失败：' + (e.message || '未知错误'), true);
+    }
+  }
+  async function overwriteMyTemplate(id) {
+    const tpl = MY_TPL.find((t) => t.id === id);
+    if (!tpl) return;
+    if (S.running) { toast('工作流正在运行，等跑完再覆盖模板'); return; }
+    if (!S.nodes.length) { toast('画布还是空的，没有可覆盖的内容', true); return; }
+    try {
+      const d = editableCanvasData();
+      const r = await api('/api/canvas/templates/save', { id, name: tpl.name, nodes: d.nodes, edges: d.edges });
+      const item = (r && r.item) || tpl;
+      MY_TPL = [item].concat(MY_TPL.filter((t) => t.id !== item.id));
+      editingTplId = null;
+      renderTplMine();
+      scrollMineIntoView(item.id);
+      toast('已用当前画布覆盖模板「' + item.name + '」');
+    } catch (e) {
+      toast('覆盖模板失败：' + (e.message || '未知错误'), true);
+    }
   }
 
   async function loadMyTemplates(force) {
@@ -1381,6 +1736,7 @@
       if (from && to) S.edges.push({ id: uid('e'), from, to });
     });
     drawEdges(); syncHint(); fitsSoon(); save();
+    editingTplId = null; S.runFail = []; updateRetryBtn();
     closeTplModal();
     toast('已套用「' + tpl.name + '」模板' + (had ? '（原画布可撤销）' : ''));
   }
@@ -1391,6 +1747,7 @@
     try {
       await api('/api/canvas/templates/delete', { id });
       MY_TPL = MY_TPL.filter((t) => t.id !== id);
+      if (editingTplId === id) editingTplId = null;
       renderTplMine();
       toast('已删除模板「' + tpl.name + '」');
     } catch (e) {
@@ -1399,6 +1756,7 @@
   }
 
   function openTplModal() {
+    editingTplId = null;
     renderTplModal();
     const inp = $('cvTplName'); if (inp) inp.value = '';
     $('cvTplModal').classList.remove('hidden');
@@ -2385,6 +2743,7 @@
     applyView();
     $('cvTitle').textContent = S.title;
     syncHint();
+    updateRetryBtn();
   }
 
   // ---------------------------------------------------------------- 初始化

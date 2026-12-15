@@ -217,7 +217,17 @@ a { color: var(--accent); text-decoration: none; }
   .cv-dock .dock-item span, .dock-head, .dock-foot { display: none; }
   .cv-dock .dock-item { justify-content: center; padding: 6px; }
   .cv-btn { padding: 0 8px; }
+  .cv-top { gap: 6px; padding: 0 8px; }
+  .cv-back { width: 26px; height: 26px; flex: none; }
+  .cv-name { flex: 1 1 0; min-width: 0; height: 52px; align-items: center; }
+  .cv-name b { font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+  .cv-saved { display: none; }
+  .cv-actions { gap: 4px; flex: none; }
+  .cv-actions .cv-sep, #cvFit, .cv-zoom { display: none; }
+  .cv-actions .cv-btn { padding: 0 6px; font-size: 11.5px; height: 28px; white-space: nowrap; }
   .cv-actions .cv-btn:nth-child(1), .cv-actions .cv-btn:nth-child(2), #cvClear { display: none; }
+  .cv-actions:has(#cvRetry:not(.hidden)) #cvExportBtn { display: none; }
+  .cv-run { padding: 0 9px; font-size: 12px; height: 30px; white-space: nowrap; }
 }
 
 
@@ -443,3 +453,28 @@ a { color: var(--accent); text-decoration: none; }
   .cv-tpl-sheet > .cv-tpl-grid { padding: 12px; }
   .cv-tpl-mine .cv-tpl-grid { padding: 12px 0 10px; }
 }
+
+/* ---------------------------------------------------------------- P5 模板管理 / 预览图 / 重试失败 */
+.cv-retry { color: var(--danger); border-color: #f0c9c9; background: #fff7f7; }
+.cv-retry:hover { background: #fdeeee; border-color: #ebb4b4; }
+.cv-tpl-actions { flex-wrap: wrap; }
+.cv-tpl-mini { border: 1px solid var(--line); background: #fff; color: var(--text-2); border-radius: 9px;
+  padding: 0 10px; height: 30px; font-size: 11.5px; cursor: pointer; }
+.cv-tpl-mini:hover { color: var(--accent); border-color: #c9cdf0; background: var(--accent-soft); }
+.cv-tpl-rename { flex: 1 1 auto; min-width: 0; height: 30px; border: 1px solid #c9cdf0; border-radius: 8px;
+  padding: 0 8px; font-size: 13px; font-weight: 650; color: var(--text); background: #fff; outline: none;
+  box-shadow: 0 0 0 3px rgba(91,91,214,.1); }
+.cv-tpl-card.editing { border-color: #c9cdf0; box-shadow: 0 0 0 3px rgba(91,91,214,.1); }
+.cv-tpl-card.editing .cv-tpl-ic { flex: none; }
+.cv-lib-sheet.cv-png-sheet { width: min(1160px, 94vw); height: auto; max-height: 92vh; display: flex; flex-direction: column; overflow: hidden; }
+.cv-png-sheet .cv-lib-head { flex: none; }
+.cv-png-body { flex: 1 1 auto; overflow: auto; padding: 16px; background: #e9ebf3; }
+.cv-png-body img { display: block; max-width: 100%; height: auto; margin: 0 auto; border-radius: 12px;
+  box-shadow: 0 12px 34px rgba(20,24,40,.14); background: #fff; }
+@media (max-width: 900px) {
+  .cv-lib-sheet.cv-png-sheet { width: 100vw; height: 100dvh; max-height: none; border-radius: 0; }
+  .cv-png-body { padding: 10px; }
+}
+.cv-tpl-actions { gap: 6px; }
+.cv-tpl-actions > button { padding-left: 9px; padding-right: 9px; }
+.cv-tpl-mine .cv-tpl-grid { grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }

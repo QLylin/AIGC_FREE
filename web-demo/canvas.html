@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>画布工作流 · 智绘工坊</title>
-<link rel="stylesheet" href="./canvas.css?v=20261221c" />
+<link rel="stylesheet" href="./canvas.css?v=20261221g" />
 </head>
 <body>
 <header class="cv-top">
@@ -27,6 +27,7 @@
     <button class="cv-btn" id="cvBoardBtn" title="云端画布：换设备/换浏览器也能继续做">我的画布</button>
     <button class="cv-btn cv-btn-main" id="cvExportBtn" title="时间线精剪：裁剪、排序、替换镜头，加配音/BGM/字幕后导出成片">时间线导出</button>
     <button class="cv-btn" id="cvClear" title="清空画布">清空</button>
+    <button class="cv-btn cv-retry hidden" id="cvRetry" title="只重跑上次运行失败的节点，已成功的节点不动">重试失败</button>
     <button class="cv-run" id="cvRun"><span>▶</span> 运行工作流</button>
   </div>
 </header>
@@ -89,6 +90,7 @@
       <div class="cv-lib-title"><b>我的画布</b><span>已保存到云端，换设备打开同一账号即可继续</span></div>
       <div class="cv-lib-tools">
         <button class="cv-btn" id="cvBoardNew" title="新建一张空白画布">＋ 新建空白画布</button>
+        <button class="cv-btn" id="cvBoardPng" title="把当前画布（节点/连线/已生成的画面）渲染成一张 PNG 预览图，可下载分享">导出图片</button>
         <button class="cv-btn" id="cvBoardExport" title="把当前画布（节点/连线/参数/时间线）导出为 JSON 工程文件">导出工程</button>
         <label class="cv-btn" title="从工程 JSON 恢复画布（替换当前画布，可撤销）">导入工程<input type="file" id="cvBoardImportFile" accept=".json,application/json" hidden /></label>
         <button class="cv-btn" id="cvBoardClose" title="关闭">关闭</button>
@@ -184,8 +186,22 @@
 
 <input type="file" id="cvTlClipFile" accept="video/*" hidden />
 
+<div class="cv-lib hidden" id="cvPngModal" role="dialog" aria-modal="true" aria-label="画布预览图">
+  <div class="cv-lib-mask" data-pngclose="1"></div>
+  <div class="cv-lib-sheet cv-png-sheet">
+    <header class="cv-lib-head">
+      <div class="cv-lib-title"><b>画布预览图</b><span id="cvPngMeta">PNG · 可下载分享</span></div>
+      <div class="cv-lib-tools">
+        <a class="cv-btn cv-btn-main cv-dl" id="cvPngDl" href="#" download="canvas-preview.png">下载 PNG ↓</a>
+        <button class="cv-btn" id="cvPngClose" title="关闭">关闭</button>
+      </div>
+    </header>
+    <div class="cv-png-body"><img id="cvPngImg" alt="画布预览图" /></div>
+  </div>
+</div>
+
 <div class="cv-toast" id="cvToast"></div>
 
-<script src="./canvas.js?v=20261221c"></script>
+<script src="./canvas.js?v=20261221e"></script>
 </body>
 </html>

@@ -1886,6 +1886,11 @@ class CanvasTemplateDelIn(BaseModel):
     id: str = ""
 
 
+class CanvasTemplateRenameIn(BaseModel):
+    id: str = ""
+    name: str = ""
+
+
 def _tpl_path(owner: str) -> Path:
     safe = re.sub(r"[^A-Za-z0-9_-]", "", owner or "local")[:64] or "local"
     return WORK_ROOT / "_canvas_templates" / (safe + ".json")
@@ -1990,6 +1995,26 @@ async def canvas_template_save(req: CanvasTemplateIn, request: Request):
         items.append(tpl)
     if len(json.dumps(tpl, ensure_ascii=False).encode("utf-8")) > 512 * 1024:
         raise HTTPException(400, "模板数据过大（上限 512KB）")
+    _tpl_write(owner, items)
+    return {"ok": True, "item": tpl, "total": len(items)}
+
+
+@app.post("/api/canvas/templates/rename")
+async def canvas_template_rename(req: CanvasTemplateRenameIn, request: Request):
+    """给已保存的模板改名（不改变节点内容与创建时间）。"""
+    owner = _owner_id(request)
+    name = re.sub(r"\s+", " ", (req.name or "").strip())[:24].strip()
+    if not name:
+        raise HTTPException(400, "模板名称不能为空")
+    rid = re.sub(r"[^A-Za-z0-9_-]", "", req.id or "")[:40]
+    if not rid:
+        raise HTTPException(400, "缺少模板 id")
+    items = _tpl_read(owner)
+    tpl = next((t for t in items if t.get("id") == rid), None)
+    if not tpl:
+        raise HTTPException(404, "模板不存在或已删除")
+    tpl["name"] = name
+    tpl["updated_at"] = time.time()
     _tpl_write(owner, items)
     return {"ok": True, "item": tpl, "total": len(items)}
 
