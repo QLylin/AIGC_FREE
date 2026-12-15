@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>智绘工坊 · AI 视频创作台</title>
 <script async src="https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-analytics@latest/lib/analytics.global.js"></script>
-<link rel="stylesheet" href="./styles.css?v=20261219d" />
+<link rel="stylesheet" href="./styles.css?v=20261221a" />
 </head>
 <body class="auth-locked">
 <div class="auth-gate" id="authGate">
@@ -202,6 +202,10 @@
         <label class="field"><span>配音音色</span>
           <select id="voiceSelect"></select>
         </label>
+        <div class="field cast-field">
+          <span>角色配音（可选，多角色对白按角色分音色）<button class="mini" id="castAdd" type="button" title="最多 4 个角色">＋ 添加角色</button></span>
+          <div class="cast-rows" id="castRows"></div>
+        </div>
         <label class="field checkline"><input type="checkbox" id="stylePrefix" checked />
           <span>提示词前自动带风格词（关掉则原样透传给模型）</span></label>
         <p class="pnote">参数会写进策划提示词；分镜提示词生成后还能逐幕手动改。生视频厂商有硬限制：清晰度只支持 480p/768p、单段 4~15 秒，选 720p/1080p 会按 768p 请求，短于 4 秒的镜头会补到 4 秒。</p>
@@ -299,6 +303,6 @@
 <div class="toast hidden" id="toast"></div>
 <script src="./vendor/workbuddy-cloud-sdk.js?v=20261218e"></script>
 <script src="./cloud.js?v=20261218e"></script>
-<script src="./app.js?v=20261219c"></script>
+<script src="./app.js?v=20261221a"></script>
 </body>
 </html>

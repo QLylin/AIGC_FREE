@@ -196,6 +196,21 @@ class SceneIn(BaseModel):
     speed: float = 1.0
 
 
+class ShotCast(BaseModel):
+    name: str = ""
+    voice: str = ""
+
+
+def cast_map(items: list[ShotCast] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for c in items or []:
+        name = (c.name or "").strip()[:12]
+        voice = (c.voice or "").strip()
+        if name and voice:
+            out[name] = voice
+    return out
+
+
 class GenerateRequest(BaseModel):
     topic: str = ""
     brief: str = ""
@@ -207,6 +222,7 @@ class GenerateRequest(BaseModel):
     bgm: str = "none"
     subtitle: str = "zh"
     voice: str = ""
+    cast: list[ShotCast] = Field(default_factory=list)
     scenes_data: list[SceneIn] | None = None
     image_model: str = ""
     video_model: str = ""
@@ -246,6 +262,7 @@ class ShotIn(BaseModel):
     end_image: str = ""               # 尾帧文件名（会话内）
     ref_image: str = ""               # 参考图文件名（会话内）
     style_prefix: bool = True
+    cast: list[ShotCast] = Field(default_factory=list)   # 多角色配音表 [{name, voice}]
 
 
 class PickIn(BaseModel):
@@ -533,6 +550,7 @@ async def generate(req: GenerateRequest):
         video_model=(req.video_model or "").strip() or pipeline.VIDEO_MODEL,
         tts_model=(req.tts_model or "").strip() or pipeline.TTS_MODEL,
         voice=req.voice or pipeline.TTS_VOICE,
+        cast=cast_map(req.cast),
     )
     async with LOCK:
         TASKS[task_id] = {
@@ -1239,7 +1257,8 @@ def _shot_cfg(key: str, req: ShotIn, **kw) -> PipelineConfig:
                           tts_model=kw.get("tts_model") or tts or pipeline.TTS_MODEL,
                           voice=req.voice or pipeline.TTS_VOICE,
                           resolution=req.resolution or pipeline.VIDEO_RESOLUTION,
-                          subtitle="zh", style_prefix=req.style_prefix)
+                          subtitle="zh", style_prefix=req.style_prefix,
+                          cast=cast_map(req.cast))
 
 
 def _resolve_ref(d: Path, name: str) -> Path | None:

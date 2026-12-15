@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>画布工作流 · 智绘工坊</title>
-<link rel="stylesheet" href="./canvas.css?v=20261220b" />
+<link rel="stylesheet" href="./canvas.css?v=20261221b" />
 </head>
 <body>
 <header class="cv-top">
@@ -38,9 +38,10 @@
   <button class="dock-item" data-add="video"><i class="di di-vid">影</i><span>视频生成<small>首尾帧 / 运镜</small></span></button>
   <button class="dock-item" data-add="audio"><i class="di di-aud">音</i><span>配音<small>TTS 旁白</small></span></button>
   <button class="dock-item" data-add="out"><i class="di di-out">出</i><span>输出预览<small>成片预览</small></span></button>
-  <div class="dock-head">一键模板</div>
+  <div class="dock-head">模板</div>
   <button class="dock-item tpl" data-tpl="t2v"><i class="di di-tpl">▶</i><span>文生视频<small>文本→图像→视频</small></span></button>
-  <button class="dock-item tpl" data-tpl="i2v"><i class="di di-tpl">▣</i><span>图生视频<small>图像→视频（含尾帧）</small></span></button>
+  <button class="dock-item tpl" data-tpl="i2v"><i class="di di-tpl">▣</i><span>首尾帧视频<small>首帧 + 尾帧 → 视频</small></span></button>
+  <button class="dock-item tpl" id="cvTplBtn" title="模板库：5 个场景模板，一键铺好节点和连线"><i class="di di-tpl">✦</i><span>模板库<small>5 个场景模板</small></span></button>
   <div class="dock-head">资产</div>
   <button class="dock-item" id="cvLibBtn" title="资产库：生成过的图都在这里，可一键加入画布当首帧"><i class="di di-lib">库</i><span>资产库<small>用已存的图</small></span></button>
   <div class="dock-foot">
@@ -159,10 +160,21 @@
   </div>
 </div>
 
+<div class="cv-lib hidden" id="cvTplModal" role="dialog" aria-modal="true" aria-label="模板库">
+  <div class="cv-lib-mask" data-tplclose="1"></div>
+  <div class="cv-lib-sheet cv-tpl-sheet">
+    <header class="cv-lib-head">
+      <div class="cv-lib-title"><b>模板库</b><span>选一个场景模板，节点与连线一次铺好；套用后可撤销</span></div>
+      <div class="cv-lib-tools"><button class="cv-btn" id="cvTplClose" title="关闭">关闭</button></div>
+    </header>
+    <div class="cv-tpl-grid" id="cvTplGrid"></div>
+  </div>
+</div>
+
 <input type="file" id="cvTlClipFile" accept="video/*" hidden />
 
 <div class="cv-toast" id="cvToast"></div>
 
-<script src="./canvas.js?v=20261220b"></script>
+<script src="./canvas.js?v=20261221b"></script>
 </body>
 </html>

@@ -43,6 +43,7 @@
     llmKey: 'aigc.llm.key', mediaKey: 'aigc.media.key',
     style: 'aigc.p.style', ratio: 'aigc.p.ratio', scenes: 'aigc.p.scenes',
     tone: 'aigc.p.tone', voice: 'aigc.p.voice', subtitle: 'aigc.p.subtitle',
+    cast: 'aigc.p.cast',
     imageModel: 'aigc.m.image', videoModel: 'aigc.m.video', ttsModel: 'aigc.m.tts',
     resolution: 'aigc.p.res', subPos: 'aigc.p.subpos', subSize: 'aigc.p.subsize',
     subStyle: 'aigc.p.substyle',
@@ -70,7 +71,7 @@
     settings: {
       preset: 'siliconflow', base: '', model: '', llmKey: '', mediaKey: '',
       imageModel: '', videoModel: '', ttsModel: '',
-      style: 'cinematic', ratio: '16:9', scenes: 3, tone: 'warm', voice: '',
+      style: 'cinematic', ratio: '16:9', scenes: 3, tone: 'warm', voice: '', cast: [],
       subtitle: 'bottom', subSize: 1, subStyle: 'classic', resolution: '720p', labelOn: true,
       transition: 'cut', fitAudio: true, bgmVolume: 0.22, cleanExport: true, stylePrefix: true,
     },
@@ -225,6 +226,12 @@
     s.scenes = Number(store.get(LS.scenes, '3')) || 3;
     s.tone = store.get(LS.tone, 'warm');
     s.voice = store.get(LS.voice, '');
+    try {
+      const rawCast = JSON.parse(store.get(LS.cast, '[]') || '[]');
+      s.cast = Array.isArray(rawCast)
+        ? rawCast.filter((c) => c && typeof c === 'object').slice(0, 4).map((c) => ({ name: String(c.name || '').slice(0, 12), voice: String(c.voice || '') }))
+        : [];
+    } catch (_) { s.cast = []; }
     s.subtitle = store.get(LS.subtitle, 'bottom');
     s.resolution = store.get(LS.resolution, '720p');
     s.subSize = Number(store.get(LS.subSize, '1')) || 1;
@@ -240,6 +247,7 @@
 
   function saveSetting(key, value) {
     S.settings[key] = value;
+    if (key === 'cast') { store.set(LS.cast, JSON.stringify(value || [])); return; }
     const map = {
       preset: LS.preset, base: LS.base, model: LS.model, llmKey: LS.llmKey,
       mediaKey: LS.mediaKey, imageModel: LS.imageModel, videoModel: LS.videoModel,
@@ -364,6 +372,29 @@
     sel.innerHTML = voices.map((v) => '<option value="' + esc(v.id) + '">' + esc(v.label) + '</option>').join('');
     if (S.settings.voice && voices.some((v) => v.id === S.settings.voice)) sel.value = S.settings.voice;
     else if (voices[0]) S.settings.voice = voices[0].id;
+    renderCastRows();
+  }
+
+  // 多角色配音表：给不同角色各配一个音色；旁白里每行「角色名：台词」按角色音色分轨合成
+  function renderCastRows() {
+    const box = $('castRows');
+    if (!box) return;
+    const voices = (S.config && S.config.voices) || [];
+    const list = Array.isArray(S.settings.cast) ? S.settings.cast : [];
+    if (!list.length) {
+      box.innerHTML = '<p class="pnote">还没添加角色。例：小美 → Anna，阿明 → David；之后旁白里写「小美：早安」「阿明：早」，两句会用各自音色合成再拼成一整段配音。</p>';
+      return;
+    }
+    box.innerHTML = list.map((c, i) => {
+      if (!c.voice && voices.length) c.voice = voices[i % voices.length].id;
+      return '<div class="cast-row" data-cast="' + i + '">' +
+        '<input type="text" data-cast-name maxlength="12" placeholder="角色名，如 小美" value="' + esc(c.name || '') + '" />' +
+        '<select data-cast-voice title="这个角色的配音音色">' +
+          voices.map((v) => '<option value="' + esc(v.id) + '"' + (v.id === c.voice ? ' selected' : '') + '>' + esc(v.label) + '</option>').join('') +
+        '</select>' +
+        '<button type="button" data-cast-del title="删除这个角色">×</button>' +
+      '</div>';
+    }).join('');
   }
 
   function updatePills() {
@@ -724,7 +755,7 @@
   function audioCell(idx, s, aud) {
     return '<div class="cell" data-kind="audio">' +
       '<div class="cell-head"><b>配音</b><span class="st">未生成</span></div>' +
-      '<textarea class="fld" data-f="narration" rows="3" spellcheck="false" placeholder="这一幕的旁白文案">' +
+      '<textarea class="fld" data-f="narration" rows="3" spellcheck="false" placeholder="这一幕的旁白文案（每行可写「角色名：台词」按角色音色分轨）">' +
       esc(s.narration || '') + '</textarea>' +
       '<div class="media">' + (aud
         ? '<audio controls preload="none" src="' + aud.url + '?t=' + aud.t + '"></audio>' +
@@ -1126,6 +1157,8 @@
       negative_prompt: (s && s.negative_prompt) || '',
       voice: (s && s.voice) || S.settings.voice || '',
       ref_image: refFor(idx),
+      cast: (S.settings.cast || []).filter((c) => c && String(c.name || '').trim() && c.voice)
+        .map((c) => ({ name: String(c.name).trim().slice(0, 12), voice: c.voice })),
     }, extra || {});
   }
 
@@ -2303,6 +2336,58 @@
       $('sceneValue').textContent = e.target.value;
     });
     $('voiceSelect').addEventListener('change', (e) => saveSetting('voice', e.target.value));
+    const castAdd = $('castAdd');
+    if (castAdd) castAdd.addEventListener('click', () => {
+      const list = S.settings.cast = Array.isArray(S.settings.cast) ? S.settings.cast : [];
+      if (list.length >= 4) { toast('最多添加 4 个角色配音', true); return; }
+      const voices = (S.config && S.config.voices) || [];
+      list.push({ name: '', voice: (voices[list.length % Math.max(1, voices.length)] || {}).id || '' });
+      saveSetting('cast', list);
+      renderCastRows();
+      const rows = document.querySelectorAll('#castRows .cast-row');
+      const inp = rows.length && rows[rows.length - 1].querySelector('[data-cast-name]');
+      if (inp) inp.focus();
+    });
+    const castBox = $('castRows');
+    if (castBox) {
+      castBox.addEventListener('input', (e) => {
+        const row = e.target.closest('[data-cast]'); if (!row) return;
+        const i = Number(row.dataset.cast);
+        const list = S.settings.cast || [];
+        if (!list[i]) return;
+        if (e.target.matches('[data-cast-name]')) list[i].name = e.target.value.slice(0, 12);
+        saveSetting('cast', list);
+      });
+      castBox.addEventListener('change', (e) => {
+        const row = e.target.closest('[data-cast]'); if (!row) return;
+        const i = Number(row.dataset.cast);
+        const list = S.settings.cast || [];
+        if (!list[i]) return;
+        if (e.target.matches('[data-cast-voice]')) {
+          list[i].voice = e.target.value;
+          saveSetting('cast', list);
+          return;
+        }
+        if (e.target.matches('[data-cast-name]')) {
+          list[i].name = e.target.value.trim().slice(0, 12);
+          if (list[i].name) {
+            const dup = list.some((c, j) => j !== i && String(c.name || '').trim() === list[i].name);
+            toast(dup ? ('角色名「' + list[i].name + '」重复了，请换一个')
+              : ('已记录角色「' + list[i].name + '」：旁白里写「' + list[i].name + '：台词」就用这个音色'), dup ? true : false);
+          }
+          saveSetting('cast', list);
+          renderCastRows();
+        }
+      });
+      castBox.addEventListener('click', (e) => {
+        const del = e.target.closest('[data-cast-del]'); if (!del) return;
+        const row = del.closest('[data-cast]'); if (!row) return;
+        const list = S.settings.cast || [];
+        list.splice(Number(row.dataset.cast), 1);
+        saveSetting('cast', list);
+        renderCastRows();
+      });
+    }
     $('labelOn').addEventListener('change', (e) => saveSetting('labelOn', e.target.checked));
     $('fitAudio').addEventListener('change', (e) => saveSetting('fitAudio', e.target.checked));
     $('cleanExport').addEventListener('change', (e) => saveSetting('cleanExport', e.target.checked));

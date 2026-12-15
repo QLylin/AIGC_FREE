@@ -847,3 +847,18 @@ body.auth-locked .wb { filter: blur(3px); pointer-events: none; user-select: non
 .asset-aud { width: 46px; height: 46px; border-radius: 50%; background: #fff; display: grid; place-items: center;
   font-size: 20px; box-shadow: 0 4px 12px rgba(60, 80, 180, .16); }
 .asset-aud-t { font-size: 11px; color: var(--muted); }
+
+
+/* ---------------------------------------------------------------- 多角色配音 */
+.cast-field > span { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.cast-field > span .mini { flex: none; height: 22px; padding: 0 7px; border-radius: 6px; font-size: 10.5px;
+  background: #fff; border: 1px solid var(--line); color: var(--accent); }
+.cast-field > span .mini:hover { border-color: #c9cdf0; background: var(--accent-soft); }
+.cast-rows { display: flex; flex-direction: column; gap: 6px; }
+.cast-rows .pnote { margin: 0; font-size: 11px; color: var(--muted); line-height: 1.55; }
+.cast-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.45fr) 26px; gap: 6px; align-items: center; }
+.cast-row input, .cast-row select { height: 30px; border: 1px solid var(--line); border-radius: 8px;
+  padding: 0 8px; font-size: 12px; background: #fff; width: 100%; min-width: 0; color: var(--text); }
+.cast-row input:focus, .cast-row select:focus { outline: none; border-color: #c3c6ee; box-shadow: 0 0 0 3px rgba(91,91,214,.1); }
+.cast-row button { width: 26px; height: 26px; border-radius: 7px; color: var(--muted); font-size: 14px; line-height: 1; }
+.cast-row button:hover { color: var(--danger, #d64545); background: #fdf0f0; }

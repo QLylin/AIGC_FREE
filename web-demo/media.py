@@ -129,6 +129,40 @@ def duration_of(path: Path | None, fallback: float = 5.0) -> float:
     return d if d > 0 else fallback
 
 
+def join_audio(parts: list[Path], dest: Path, gap: float = 0.16) -> Path:
+    """把多段配音按顺序拼成一条音轨（段间留 gap 秒停顿），统一成 44.1k 立体声。
+
+    多角色对白按角色音色分别合成后，用这里接成这一幕的整轨配音；各段可能来自不同
+    编码参数（免费引擎 / 厂商），所以统一重采样并重编码为 mp3，时长精确可控。
+    """
+    files = [Path(p) for p in parts if Path(p).is_file()]
+    if not files:
+        raise MediaError("GENERATING_AUDIO", "没有可拼接的配音片段")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if len(files) == 1:
+        shutil.copyfile(files[0], dest)
+        return dest
+    durs = [max(0.05, float(probe(f).get("duration") or 0.0)) for f in files]
+    total = sum(durs) + gap * (len(files) - 1)
+    cmd = [FFMPEG, "-nostdin", "-y", "-hide_banner"]
+    for f in files:
+        cmd += ["-i", str(f)]
+    fc, labels = [], []
+    for i in range(len(files)):
+        fc.append(f"[{i}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                  f"apad=pad_dur={gap:.3f}[a{i}]")
+        labels.append(f"[a{i}]")
+    fc.append(f"{''.join(labels)}concat=n={len(files)}:v=0:a=1,"
+              f"atrim=0:{total:.3f},asetpts=PTS-STARTPTS[aout]")
+    cmd += ["-filter_complex", ";".join(fc), "-map", "[aout]",
+            "-c:a", "libmp3lame", "-b:a", "128k", "-ar", "44100", "-ac", "2", str(dest)]
+    r = _run(cmd, timeout=180)
+    if r.returncode != 0 or not dest.is_file():
+        tail = " | ".join([ln for ln in (r.stderr or "").strip().splitlines() if ln.strip()][-2:])
+        raise MediaError("GENERATING_AUDIO", "多角色配音拼接失败" + (f"：{tail}" if tail else ""))
+    return dest
+
+
 # ---------------------------------------------------------------- 抽帧 / 缩略图
 def last_frame(video: Path, out: Path) -> Path:
     """抽最后一帧：用于「视频延长」时接上前一段的收尾画面。"""

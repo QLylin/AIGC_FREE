@@ -389,3 +389,30 @@ a { color: var(--accent); text-decoration: none; }
   .tl-clip-row { gap: 5px 6px; }
   .cv-tl-side { padding-bottom: 28px; }
 }
+
+
+/* ---------------------------------------------------------------- 模板库 */
+.cv-tpl-sheet { width: min(920px, 100%); height: min(640px, 88vh); }
+.cv-tpl-grid { flex: 1; overflow: auto; padding: 16px 18px 22px; display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; align-content: start; }
+.cv-tpl-card { border: 1px solid var(--line); border-radius: 14px; background: #fff; padding: 14px;
+  display: flex; flex-direction: column; gap: 8px; }
+.cv-tpl-card:hover { border-color: #c9cdf0; box-shadow: 0 8px 22px rgba(20, 24, 40, .07); }
+.cv-tpl-top { display: flex; align-items: center; gap: 8px; }
+.cv-tpl-ic { width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center; color: #fff;
+  background: linear-gradient(135deg, var(--accent), var(--accent-2)); font-size: 13px; font-style: normal; flex: none; }
+.cv-tpl-card b { font-size: 13.5px; }
+.cv-tpl-flow { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); }
+.cv-tpl-flow span { padding: 2px 6px; border-radius: 6px; background: #f1f3fb; color: var(--text-2); }
+.cv-tpl-flow em { font-style: normal; color: #b9bce0; }
+.cv-tpl-desc { margin: 0; font-size: 11.5px; color: var(--muted); line-height: 1.55; flex: 1; }
+.cv-tpl-tip { font-size: 11px; color: var(--accent); background: var(--accent-soft); border-radius: 7px;
+  padding: 5px 8px; line-height: 1.45; }
+.cv-tpl-card .cv-btn { align-self: flex-start; }
+.node-dup { width: 22px; height: 22px; border-radius: 6px; border: 1px solid var(--line); background: #fff;
+  font-size: 11px; color: var(--text-2); flex: none; display: grid; place-items: center; }
+.node-dup:hover { color: var(--accent); border-color: #c9cdf0; }
+@media (max-width: 900px) {
+  .cv-tpl-sheet { width: 100%; height: 100%; border-radius: 0; }
+  .cv-tpl-grid { grid-template-columns: 1fr; padding: 12px; }
+}

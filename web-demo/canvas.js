@@ -408,7 +408,7 @@
   // ---------------------------------------------------------------- 节点
   function nodeById(id) { return S.nodes.find((n) => n.id === id) || null; }
 
-  function addNode(type, x, y, data) {
+  function addNode(type, x, y, data, noSnap) {
     const n = {
       id: uid(type[0]),
       type,
@@ -421,8 +421,9 @@
       out: null,
       status: 'idle', note: '',
     };
+    // 先记下操作前的画布再入栈，撤销才能退回添加之前；模板批量建节点时由外层统一记一次
+    if (!noSnap) snapshot();
     S.nodes.push(n);
-    snapshot();
     renderNode(n);
     drawEdges();
     syncHint();
@@ -463,6 +464,7 @@
         <span class="node-title">${esc(t.title)}</span>
         <span class="node-status" data-status>${n.out ? '已完成' : '待运行'}</span>
         ${n.type === 'text' ? '' : '<button class="node-run" data-run title="单独运行">▶</button>'}
+        <button class="node-dup" data-dup title="复制节点（也可 Ctrl+C / Ctrl+V）">⧉</button>
         <button class="node-del" data-del title="删除">×</button>
       </div>`;
 
@@ -638,6 +640,8 @@
     el.querySelector('[data-del]').addEventListener('click', (ev) => {
       ev.stopPropagation(); removeNode(n.id);
     });
+    const dupBtn = el.querySelector('[data-dup]');
+    if (dupBtn) dupBtn.addEventListener('click', (ev) => { ev.stopPropagation(); duplicateNode(n); });
     const runBtn = el.querySelector('[data-run]');
     if (runBtn) runBtn.addEventListener('click', (ev) => { ev.stopPropagation(); runNode(n, true); });
     bindRef(el, n);
@@ -862,12 +866,13 @@
       const ups = incoming(n.id).map(nodeById).filter(Boolean);
       const vid = ups.find((u) => u.out && u.out.kind === 'video');
       const img = ups.find((u) => u.out && u.out.kind === 'image');
-      const pick = vid || img;
+      const aud = ups.find((u) => u.out && u.out.kind === 'audio');
+      const pick = vid || img || aud;
       n.out = pick ? pick.out : null;
       n.status = pick ? 'ok' : 'idle';
-      n.note = pick ? (pick.out.kind === 'video' ? '成片就绪' : '画面就绪') : '';
+      n.note = pick ? (pick.out.kind === 'video' ? '成片就绪' : pick.out.kind === 'image' ? '画面就绪' : '配音就绪') : '';
       paintNode(n);
-      if (!pick) throw new Error('输出节点还没有接上画面或视频');
+      if (!pick) throw new Error('输出节点还没有接上画面、视频或配音');
       return;
     }
 
@@ -1030,14 +1035,38 @@
     document.querySelectorAll('[data-tpl]').forEach((b) => {
       b.addEventListener('click', () => applyTemplate(b.dataset.tpl));
     });
+    const tpb = $('cvTplBtn'); if (tpb) tpb.addEventListener('click', openTplModal);
+    const tpc = $('cvTplClose'); if (tpc) tpc.addEventListener('click', closeTplModal);
+    const tpm = $('cvTplModal');
+    if (tpm) {
+      tpm.addEventListener('click', (e) => {
+        if (e.target.closest('[data-tplclose]')) { closeTplModal(); return; }
+        const use = e.target.closest('[data-tpl-use]');
+        if (use) useTemplate(use.dataset.tplUse);
+      });
+    }
     document.addEventListener('keydown', (ev) => {
       const tag = (ev.target.tagName || '').toLowerCase();
       const typing = tag === 'input' || tag === 'textarea' || tag === 'select';
+      if (ev.key === 'Escape' && $('cvTplModal') && !$('cvTplModal').classList.contains('hidden')) {
+        ev.preventDefault(); closeTplModal(); return;
+      }
+      if (typing) return;
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'z') {
         ev.preventDefault(); ev.shiftKey ? redo() : undo(); return;
       }
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'y') { ev.preventDefault(); redo(); return; }
-      if (typing) return;
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'c' && S.sel) {
+        if (copySelected()) { ev.preventDefault(); return; }
+      }
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'v') {
+        if (pasteCopied()) { ev.preventDefault(); return; }
+      }
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'd' && S.sel) {
+        ev.preventDefault();
+        duplicateNode(nodeById(S.sel));
+        return;
+      }
       if (ev.key === 'Delete' || ev.key === 'Backspace') {
         if (S.sel) { ev.preventDefault(); removeNode(S.sel); }
         else if (S.selEdge) {
@@ -1052,30 +1081,150 @@
     });
   }
 
-  function applyTemplate(kind) {
+  // ---------------------------------------------------------------- 模板中心
+  const CV_TPL = [
+    { id: 't2v', name: '文生视频', icon: '▶', flow: ['文本', '图像', '视频', '输出'],
+      desc: '一句话 → 首帧画面 → 图生视频，最短路径验证想法。', tip: '' },
+    { id: 'i2v', name: '首尾帧视频', icon: '▣', flow: ['文本', '首帧', '尾帧', '视频', '输出'],
+      desc: '给首帧和尾帧两张图，视频在两幅画面之间自然过渡，起止都由你定。', tip: '' },
+    { id: 'ref', name: '角色一致性视频', icon: '☺', flow: ['文本', '图像 · 带参考图', '视频', '输出'],
+      desc: '图像节点从资产库挑一张角色参考图，跨镜头保持同一张脸和画风。',
+      tip: '套用后点图像节点「选参考图」从资产库挑一张角色图，再运行。' },
+    { id: 'voice', name: '旁白配音卡', icon: '♪', flow: ['文本', '配音', '输出'],
+      desc: '把文案合成一段旁白配音，可单独下载，也能在时间线里加给任意镜头。', tip: '' },
+    { id: 'story', name: '三镜故事', icon: '▤', flow: ['3×文本', '3×图像', '3×视频', '输出'],
+      desc: '三幕故事各生成一个镜头并汇入输出，点顶部「时间线导出」裁剪排序加字幕成片。',
+      tip: '套用后直接点运行；三个镜头都好了再进「时间线导出」。' },
+  ];
+
+  function buildTemplate(kind, replace) {
     snapshot();
-    if (kind === 't2v') {
-      const text = addNode('text', 90, 210, { text: '雨夜霓虹街道，一只赛博朋克猫缓缓走过，湿润路面映着灯光' });
-      const img = addNode('image', 430, 180, { ratio: '16:9' });
-      const vid = addNode('video', 770, 180, { duration: 5, camera: 'push', resolution: '720p' });
-      const out = addNode('out', 1110, 210, {});
-      S.edges.push({ id: uid('e'), from: text.id, to: img.id });
-      S.edges.push({ id: uid('e'), from: img.id, to: vid.id });
-      S.edges.push({ id: uid('e'), from: text.id, to: vid.id });
-      S.edges.push({ id: uid('e'), from: vid.id, to: out.id });
-    } else {
-      const text = addNode('text', 70, 200, { text: '晨光下的手冲咖啡，蒸汽缓缓上升，琥珀色暖调' });
-      const a = addNode('image', 400, 130, { prompt: 'a pour-over coffee on a wooden table, golden morning light, cinematic still' });
-      const b = addNode('image', 400, 480, { prompt: 'the empty cup at dusk, warm amber glow, quiet ending frame' });
-      const vid = addNode('video', 740, 210, { duration: 5, camera: 'pull', resolution: '720p' });
-      const out = addNode('out', 1080, 240, {});
-      S.edges.push({ id: uid('e'), from: text.id, to: a.id });
-      S.edges.push({ id: uid('e'), from: a.id, to: vid.id });
-      S.edges.push({ id: uid('e'), from: b.id, to: vid.id });
-      S.edges.push({ id: uid('e'), from: vid.id, to: out.id });
+    if (replace) {
+      world.innerHTML = '';
+      S.nodes = []; S.edges = []; S.sel = null; S.selEdge = null;
+      drawEdges();
     }
-    S.nodes.forEach(renderNode);
-    drawEdges(); fitsSoon(); save();
+    // 整张模板作为一个撤销步：外层已 snapshot，批量建节点不再逐个入栈
+    const mk = (type, x, y, data) => addNode(type, x, y, data, true);
+    const link = (a, b) => S.edges.push({ id: uid('e'), from: a.id, to: b.id });
+    if (kind === 't2v') {
+      const text = mk('text', 90, 210, { text: '雨夜霓虹街道，一只赛博朋克猫缓缓走过，湿润路面映着灯光' });
+      const img = mk('image', 430, 180, { ratio: '16:9' });
+      const vid = mk('video', 770, 180, { duration: 5, camera: 'push', resolution: '720p' });
+      const out = mk('out', 1110, 210, {});
+      link(text, img); link(img, vid); link(text, vid); link(vid, out);
+    } else if (kind === 'i2v') {
+      const text = mk('text', 70, 200, { text: '晨光下的手冲咖啡，蒸汽缓缓上升，琥珀色暖调' });
+      const a = mk('image', 400, 130, { prompt: 'a pour-over coffee on a wooden table, golden morning light, cinematic still' });
+      const b = mk('image', 400, 480, { prompt: 'the empty cup at dusk, warm amber glow, quiet ending frame' });
+      const vid = mk('video', 740, 210, { duration: 5, camera: 'pull', resolution: '720p' });
+      const out = mk('out', 1080, 240, {});
+      link(text, a); link(a, vid); link(b, vid); link(vid, out);
+    } else if (kind === 'ref') {
+      const text = mk('text', 70, 210, { text: '银发少女、蓝色夹克、雨夜霓虹街道回眸，镜头缓缓推近' });
+      const img = mk('image', 400, 190, { ratio: '16:9' });
+      const vid = mk('video', 740, 200, { duration: 5, camera: 'push', resolution: '720p' });
+      const out = mk('out', 1080, 230, {});
+      link(text, img); link(img, vid); link(text, vid); link(vid, out);
+    } else if (kind === 'voice') {
+      const text = mk('text', 110, 210, { text: '早上好，今天带你看看雨后的老街，青石板还亮着水光。' });
+      const aud = mk('audio', 450, 190, {});
+      const out = mk('out', 790, 220, {});
+      link(text, aud); link(aud, out);
+    } else {
+      const rows = [
+        { y: 110, text: '第一幕：清晨的咖啡馆刚开门，阳光照在木质吧台上',
+          img: 'cinematic film still, cozy cafe interior at dawn, warm sunlight across a wooden counter',
+          mot: 'slow push in across the counter as dust drifts in golden light, ends on a still cup' },
+        { y: 360, text: '第二幕：咖啡师把热水缓缓注入手冲滤杯，蒸汽升起',
+          img: 'cinematic film still, barista pouring hot water into a pour-over dripper, rising steam, dark rich tones',
+          mot: 'static macro shot, water spiraling into the coffee bed, steam drifting up, ends on settled foam' },
+        { y: 610, text: '第三幕：客人端起杯子喝了一口，露出满足的微笑',
+          img: 'cinematic film still, customer lifting a ceramic cup and smiling softly, warm backlight',
+          mot: 'gentle tilt up following the cup, soft rim light, ends on a warm smile' },
+      ];
+      const vids = [];
+      rows.forEach((r) => {
+        const t = mk('text', 40, r.y + 30, { text: r.text });
+        const im = mk('image', 360, r.y, { prompt: r.img, ratio: '16:9' });
+        const vd = mk('video', 700, r.y + 20, { prompt: r.mot, duration: 5, camera: 'push', resolution: '720p' });
+        link(t, im); link(im, vd);
+        vids.push(vd);
+      });
+      const out = mk('out', 1050, 370, {});
+      vids.forEach((v) => link(v, out));
+    }
+    drawEdges(); syncHint(); fitsSoon(); save();
+  }
+
+  function applyTemplate(kind) {
+    buildTemplate(kind, false);
+  }
+
+  function renderTplModal() {
+    const grid = $('cvTplGrid'); if (!grid) return;
+    grid.innerHTML = CV_TPL.map((t) =>
+      '<article class="cv-tpl-card" data-tpl-card="' + esc(t.id) + '">' +
+        '<div class="cv-tpl-top"><i class="cv-tpl-ic">' + t.icon + '</i><b>' + esc(t.name) + '</b></div>' +
+        '<div class="cv-tpl-flow">' + t.flow.map((x) => '<span>' + esc(x) + '</span>').join('<em>→</em>') + '</div>' +
+        '<p class="cv-tpl-desc">' + esc(t.desc) + '</p>' +
+        (t.tip ? '<div class="cv-tpl-tip">' + esc(t.tip) + '</div>' : '') +
+        '<button class="cv-btn" data-tpl-use="' + esc(t.id) + '">用这个模板</button>' +
+      '</article>').join('');
+  }
+  function openTplModal() { renderTplModal(); $('cvTplModal').classList.remove('hidden'); }
+  function closeTplModal() { const m = $('cvTplModal'); if (m) m.classList.add('hidden'); }
+  function useTemplate(id) {
+    const tpl = CV_TPL.find((t) => t.id === id);
+    if (!tpl) return;
+    if (S.running) { toast('工作流正在运行，等跑完再换模板'); return; }
+    const had = S.nodes.length;
+    buildTemplate(id, true);
+    closeTplModal();
+    toast('已套用「' + tpl.name + '」模板' + (tpl.tip ? '：' + tpl.tip : '') + (had ? '（原画布可撤销）' : ''));
+  }
+
+  // ---------------------------------------------------------------- 复制 / 粘贴节点
+  let clipNode = null;
+  function cloneNodeData(n) {
+    const d = {};
+    Object.keys(n.data || {}).forEach((k) => { d[k] = n.data[k]; });
+    return { type: n.type, data: d };
+  }
+  function addClonedNode(src, x, y) {
+    const n = addNode(src.type, x, y, src.data || {});
+    if (src.out) {
+      n.vers = Array.isArray(src.vers) ? JSON.parse(JSON.stringify(src.vers)) : [JSON.parse(JSON.stringify(src.out))];
+      n.vidx = Math.min(Number(src.vidx) || 0, n.vers.length - 1);
+      n.out = n.vers[n.vidx] || null;
+      n.status = 'ok'; n.note = src.note || '';
+      paintNode(n);
+    }
+    return n;
+  }
+  function duplicateNode(n) {
+    if (!n) return null;
+    const c = addClonedNode(n, n.x + 36, n.y + 36);
+    selectNode(c.id);
+    drawEdges(); save();
+    toast('已复制节点：参数与产物都保留，可改提示词再单独运行');
+    return c;
+  }
+  function copySelected() {
+    const n = S.sel ? nodeById(S.sel) : null;
+    if (!n) return false;
+    clipNode = cloneNodeData(n);
+    toast('已复制「' + TYPES[n.type].title + '」，按 Ctrl+V 粘贴');
+    return true;
+  }
+  function pasteCopied() {
+    if (!clipNode) return false;
+    const base = S.sel ? nodeById(S.sel) : null;
+    const c = addClonedNode(clipNode, base ? base.x + 48 : 160 + S.nodes.length * 20,
+                                     base ? base.y + 48 : 140 + S.nodes.length * 20);
+    selectNode(c.id); drawEdges(); save();
+    toast('已粘贴「' + TYPES[c.type].title + '」');
+    return true;
   }
 
   function fitsSoon() { setTimeout(fitView, 30); }

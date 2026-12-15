@@ -215,6 +215,8 @@ class PipelineConfig:
     resolution: str = VIDEO_RESOLUTION
     # 生成时是否把风格词拼进提示词（关掉则原样透传，追求与模型默认一致的出片）
     style_prefix: bool = True
+    # 多角色配音表：{角色名: 音色 id}。旁白每行「角色名：台词」按角色音色分轨合成
+    cast: dict[str, str] = field(default_factory=dict)
 
 
 def _auth(key: str) -> dict[str, str]:
@@ -429,6 +431,44 @@ def _to_data_uri(path: Path, mime: str = "image/png") -> str:
     return f"data:{mime};base64,{encoded}"
 
 
+_ROLE_LINE_RE = re.compile(r"^\s*[【\[]?\s*([^：:\[\]【】]{1,12}?)\s*[】\]]?\s*[：:]\s*(.+?)\s*$")
+
+
+def _clean_role_name(raw: str) -> str:
+    return re.sub(r"\s+", " ", str(raw or "")).strip(" 　:：【】[]")
+
+
+def split_voice_lines(text: str, cast: dict[str, str] | None,
+                       default_voice: str) -> list[tuple[str, str]]:
+    """把旁白拆成 [(voice, text)]：行首「角色名：台词」且角色表里配了音色时用角色音色，
+    其余行沿用默认音色；相邻且同一音色的行合并成一次合成，单音色旁白与原来完全一致。"""
+    lines = [ln.strip() for ln in str(text or "").replace("\r", "\n").split("\n") if ln.strip()]
+    if not lines:
+        return []
+    voices: dict[str, str] = {}
+    for k, v in (cast or {}).items():
+        name, vid = _clean_role_name(k), str(v or "").strip()
+        if name and vid:
+            voices[name] = vid
+    segs: list[tuple[str, str]] = []
+    for ln in lines:
+        m = _ROLE_LINE_RE.match(ln)
+        name = _clean_role_name(m.group(1)) if m else ""
+        if m and name in voices and m.group(2).strip():
+            segs.append((voices[name], m.group(2).strip()))
+        else:
+            segs.append((default_voice, ln))
+    merged: list[tuple[str, str]] = []
+    for vid, txt in segs:
+        if not txt:
+            continue
+        if merged and merged[-1][0] == vid:
+            merged[-1] = (vid, merged[-1][1] + "\n" + txt)
+        else:
+            merged.append((vid, txt))
+    return merged
+
+
 async def gen_audio(client: httpx.AsyncClient, cfg: PipelineConfig, scenes: list[Scene],
                     workdir: Path, cb: ProgressCB) -> None:
     if cfg.tone == "none":
@@ -440,41 +480,63 @@ async def gen_audio(client: httpx.AsyncClient, cfg: PipelineConfig, scenes: list
         return
     sem = asyncio.Semaphore(CONCURRENCY["audio"])
     done = 0
+    free = use_free(cfg.api_key, cfg.tts_model)
+
+    async def synth(voice: str, text: str, dest: Path, speed: float) -> None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if free:
+            await asyncio.to_thread(free_media.make_voice, dest, text)
+            return
+        payload = {
+            "model": cfg.tts_model,
+            "input": text,
+            "voice": voice or cfg.voice or TTS_VOICE,
+            "response_format": "mp3",
+        }
+        if speed and abs(speed - 1.0) > 0.01:
+            payload["speed"] = max(0.5, min(2.0, speed))
+        resp = await client.post(SF_BASE + "/audio/speech", json=payload,
+                                 headers=_auth(cfg.api_key), timeout=HTTP_TIMEOUT)
+        if resp.status_code == 402:
+            raise PipelineError("GENERATING_AUDIO", "账户余额不足，无法合成配音")
+        if not resp.is_success:
+            raise PipelineError("GENERATING_AUDIO", f"配音失败（{resp.status_code}）"
+                                + (("：" + _err_detail(resp)) if _err_detail(resp) else ""))
+        dest.write_bytes(resp.content)
 
     async def one(scene: Scene) -> None:
         nonlocal done
         async with sem:
             dest = workdir / f"audio-{scene.index}.mp3"
-            if use_free(cfg.api_key, cfg.tts_model):
-                await asyncio.to_thread(free_media.make_voice, dest, scene.narration)
-                scene.audio_path = dest
-                scene.audio_duration = media.duration_of(dest, scene.duration)
-                scene.duration = scene.audio_duration
-                done += 1
-                cb("GENERATING_AUDIO", f"已配音 {done}/{total} 段（免费）")
-                return
-            payload = {
-                "model": cfg.tts_model,
-                "input": scene.narration,
-                "voice": scene.voice or cfg.voice or TTS_VOICE,
-                "response_format": "mp3",
-            }
-            if scene.speed and abs(scene.speed - 1.0) > 0.01:
-                payload["speed"] = max(0.5, min(2.0, scene.speed))
-            resp = await client.post(SF_BASE + "/audio/speech", json=payload,
-                                     headers=_auth(cfg.api_key), timeout=HTTP_TIMEOUT)
-            if resp.status_code == 402:
-                raise PipelineError("GENERATING_AUDIO", "账户余额不足，无法合成配音")
-            if not resp.is_success:
-                raise PipelineError("GENERATING_AUDIO", f"配音失败（{resp.status_code}）"
-                                    + (("：" + _err_detail(resp)) if _err_detail(resp) else ""))
-            dest = workdir / f"audio-{scene.index}.mp3"
-            dest.write_bytes(resp.content)
+            fallback_voice = scene.voice or cfg.voice or TTS_VOICE
+            segs = split_voice_lines(scene.narration, getattr(cfg, "cast", None), fallback_voice) \
+                or [(fallback_voice, scene.narration)]
+            multi = len(segs) > 1
+            if not multi:
+                await synth(segs[0][0], segs[0][1], dest, scene.speed)
+            else:
+                # 多角色对白：每句按角色音色分别合成，再按顺序拼成这一幕的整轨配音
+                parts: list[Path] = []
+                for k, (voice, text) in enumerate(segs):
+                    part = workdir / "_tts" / f"audio-{scene.index}-p{k}.mp3"
+                    await synth(voice, text, part, scene.speed)
+                    parts.append(part)
+                await asyncio.to_thread(media.join_audio, parts, dest)
+                for p in parts:
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+                try:
+                    (workdir / "_tts").rmdir()
+                except OSError:
+                    pass
             scene.audio_path = dest
             scene.audio_duration = media.duration_of(dest, scene.duration)
             scene.duration = scene.audio_duration
             done += 1
-            cb("GENERATING_AUDIO", f"已配音 {done}/{total} 段")
+            cb("GENERATING_AUDIO", f"已配音 {done}/{total} 段"
+               + ("（免费）" if free else ("（多角色）" if multi else "")))
 
     await asyncio.gather(*[one(s) for s in todo])
 
