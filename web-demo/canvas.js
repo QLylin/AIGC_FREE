@@ -52,9 +52,19 @@
       (localStorage.getItem(KEY_STORE) || '') || (localStorage.getItem(LLM_KEY_STORE) || '');
   }
 
+  // 与创作台共用一套归属/自动入库设置：归属 uid 由创作台登录后写入 localStorage.aigc.owner
+  function libHeaders(extra) {
+    let owner = 'local', auto = '1';
+    try {
+      owner = localStorage.getItem('aigc.owner') || 'local';
+      auto = localStorage.getItem('aigc.assets.auto') === '0' ? '0' : '1';
+    } catch (_) { /* 无痕 */ }
+    return Object.assign({ 'X-Owner-Id': owner, 'X-Lib-Autosave': auto }, extra || {});
+  }
+
   async function api(path, body) {
     const res = await fetch(path, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      method: 'POST', headers: libHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(body || {}),
     });
     let data = {};
@@ -808,6 +818,103 @@
 
   function fitsSoon() { setTimeout(fitView, 30); }
 
+  // ---------------------------------------------------------------- 资产库
+  const CVLIB = { items: [], q: '' };
+
+  async function openCvLib() {
+    $('cvLib').classList.remove('hidden');
+    await loadCvLib();
+  }
+  function closeCvLib() { $('cvLib').classList.add('hidden'); }
+
+  function renderCvLib() {
+    const grid = $('cvLibGrid');
+    const sum = $('cvLibSum');
+    if (sum) sum.textContent = CVLIB.items.length
+      ? ('共 ' + CVLIB.items.length + ' 张 · 点「加入画布」生成已就绪的图像节点，可接到视频节点当首帧')
+      : '生成过的图会存在这里';
+    if (!CVLIB.items.length) {
+      grid.innerHTML = '<div class="cv-lib-empty">' + (CVLIB.q
+        ? '没有匹配「' + esc(CVLIB.q) + '」的图'
+        : '资产库还是空的：在画布或创作台生成一张图，就会自动存进来') + '</div>';
+      return;
+    }
+    grid.innerHTML = CVLIB.items.map((a) => {
+      const tags = [a.category_name || '图片'];
+      if (a.engine === 'free') tags.push('免费引擎'); else if (a.model) tags.push(a.model);
+      return '<article class="cv-lib-card" data-id="' + esc(a.id) + '">' +
+        '<div class="cv-lib-thumb"><img src="' + esc(a.url) + '" alt="" loading="lazy" />' +
+          (a.favorite ? '<span class="cv-lib-star" title="已收藏">★</span>' : '') + '</div>' +
+        '<p class="cv-lib-prompt" title="' + esc(a.prompt || '') + '">' + esc(a.prompt || a.label || '无提示词') + '</p>' +
+        '<div class="cv-lib-tags">' + tags.map((t) => '<span>' + esc(t) + '</span>').join('') + '</div>' +
+        '<button class="cv-lib-add" data-ladd="' + esc(a.id) + '">＋ 加入画布</button>' +
+        '</article>';
+    }).join('');
+  }
+
+  async function loadCvLib() {
+    const grid = $('cvLibGrid');
+    if (!grid) return;
+    grid.innerHTML = '<div class="cv-lib-empty">加载中…</div>';
+    try {
+      const qs = new URLSearchParams({ q: CVLIB.q || '', limit: '120' });
+      const res = await fetch('/api/library?' + qs.toString(), { cache: 'no-store', headers: libHeaders() });
+      let d = {};
+      try { d = await res.json(); } catch (_) { d = {}; }
+      if (!res.ok) throw new Error(d.detail || ('读取失败 ' + res.status));
+      CVLIB.items = d.items || [];
+      renderCvLib();
+    } catch (e) {
+      grid.innerHTML = '<div class="cv-lib-empty">资产库加载失败：' + esc(e.message || '未知错误') + '</div>';
+    }
+  }
+
+  async function addAssetToCanvas(id) {
+    const a = CVLIB.items.find((x) => x.id === id);
+    if (!a) return;
+    try {
+      const cid = await ensureCanvas();
+      const d = await api('/api/library/apply', { id, session_id: cid, kind: 'canvas' });
+      // 放到现有节点下方空位，避免盖在已有节点上；没有节点时才放在视野中心
+      let px, py;
+      if (S.nodes.length) {
+        px = Math.min(...S.nodes.map((x) => x.x));
+        py = Math.max(...S.nodes.map((x) => x.y + 260)) + 30;
+      } else {
+        const r = stage.getBoundingClientRect();
+        const p = toWorld(r.left + r.width * 0.5, r.top + r.height * 0.38);
+        px = p.x - 132; py = p.y - 80;
+      }
+      const n = addNode('image', px, py, { prompt: a.prompt || '', ratio: a.ratio || '16:9' });
+      n.out = { kind: 'image', url: d.url, file: d.file };
+      n.status = 'ok'; n.note = '来自资产库';
+      paintNode(n); drawEdges(); save(); fitsSoon();
+      closeCvLib();
+      toast('已加入画布：可连线到视频节点当首帧');
+    } catch (e) {
+      toast('加入画布失败：' + (e.message || '未知错误'), true);
+    }
+  }
+
+  function bindLibUI() {
+    if (!$('cvLibBtn')) return;
+    $('cvLibBtn').addEventListener('click', openCvLib);
+    $('cvLibClose').addEventListener('click', closeCvLib);
+    $('cvLib').addEventListener('click', (e) => {
+      if (e.target.closest('[data-lclose]')) closeCvLib();
+      const b = e.target.closest('[data-ladd]');
+      if (b && !b.disabled) addAssetToCanvas(b.dataset.ladd);
+    });
+    let libT = null;
+    $('cvLibSearch').addEventListener('input', (e) => {
+      clearTimeout(libT);
+      libT = setTimeout(() => { CVLIB.q = e.target.value.trim(); loadCvLib(); }, 260);
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !$('cvLib').classList.contains('hidden')) closeCvLib();
+    });
+  }
+
   function renderAll() {
     world.innerHTML = '';
     S.nodes.forEach(renderNode);
@@ -820,7 +927,7 @@
   // ---------------------------------------------------------------- 初始化
   async function loadConfig() {
     try {
-      const res = await fetch('/api/config', { cache: 'no-store' });
+      const res = await fetch('/api/config', { cache: 'no-store', headers: libHeaders() });
       S.cfg = await res.json();
     } catch (_) { S.cfg = null; }
     const mk = (id, opts) => {
@@ -846,6 +953,7 @@
       if (back) back.href = '/?sharecode=' + encodeURIComponent(SC);
     }
     bindToolbar();
+    bindLibUI();
     panZoom();
     await loadConfig();
     try { $('cvKey').value = localStorage.getItem(KEY_STORE) || ''; } catch (_) { /* 无痕 */ }

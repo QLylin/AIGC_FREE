@@ -155,16 +155,32 @@
     } catch (_) { return false; }
   }
 
+  // 资产库归属：线上用当前登录账号 uid，本机开发/未登录回落 local；画布页也从 localStorage 读同一个值
+  function ownerId() {
+    try {
+      const u = window.Cloud && Cloud.user && Cloud.user();
+      if (u && u.id) return String(u.id);
+    } catch (_) { /* 忽略 */ }
+    return store.get('aigc.owner', 'local') || 'local';
+  }
+  function libAutoOn() { return store.bool('aigc.assets.auto', true); }
+  function apiHeaders(extra) {
+    return Object.assign({
+      'X-Owner-Id': ownerId(),
+      'X-Lib-Autosave': libAutoOn() ? '1' : '0',
+    }, extra || {});
+  }
+
   async function postJson(path, body) {
     const res = await fetch(path, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      method: 'POST', headers: apiHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(body || {}),
     });
     return readJson(res, '请求失败');
   }
 
   async function getJson(path) {
-    const res = await fetch(path, { cache: 'no-store' });
+    const res = await fetch(path, { cache: 'no-store', headers: apiHeaders() });
     return readJson(res, '读取失败');
   }
 
@@ -1056,6 +1072,7 @@
       setCell(idx, 'image', 'ok', '已就绪');
       if (asset('videos', idx)) setCell(idx, 'video', 'stale', '首帧已换 · 建议重出');
       track('image', idx, d.image, { image_prompt: base, camera: s.camera || '', seed: s.seed || null }, '分镜首帧');
+      refreshAssetBadge();
       (d.candidates || []).forEach((c, k) => {
         track('card', idx, c.url, { image_prompt: (prompts && prompts[k]) || base, k: c.k }, '抽卡 ' + (c.k + 1));
       });
@@ -1083,6 +1100,7 @@
       paintImage(idx);
       setCell(idx, 'image', 'ok', '已就绪');
       track('endframe', idx, d.endframe, { end_prompt: prompt }, '分镜尾帧');
+      refreshAssetBadge();
       logLine('第 ' + idx + ' 幕尾帧完成，再生成镜头就会用首尾帧模式', 'ok');
       noteEngine(d, '第 ' + idx + ' 幕尾帧');
       return true;
@@ -1731,6 +1749,197 @@
     location.reload();
   };
 
+  // ---------------------------------------------------------------- 资产库（生成图沉淀）
+  const ASSET_FILTERS = [['all', '全部'], ['image', '分镜首帧'], ['card', '抽卡候选'],
+    ['endframe', '分镜尾帧'], ['canvas', '画布出图'], ['upload', '手动上传']];
+  const AST = { items: [], total: 0, counts: {}, cat: 'all', q: '', timer: null, confirmDel: '' };
+
+  async function refreshAssetBadge() {
+    try {
+      const d = await getJson('/api/library?limit=1');
+      AST.total = d.all_total || 0; AST.counts = d.counts || {};
+      const b = $('assetCount');
+      if (b) b.textContent = AST.total ? String(AST.total) : '';
+    } catch (_) { /* 离线或旧后端时忽略 */ }
+  }
+
+  function assetCardHtml(a) {
+    const tags = [a.category_name || '图片'];
+    tags.push(a.engine === 'free' ? '免费引擎' : (a.model || (a.engine === 'vendor' ? '真实模型' : 'AI 模型')));
+    if (a.ratio) tags.push(a.ratio);
+    const del = AST.confirmDel === a.id;
+    return '<article class="asset-card" data-id="' + esc(a.id) + '">' +
+      '<a class="asset-thumb" href="' + esc(a.url) + '" target="_blank" rel="noopener" title="新标签查看原图">' +
+        '<img src="' + esc(a.url) + '" alt="' + esc(a.label || '资产') + '" loading="lazy" />' +
+        (a.favorite ? '<span class="asset-star" title="已收藏">★</span>' : '') +
+      '</a>' +
+      '<div class="asset-body">' +
+        '<div class="asset-tags">' + tags.map((t) => '<span>' + esc(t) + '</span>').join('') + '</div>' +
+        '<p class="asset-prompt" title="' + esc(a.prompt || a.label || '') + '">' + esc(a.prompt || a.label || '无提示词') + '</p>' +
+        '<div class="asset-meta"><span>' + esc(a.source || '') + (a.scene_index ? ' · 第 ' + a.scene_index + ' 幕' : '') +
+          '</span><span>' + esc(fmtTime(a.created_at)) + '</span></div>' +
+        '<div class="asset-acts">' +
+          '<button class="asset-act primary" data-aact="ref" title="复制到当前创作当参考图，之后出图会参考它的风格/角色">设为参考图</button>' +
+          '<a class="asset-act" href="' + esc(a.url) + '" download="' + esc((a.label || 'asset') + '-' + a.id + '.png') + '">下载</a>' +
+          '<button class="asset-act" data-aact="copy">复制词</button>' +
+          '<button class="asset-act" data-aact="fav" title="收藏后不会被自动清理">' + (a.favorite ? '取消收藏' : '收藏') + '</button>' +
+          '<button class="asset-act danger' + (del ? ' confirm' : '') + '" data-aact="del">' + (del ? '确认删除？' : '删除') + '</button>' +
+        '</div>' +
+      '</div></article>';
+  }
+
+  function renderAssetFilters() {
+    const box = $('assetFilters');
+    if (!box) return;
+    box.innerHTML = ASSET_FILTERS.map(([k, t]) => {
+      const n = k === 'all' ? AST.total : (AST.counts[k] || 0);
+      return '<button class="asset-chip' + (AST.cat === k ? ' on' : '') + '" data-acat="' + k + '">' +
+        esc(t) + '<b>' + n + '</b></button>';
+    }).join('');
+  }
+
+  function renderAssets() {
+    renderAssetFilters();
+    const grid = $('assetGrid');
+    if (!grid) return;
+    const sum = $('assetSummary');
+    if (sum) sum.textContent = AST.total
+      ? ('共 ' + AST.total + ' 张，跨会话 / 重启后仍在，可设参考图、下载或删除')
+      : '生成过的图会自动储存在这里，跨会话、重启后仍在';
+    if (!AST.items.length) {
+      grid.innerHTML = '<div class="asset-empty">' + (AST.q || AST.cat !== 'all'
+        ? '这个筛选下没有图，换个分类或关键词试试'
+        : '资产库还是空的。生成一张首帧 / 抽卡 / 尾帧 / 画布出图，就会自动储存在这里。') + '</div>';
+      return;
+    }
+    grid.innerHTML = AST.items.map(assetCardHtml).join('');
+  }
+
+  async function loadAssets(showLoading) {
+    const grid = $('assetGrid');
+    if (!grid) return;
+    if (showLoading !== false) grid.innerHTML = '<div class="asset-empty">加载中…</div>';
+    AST.confirmDel = '';
+    try {
+      const qs = new URLSearchParams({ category: AST.cat, q: AST.q, limit: '150' });
+      const d = await getJson('/api/library?' + qs.toString());
+      AST.items = d.items || [];
+      AST.total = d.all_total || 0;
+      AST.counts = d.counts || {};
+      const b = $('assetCount'); if (b) b.textContent = AST.total ? String(AST.total) : '';
+      renderAssets();
+    } catch (e) {
+      grid.innerHTML = '<div class="asset-empty">资产库加载失败：' + esc(humanError(e)) + '</div>';
+    }
+  }
+
+  function openAssets() {
+    const m = $('assetModal'); if (!m) return;
+    m.classList.remove('hidden');
+    const a = $('assetAuto'); if (a) a.checked = libAutoOn();
+    const imp = $('assetImport'); if (imp) imp.classList.toggle('hidden', !S.sessionId);
+    loadAssets();
+  }
+  function closeAssets() { const m = $('assetModal'); if (m) m.classList.add('hidden'); }
+
+  async function assetApplyRef(id) {
+    try {
+      if (!S.sessionId) await ensureSession();
+      const d = await postJson('/api/library/apply', { id, session_id: S.sessionId, kind: 'ref' });
+      S.shots.refs = Object.assign({}, S.shots.refs, { main: { name: d.file, url: d.url, t: Date.now() } });
+      if (typeof reRenderBoard === 'function') reRenderBoard();
+      toast('已设为参考图：之后生成的画面会参考这张图');
+      logLine('从资产库设为参考图');
+    } catch (e) { toast('设为参考图失败：' + humanError(e), true); }
+  }
+
+  async function assetClick(id, act) {
+    const it = AST.items.find((x) => x.id === id);
+    if (!it) return;
+    if (act === 'ref') { assetApplyRef(id); return; }
+    if (act === 'copy') {
+      const txt = it.prompt || it.label || '';
+      try { await navigator.clipboard.writeText(txt); toast('提示词已复制'); }
+      catch (_) { toast('复制失败，请手动复制提示词', true); }
+      return;
+    }
+    if (act === 'fav') {
+      try {
+        const d = await postJson('/api/library/favorite', { id });
+        it.favorite = Boolean(d.item && d.item.favorite);
+        renderAssets();
+        toast(it.favorite ? '已收藏，不会被自动清理' : '已取消收藏');
+      } catch (e) { toast('操作失败：' + humanError(e), true); }
+      return;
+    }
+    if (act === 'del') {
+      if (AST.confirmDel !== id) {
+        AST.confirmDel = id; renderAssets();
+        toast('再点一次「确认删除？」才会删除');
+        return;
+      }
+      try {
+        await postJson('/api/library/delete', { id });
+        AST.confirmDel = '';
+        toast('已从资产库删除');
+        loadAssets(false);
+      } catch (e) { toast('删除失败：' + humanError(e), true); }
+    }
+  }
+
+  async function assetImportSession() {
+    if (!S.sessionId) { toast('当前还没有生成过图片', true); return; }
+    try {
+      const d = await postJson('/api/library/import-session?session_id=' + encodeURIComponent(S.sessionId), {});
+      toast(d.added ? ('已补存 ' + d.added + ' 张到资产库') : '当前会话的图都已在资产库里');
+      loadAssets(false);
+    } catch (e) { toast('补存失败：' + humanError(e), true); }
+  }
+
+  async function assetUploadFiles(files) {
+    const list = Array.from(files || []);
+    if (!list.length) return;
+    let ok = 0;
+    for (const f of list) {
+      try {
+        const fd = new FormData(); fd.append('file', f);
+        const res = await fetch('/api/library/upload', { method: 'POST', body: fd, headers: apiHeaders() });
+        await readJson(res, '上传失败');
+        ok += 1;
+      } catch (e) { toast('上传 ' + f.name + ' 失败：' + humanError(e), true); }
+    }
+    if (ok) { toast('已存入资产库 ' + ok + ' 张'); loadAssets(false); }
+  }
+
+  function bindAssets() {
+    if (!$('assetModal')) return;
+    $('openAssets').addEventListener('click', openAssets);
+    $('assetClose').addEventListener('click', closeAssets);
+    $('assetModal').addEventListener('click', (e) => { if (e.target.closest('[data-aclose]')) closeAssets(); });
+    $('assetFilters').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-acat]'); if (!b) return;
+      AST.cat = b.dataset.acat; loadAssets();
+    });
+    $('assetSearch').addEventListener('input', (e) => {
+      clearTimeout(AST.timer);
+      AST.timer = setTimeout(() => { AST.q = e.target.value.trim(); loadAssets(); }, 260);
+    });
+    $('assetAuto').addEventListener('change', (e) => {
+      store.set('aigc.assets.auto', e.target.checked ? '1' : '0');
+      toast(e.target.checked ? '已开启：生成图片会自动存入资产库' : '已关闭自动存入：可在资产库里手动补存当前会话图片');
+    });
+    $('assetImport').addEventListener('click', assetImportSession);
+    $('assetUpload').addEventListener('change', (e) => { assetUploadFiles(e.target.files); e.target.value = ''; });
+    $('assetGrid').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-aact]'); if (!btn) return;
+      const card = btn.closest('.asset-card'); if (!card) return;
+      assetClick(card.dataset.id, btn.dataset.aact);
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && $('assetModal') && !$('assetModal').classList.contains('hidden')) closeAssets();
+    });
+  }
+
   // ---------------------------------------------------------------- 面板
   function openTab(name) {
     document.querySelectorAll('.panel-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
@@ -1758,7 +1967,7 @@
     const fd = new FormData();
     fd.append('file', f);
     try {
-      const res = await fetch('/api/upload/' + S.sessionId + '?kind=' + kind, { method: 'POST', body: fd });
+      const res = await fetch('/api/upload/' + S.sessionId + '?kind=' + kind, { method: 'POST', body: fd, headers: apiHeaders() });
       const d = await readJson(res, '上传失败');
       if (kind === 'bgm') {
         S.shots.meta = S.shots.meta || {};
@@ -1827,11 +2036,13 @@
         const u = sess && sess.user;
         const n = $('userName');
         if (n) n.textContent = u ? (u.name || u.phone || u.email || '创作者') : '';
-        if (u) { loadLibrary(); }
+        if (u && u.id) store.set('aigc.owner', String(u.id));
+        if (u) { loadLibrary(); refreshAssetBadge(); }
       }
     });
     const sess = await window.Cloud.whenReady();
     if (!sess) return; // 未登录：登录页保持可见，创作台不初始化
+    if (sess.user && sess.user.id) store.set('aigc.owner', String(sess.user.id));
 
     const online = await backendAlive();
     S.backendOk = online;
@@ -1860,6 +2071,7 @@
     renderTaskStages(-1, '');
     updatePills();
     renderThread(true);
+    refreshAssetBadge();
 
     if (!online) {
       $('mainSub').textContent = '后端未运行 · 当前只是页面，无法生成';
@@ -1985,6 +2197,7 @@
     $('btnGenerate').addEventListener('click', runAll);
     $('openGallery').addEventListener('click', () => { openTab('progress'); showPanel(true); loadGallery(); });
     $('galleryRefresh').addEventListener('click', loadGallery);
+    bindAssets();
 
     // 空格：成片播放/暂停；Esc：收起面板
     document.addEventListener('keydown', (e) => {

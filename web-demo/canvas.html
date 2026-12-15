@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>画布工作流 · 智绘工坊</title>
-<link rel="stylesheet" href="./canvas.css?v=20261218a" />
+<link rel="stylesheet" href="./canvas.css?v=20261218e" />
 </head>
 <body>
 <header class="cv-top">
@@ -39,6 +39,8 @@
   <div class="dock-head">一键模板</div>
   <button class="dock-item tpl" data-tpl="t2v"><i class="di di-tpl">▶</i><span>文生视频<small>文本→图像→视频</small></span></button>
   <button class="dock-item tpl" data-tpl="i2v"><i class="di di-tpl">▣</i><span>图生视频<small>图像→视频（含尾帧）</small></span></button>
+  <div class="dock-head">资产</div>
+  <button class="dock-item" id="cvLibBtn" title="资产库：生成过的图都在这里，可一键加入画布当首帧"><i class="di di-lib">库</i><span>资产库<small>用已存的图</small></span></button>
   <div class="dock-foot">
     <label class="dock-key"><span>媒体密钥</span>
       <input id="cvKey" type="password" placeholder="留空=本地免费模型" autocomplete="off" />
@@ -63,8 +65,22 @@
   </div>
 </div>
 
+<div class="cv-lib hidden" id="cvLib" role="dialog" aria-modal="true" aria-label="资产库">
+  <div class="cv-lib-mask" data-lclose="1"></div>
+  <div class="cv-lib-sheet">
+    <header class="cv-lib-head">
+      <div class="cv-lib-title"><b>资产库</b><span id="cvLibSum">生成过的图会存在这里</span></div>
+      <div class="cv-lib-tools">
+        <input id="cvLibSearch" type="search" placeholder="搜提示词 / 模型…" />
+        <button class="cv-btn" id="cvLibClose" title="关闭">关闭</button>
+      </div>
+    </header>
+    <div class="cv-lib-grid" id="cvLibGrid"><div class="cv-lib-empty">加载中…</div></div>
+  </div>
+</div>
+
 <div class="cv-toast" id="cvToast"></div>
 
-<script src="./canvas.js?v=20261218d"></script>
+<script src="./canvas.js?v=20261218e"></script>
 </body>
 </html>

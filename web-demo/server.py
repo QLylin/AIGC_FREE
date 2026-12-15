@@ -29,6 +29,7 @@ import logging
 import os
 import re
 import shutil
+import threading
 import time
 import unicodedata
 import uuid
@@ -591,6 +592,215 @@ async def gallery():
     }
 
 
+# ---------------------------------------------------------------- 资产库接口
+class LibSaveIn(BaseModel):
+    session_id: str = ""
+    file: str = ""
+    prompt: str = ""
+    label: str = ""
+    category: str = ""
+    engine: str = ""
+    model: str = ""
+    ratio: str = ""
+
+
+class LibIdIn(BaseModel):
+    id: str = ""
+    favorite: bool | None = None
+
+
+class LibApplyIn(BaseModel):
+    id: str = ""
+    session_id: str = ""
+    kind: str = "ref"          # ref = 创作台参考图；canvas = 复制进画布目录当图像节点
+
+
+@app.get("/api/library")
+async def library_list(request: Request, category: str = "", q: str = "", limit: int = 0):
+    owner = _owner_id(request)
+    items = [e for e in _lib_read() if e.get("owner") == owner]
+    counts: dict[str, int] = {}
+    for e in items:
+        key = e.get("category") or "image"
+        counts[key] = counts.get(key, 0) + 1
+    kw = (q or "").strip().lower()
+    out = []
+    for e in sorted(items, key=lambda x: x.get("created_at") or 0, reverse=True):
+        if category and category != "all" and e.get("category") != category:
+            continue
+        if kw and not any(kw in str(e.get(f) or "").lower()
+                          for f in ("prompt", "label", "model", "source")):
+            continue
+        out.append(_lib_public(e))
+    total = len(out)
+    if limit and limit > 0:
+        out = out[:limit]
+    return {"items": out, "total": total, "all_total": len(items), "counts": counts,
+            "max": LIB_MAX_PER_OWNER, "categories": LIB_CATEGORIES}
+
+
+@app.get("/api/library/file/{aid}")
+async def library_file(aid: str):
+    if not re.fullmatch(r"as-[a-f0-9]{8,20}", aid):
+        raise HTTPException(404, "资产不存在或已删除")
+    hit = next((e for e in _lib_read() if e.get("id") == aid), None)
+    if not hit:
+        raise HTTPException(404, "资产不存在或已删除")
+    path = LIB_DIR / Path(hit.get("file", "")).name
+    if not path.is_file():
+        raise HTTPException(404, "资产文件已丢失")
+    media = "image/jpeg" if path.suffix.lower() in (".jpg", ".jpeg") else "image/png"
+    return FileResponse(path, media_type=media,
+                        headers={"Cache-Control": "public, max-age=86400, immutable"})
+
+
+@app.post("/api/library/save")
+async def library_save(req: LibSaveIn, request: Request):
+    """手动把当前会话里已生成的一张图存入资产库（自动存入关闭时用，或补存旧图）。"""
+    d = _lib_source_dir(req.session_id)
+    name = Path(req.file or "").name
+    src = (d / name) if (d and name) else None
+    if not d or not src or not src.is_file():
+        raise HTTPException(404, "找不到要保存的图片，先生成一次")
+    cat = req.category if req.category in LIB_CATEGORIES else "image"
+    entry = _lib_add(src, request, prompt=req.prompt, category=cat,
+                     label=req.label or LIB_CATEGORIES.get(cat, "图片"), source="创作台",
+                     engine=req.engine, model=req.model, ratio=req.ratio,
+                     session_id=d.name, origin=_lib_origin(d, src))
+    if not entry:
+        raise HTTPException(500, "写入资产库失败")
+    return {"ok": True, "item": entry}
+
+
+@app.post("/api/library/import-session")
+async def library_import_session(request: Request, session_id: str = ""):
+    """把某个会话里已经出过的图（首帧/候选/尾帧）一次性补存进资产库。"""
+    d = _lib_source_dir(session_id)
+    if not d:
+        raise HTTPException(404, "会话不存在或已过期")
+    info = _scan_assets(d)
+    added = 0
+    for k, a in (info.get("images") or {}).items():
+        before = {e.get("origin") for e in _lib_read() if e.get("owner") == _owner_id(request)}
+        _lib_add(d / a["name"], request, prompt=(info.get("meta") or {}).get("scene", {}).get(k, {}).get("image_prompt", ""),
+                 category="image", label="分镜首帧", ratio="", scene_index=int(k),
+                 session_id=d.name, origin=_lib_origin(d, d / a["name"]))
+        after = {e.get("origin") for e in _lib_read() if e.get("owner") == _owner_id(request)}
+        if after - before:
+            added += 1
+    for k, a in (info.get("endframes") or {}).items():
+        before = {e.get("origin") for e in _lib_read() if e.get("owner") == _owner_id(request)}
+        _lib_add(d / a["name"], request, prompt=(info.get("meta") or {}).get("scene", {}).get(k, {}).get("end_prompt", ""),
+                 category="endframe", label="分镜尾帧", scene_index=int(k),
+                 session_id=d.name, origin=_lib_origin(d, d / a["name"]))
+        after = {e.get("origin") for e in _lib_read() if e.get("owner") == _owner_id(request)}
+        if after - before:
+            added += 1
+    for k, lst in (info.get("candidates") or {}).items():
+        for c in lst:
+            before = {e.get("origin") for e in _lib_read() if e.get("owner") == _owner_id(request)}
+            _lib_add(d / c["name"], request, prompt="", category="card",
+                     label=f"抽卡候选 {int(c.get('k') or 0) + 1}", scene_index=int(k),
+                     session_id=d.name, origin=_lib_origin(d, d / c["name"]))
+            after = {e.get("origin") for e in _lib_read() if e.get("owner") == _owner_id(request)}
+            if after - before:
+                added += 1
+    total = len([e for e in _lib_read() if e.get("owner") == _owner_id(request)])
+    return {"ok": True, "added": added, "total": total}
+
+
+@app.post("/api/library/upload")
+async def library_upload(request: Request, file: UploadFile = File(...), prompt: str = ""):
+    """从本机上传一张图存入资产库。"""
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "文件是空的")
+    if len(data) > 20 * 1024 * 1024:
+        raise HTTPException(400, "图片过大（上限 20MB）")
+    ext = Path(file.filename or "upload.png").suffix.lower()
+    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+        raise HTTPException(400, "只支持 png / jpg / webp 图片")
+    with _lib_lock:
+        LIB_DIR.mkdir(parents=True, exist_ok=True)
+        aid = "as-" + uuid.uuid4().hex[:12]
+        name = aid + ext
+        (LIB_DIR / name).write_bytes(data)
+        items = _lib_read()
+        entry = {
+            "id": aid, "owner": _owner_id(request), "file": name, "origin": f"upload/{name}",
+            "prompt": (prompt or Path(file.filename or "").stem)[:600], "label": "手动上传",
+            "category": "upload", "source": "上传", "engine": "", "model": "",
+            "ratio": "", "session_id": "", "scene_index": None,
+            "created_at": time.time(), "bytes": len(data), "favorite": False,
+        }
+        items.append(entry)
+        mine = [e for e in items if e.get("owner") == entry["owner"]]
+        if len(mine) > LIB_MAX_PER_OWNER:
+            drop = sorted([e for e in mine if not e.get("favorite")],
+                          key=lambda e: e.get("created_at") or 0)[:len(mine) - LIB_MAX_PER_OWNER]
+            drop_ids = {e["id"] for e in drop}
+            for e in drop:
+                try:
+                    (LIB_DIR / Path(e.get("file", "")).name).unlink(missing_ok=True)
+                except Exception:  # noqa: BLE001
+                    pass
+            items = [e for e in items if e.get("id") not in drop_ids]
+        _lib_write(items)
+        return {"ok": True, "item": _lib_public(entry)}
+
+
+@app.post("/api/library/delete")
+async def library_delete(req: LibIdIn, request: Request):
+    owner = _owner_id(request)
+    with _lib_lock:
+        items = _lib_read()
+        hit = next((e for e in items if e.get("id") == req.id and e.get("owner") == owner), None)
+        if not hit:
+            raise HTTPException(404, "资产不存在或已删除")
+        items = [e for e in items if e.get("id") != req.id]
+        _lib_write(items)
+        try:
+            (LIB_DIR / Path(hit.get("file", "")).name).unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001
+            pass
+    return {"ok": True, "id": req.id}
+
+
+@app.post("/api/library/favorite")
+async def library_favorite(req: LibIdIn, request: Request):
+    owner = _owner_id(request)
+    with _lib_lock:
+        items = _lib_read()
+        hit = next((e for e in items if e.get("id") == req.id and e.get("owner") == owner), None)
+        if not hit:
+            raise HTTPException(404, "资产不存在或已删除")
+        hit["favorite"] = (not bool(hit.get("favorite"))) if req.favorite is None else bool(req.favorite)
+        _lib_write(items)
+        return {"ok": True, "item": _lib_public(hit)}
+
+
+@app.post("/api/library/apply")
+async def library_apply(req: LibApplyIn, request: Request):
+    """把资产用起来：ref → 复制为会话参考图 ref.png；canvas → 复制进画布目录当图像节点。"""
+    hit = _lib_find(request, req.id)
+    if not hit:
+        raise HTTPException(404, "资产不存在或已删除")
+    src = LIB_DIR / Path(hit.get("file", "")).name
+    if not src.is_file():
+        raise HTTPException(404, "资产文件已丢失")
+    d = _lib_source_dir(req.session_id)
+    if not d:
+        raise HTTPException(404, "会话不存在或已过期，请先新建创作/画布")
+    if (req.kind or "ref") == "canvas":
+        dest = d / f"lib-{hit['id']}.png"
+        shutil.copyfile(src, dest)
+        return {"ok": True, "file": dest.name, "url": _asset_url(d.name, dest.name),
+                "prompt": hit.get("prompt") or "", "ratio": hit.get("ratio") or "16:9"}
+    dest = d / "ref.png"
+    shutil.copyfile(src, dest)
+    return {"ok": True, "file": dest.name, "url": _asset_url(d.name, dest.name)}
+
+
 @app.get("/api/config")
 async def config():
     return {
@@ -747,6 +957,146 @@ def _video_url(sid: str, meta: dict, parts: list[Path]) -> str:
     return f"/api/asset/{sid}/{name}?p={len(parts)}&v={int(meta.get('video_ts') or 0)}"
 
 
+# ---------------------------------------------------------------- 资产库（生成图沉淀）
+# 文生图/抽卡/尾帧/画布出图的产物统一复制一份到 WORK_ROOT/_assets，按 X-Owner-Id 隔离
+# （线上传当前登录账号 uid，本机开发为 local）。生成接口自动入库，前端可关掉自动存入。
+LIB_DIR = WORK_ROOT / "_assets"
+LIB_INDEX = LIB_DIR / "index.json"
+LIB_MAX_PER_OWNER = 300
+LIB_CATEGORIES = {"image": "分镜首帧", "card": "抽卡候选", "endframe": "分镜尾帧",
+                  "canvas": "画布出图", "upload": "手动上传"}
+_lib_lock = threading.Lock()
+
+
+def _owner_id(request: Request) -> str:
+    raw = (request.headers.get("x-owner-id") or "local").strip()
+    return re.sub(r"[^A-Za-z0-9_-]", "", raw)[:64] or "local"
+
+
+def _lib_autosave(request: Request) -> bool:
+    return (request.headers.get("x-lib-autosave") or "1").strip() != "0"
+
+
+def _lib_read() -> list[dict]:
+    if not LIB_INDEX.is_file():
+        return []
+    try:
+        data = json.loads(LIB_INDEX.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:  # noqa: BLE001
+        logger.warning("资产库索引损坏，已按空库处理")
+        return []
+
+
+def _lib_write(items: list[dict]) -> None:
+    LIB_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = LIB_INDEX.with_name(".index.tmp")
+    tmp.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(LIB_INDEX)
+
+
+def _lib_public(e: dict) -> dict:
+    cat = e.get("category") or "image"
+    return {
+        "id": e.get("id"), "url": f"/api/library/file/{e.get('id')}",
+        "prompt": e.get("prompt") or "", "label": e.get("label") or "",
+        "category": cat, "category_name": LIB_CATEGORIES.get(cat, "图片"),
+        "source": e.get("source") or "创作台",
+        "engine": e.get("engine") or "", "model": e.get("model") or "",
+        "ratio": e.get("ratio") or "", "session_id": e.get("session_id") or "",
+        "scene_index": e.get("scene_index"),
+        "created_at": e.get("created_at") or 0, "bytes": e.get("bytes") or 0,
+        "favorite": bool(e.get("favorite")),
+    }
+
+
+def _lib_origin(d: Path, p: Path) -> str:
+    """来源指纹：同一文件被重新生成覆盖（mtime 变化）时视为新图，可重复入库。"""
+    try:
+        ns = p.stat().st_mtime_ns
+    except OSError:
+        ns = 0
+    return f"{d.name}/{p.name}@{ns}"
+
+
+def _lib_add(src: Path, request: Request, *, prompt: str = "", category: str = "image",
+             label: str = "", source: str = "创作台", engine: str = "", model: str = "",
+             ratio: str = "", session_id: str = "", scene_index: int | None = None,
+             origin: str = "") -> dict | None:
+    if not src.is_file():
+        return None
+    owner = _owner_id(request)
+    origin = origin or _lib_origin(src.parent, src)
+    with _lib_lock:
+        items = _lib_read()
+        for e in items:
+            if e.get("owner") == owner and origin and e.get("origin") == origin:
+                return _lib_public(e)
+        LIB_DIR.mkdir(parents=True, exist_ok=True)
+        aid = "as-" + uuid.uuid4().hex[:12]
+        ext = src.suffix.lower() if src.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") else ".png"
+        name = aid + ext
+        try:
+            shutil.copyfile(src, LIB_DIR / name)
+        except Exception:  # noqa: BLE001
+            logger.warning("资产库复制文件失败：%s", src, exc_info=True)
+            return None
+        entry = {
+            "id": aid, "owner": owner, "file": name, "origin": origin,
+            "prompt": (prompt or "").strip()[:600], "label": (label or "").strip()[:40],
+            "category": category if category in LIB_CATEGORIES else "image",
+            "source": source, "engine": engine, "model": model, "ratio": ratio,
+            "session_id": session_id, "scene_index": scene_index,
+            "created_at": time.time(), "bytes": (LIB_DIR / name).stat().st_size,
+            "favorite": False,
+        }
+        items.append(entry)
+        mine = [e for e in items if e.get("owner") == owner]
+        if len(mine) > LIB_MAX_PER_OWNER:
+            # 超出上限时清理最旧的未收藏项，收藏的保留
+            drop = sorted([e for e in mine if not e.get("favorite")],
+                          key=lambda e: e.get("created_at") or 0)[:len(mine) - LIB_MAX_PER_OWNER]
+            drop_ids = {e["id"] for e in drop}
+            for e in drop:
+                try:
+                    (LIB_DIR / Path(e.get("file", "")).name).unlink(missing_ok=True)
+                except Exception:  # noqa: BLE001
+                    pass
+            items = [e for e in items if e.get("id") not in drop_ids]
+        _lib_write(items)
+        return _lib_public(entry)
+
+
+def _lib_find(request: Request, aid: str) -> dict | None:
+    owner = _owner_id(request)
+    for e in _lib_read():
+        if e.get("id") == aid and e.get("owner") == owner:
+            return e
+    return None
+
+
+def _lib_source_dir(session_id: str) -> Path | None:
+    if not session_id or not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", session_id):
+        return None
+    d = WORK_ROOT / session_id
+    return d if d.is_dir() else None
+
+
+def _lib_save_generated(d: Path, request: Request, file_path: Path, *, prompt: str,
+                        category: str, label: str, engine: str = "", model: str = "",
+                        ratio: str = "", scene_index: int | None = None,
+                        source: str = "创作台") -> None:
+    """生成接口的自动入库钩子：失败只记日志，绝不影响出图响应。"""
+    if not _lib_autosave(request):
+        return
+    try:
+        _lib_add(file_path, request, prompt=prompt, category=category, label=label,
+                 source=source, engine=engine, model=model, ratio=ratio,
+                 session_id=d.name, scene_index=scene_index, origin=_lib_origin(d, file_path))
+    except Exception:  # noqa: BLE001
+        logger.warning("资产库自动入库失败", exc_info=True)
+
+
 @app.post("/api/session")
 async def create_session(req: SessionIn):
     sid = uuid.uuid4().hex[:12]
@@ -823,7 +1173,7 @@ def _remember(d: Path, idx: int, **kw) -> dict:
 
 
 @app.post("/api/shot/image")
-async def shot_image(req: ShotIn):
+async def shot_image(req: ShotIn, request: Request):
     """生成一幕的首帧。prompts 多于 1 条时视为抽卡，每条约一张候选。"""
     d = _session_dir(req.session_id)
     if not d:
@@ -856,15 +1206,27 @@ async def shot_image(req: ShotIn):
         raise HTTPException(400, str(exc))
 
     info = _scan_assets(d)
+    eng, mdl = pipeline.engine_of(cfg, "image"), cfg.image_model
+    main = info["images"].get(str(req.index))
+    if main:
+        _lib_save_generated(d, request, d / main["name"], prompt=prompts[0], category="image",
+                            label="分镜首帧", engine=eng, model=mdl, ratio=cfg.ratio,
+                            scene_index=req.index)
+    for c in info["candidates"].get(str(req.index), []):
+        k = int(c.get("k") or 0)
+        _lib_save_generated(d, request, d / c["name"],
+                            prompt=prompts[k] if k < len(prompts) else prompts[0],
+                            category="card", label=f"抽卡候选 {k + 1}", engine=eng,
+                            model=mdl, ratio=cfg.ratio, scene_index=req.index)
     return {"ok": True, "index": req.index,
-            "engine": pipeline.engine_of(cfg, "image"), "model": cfg.image_model,
-            "image": info["images"].get(str(req.index)),
+            "engine": eng, "model": mdl,
+            "image": main,
             "candidates": info["candidates"].get(str(req.index), []),
             "prompts": prompts}
 
 
 @app.post("/api/shot/endframe")
-async def shot_endframe(req: ShotIn):
+async def shot_endframe(req: ShotIn, request: Request):
     """生成尾帧：首尾帧模式能让镜头的落点可控，不再是随机漂移。"""
     d = _session_dir(req.session_id)
     if not d:
@@ -884,8 +1246,12 @@ async def shot_endframe(req: ShotIn):
     except PipelineError as exc:
         raise HTTPException(400, str(exc))
     info = _scan_assets(d)
+    eng, mdl = pipeline.engine_of(cfg, "image"), cfg.image_model
+    _lib_save_generated(d, request, d / f"img-{req.index}-end.png", prompt=prompt,
+                        category="endframe", label="分镜尾帧", engine=eng, model=mdl,
+                        ratio=cfg.ratio, scene_index=req.index)
     return {"ok": True, "index": req.index,
-            "engine": pipeline.engine_of(cfg, "image"), "model": cfg.image_model,
+            "engine": eng, "model": mdl,
             "endframe": info["endframes"].get(str(req.index))}
 
 
@@ -1260,7 +1626,7 @@ async def canvas_new():
 
 
 @app.post("/api/canvas/node")
-async def canvas_node(req: CanvasNodeIn):
+async def canvas_node(req: CanvasNodeIn, request: Request):
     """执行画布里的一个节点：一次只做一件事，前端串起来就是工作流。"""
     d = _session_dir(req.canvas_id)
     if not d:
@@ -1279,8 +1645,12 @@ async def canvas_node(req: CanvasNodeIn):
                 await pipeline._fetch_image(client, cfg, prompt, dest, seed=req.seed)
         except pipeline.PipelineError as exc:
             raise HTTPException(400, str(exc))
+        eng = pipeline.engine_of(cfg, "image")
+        _lib_save_generated(d, request, dest, prompt=prompt, category="canvas",
+                            label="画布出图", source="画布", engine=eng,
+                            model=cfg.image_model, ratio=cfg.ratio)
         return {"url": _asset_url(d.name, dest.name), "file": dest.name,
-                "engine": pipeline.engine_of(cfg, "image"), "model": cfg.image_model}
+                "engine": eng, "model": cfg.image_model}
 
     if kind == "audio":
         dest = d / _node_name(req, "mp3")
