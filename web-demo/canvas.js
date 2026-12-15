@@ -62,11 +62,29 @@
     return Object.assign({ 'X-Owner-Id': owner, 'X-Lib-Autosave': auto }, extra || {});
   }
 
+  // 网关/沙箱重启窗口里可能返回纯文本 404/502/503，退避重试，避免把瞬断当成接口不存在
+  function cvTransient(res) {
+    if (!res || !(res.status === 404 || res.status === 502 || res.status === 503 || res.status === 504)) return false;
+    return !((res.headers.get('content-type') || '').toLowerCase().includes('json'));
+  }
+  async function cvFetch(path, opts, retries) {
+    const left = retries == null ? 2 : retries;
+    let res = null, lastErr = null;
+    for (let i = 0; i <= left; i++) {
+      try { res = await fetch(path, opts); lastErr = null; } catch (e) { res = null; lastErr = e; }
+      if (res && !cvTransient(res)) return res;
+      if (res && res.body && res.body.cancel) { try { res.body.cancel(); } catch (_) {} }
+      if (i < left) await new Promise((r) => setTimeout(r, 500 * (i + 1)));
+    }
+    if (res) return res;
+    throw lastErr || new Error('网络请求失败');
+  }
+
   async function api(path, body) {
-    const res = await fetch(path, {
+    const res = await cvFetch(path, {
       method: 'POST', headers: libHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(body || {}),
-    });
+    }, 1);
     let data = {};
     try { data = await res.json(); } catch (_) { /* 忽略非 JSON */ }
     if (!res.ok) {
@@ -858,14 +876,15 @@
     grid.innerHTML = '<div class="cv-lib-empty">加载中…</div>';
     try {
       const qs = new URLSearchParams({ q: CVLIB.q || '', limit: '120' });
-      const res = await fetch('/api/library?' + qs.toString(), { cache: 'no-store', headers: libHeaders() });
+      const res = await cvFetch('/api/library?' + qs.toString(), { cache: 'no-store', headers: libHeaders() }, 3);
       let d = {};
       try { d = await res.json(); } catch (_) { d = {}; }
       if (!res.ok) throw new Error(d.detail || ('读取失败 ' + res.status));
       CVLIB.items = d.items || [];
       renderCvLib();
     } catch (e) {
-      grid.innerHTML = '<div class="cv-lib-empty">资产库加载失败：' + esc(e.message || '未知错误') + '</div>';
+      grid.innerHTML = '<div class="cv-lib-empty">资产库加载失败：' + esc(e.message || '未知错误') +
+        '<br><button class="cv-lib-add" data-lretry="1" style="margin-top:8px">重新加载</button></div>';
     }
   }
 
@@ -902,6 +921,7 @@
     $('cvLibClose').addEventListener('click', closeCvLib);
     $('cvLib').addEventListener('click', (e) => {
       if (e.target.closest('[data-lclose]')) closeCvLib();
+      if (e.target.closest('[data-lretry]')) { loadCvLib(); return; }
       const b = e.target.closest('[data-ladd]');
       if (b && !b.disabled) addAssetToCanvas(b.dataset.ladd);
     });

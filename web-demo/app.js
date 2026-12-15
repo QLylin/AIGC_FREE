@@ -134,7 +134,7 @@
     }
     const text = (await res.text().catch(() => '')).trim();
     if (res.status === 405) throw new Error(OFFLINE_MSG);
-    if (res.status === 404) throw new Error('接口不存在（404）：' + (text.slice(0, 40) || OFFLINE_MSG));
+    if (res.status === 404) throw new Error('接口不存在（404）：' + (text.slice(0, 40) || OFFLINE_MSG) + '（服务可能刚更新正在重启，请稍后重试）');
     if (!res.ok) throw new Error(fallbackMsg || ('请求失败（' + res.status + '）' + (text ? '：' + text.slice(0, 60) : '')));
     throw new Error('后端返回的不是 JSON：' + (text.slice(0, 60) || '空响应'));
   }
@@ -171,16 +171,40 @@
     }, extra || {});
   }
 
+  // 网关/沙箱刚重启或发布切换中，接口可能短暂返回纯文本 404/502/503（不是后端的 JSON 错误），自动退避重试
+  function isTransientRes(res) {
+    if (!res || !(res.status === 404 || res.status === 502 || res.status === 503 || res.status === 504)) return false;
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    return !ct.includes('json');
+  }
+  async function apiFetch(path, opts, retries) {
+    const left = retries == null ? 2 : retries;
+    let res = null, lastErr = null;
+    for (let i = 0; i <= left; i++) {
+      try {
+        res = await fetch(path, opts);
+        lastErr = null;
+      } catch (e) {
+        res = null; lastErr = e;
+      }
+      if (res && !isTransientRes(res)) return res;
+      if (res && res.body && res.body.cancel) { try { res.body.cancel(); } catch (_) {} }
+      if (i < left) await new Promise((r) => setTimeout(r, 500 * (i + 1)));
+    }
+    if (res) return res;
+    throw lastErr || new Error('网络请求失败');
+  }
+
   async function postJson(path, body) {
-    const res = await fetch(path, {
+    const res = await apiFetch(path, {
       method: 'POST', headers: apiHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(body || {}),
-    });
+    }, 1);
     return readJson(res, '请求失败');
   }
 
   async function getJson(path) {
-    const res = await fetch(path, { cache: 'no-store', headers: apiHeaders() });
+    const res = await apiFetch(path, { cache: 'no-store', headers: apiHeaders() }, 3);
     return readJson(res, '读取失败');
   }
 
@@ -1829,7 +1853,12 @@
       const b = $('assetCount'); if (b) b.textContent = AST.total ? String(AST.total) : '';
       renderAssets();
     } catch (e) {
-      grid.innerHTML = '<div class="asset-empty">资产库加载失败：' + esc(humanError(e)) + '</div>';
+      const raw = String((e && e.message) || '');
+      const hint = /接口不存在（404）|Failed to fetch|NetworkError|load failed/i.test(raw)
+        ? '服务正在重启或网络抖动，稍等片刻点重试' : '';
+      grid.innerHTML = '<div class="asset-empty">资产库加载失败：' + esc(humanError(e)) +
+        (hint ? '<br><small>' + esc(hint) + '</small>' : '') +
+        '<br><button class="asset-act primary" data-alib="retry" style="margin-top:10px">重新加载</button></div>';
     }
   }
 
@@ -1931,6 +1960,7 @@
     $('assetImport').addEventListener('click', assetImportSession);
     $('assetUpload').addEventListener('change', (e) => { assetUploadFiles(e.target.files); e.target.value = ''; });
     $('assetGrid').addEventListener('click', (e) => {
+      if (e.target.closest('[data-alib="retry"]')) { loadAssets(); return; }
       const btn = e.target.closest('[data-aact]'); if (!btn) return;
       const card = btn.closest('.asset-card'); if (!card) return;
       assetClick(card.dataset.id, btn.dataset.aact);
