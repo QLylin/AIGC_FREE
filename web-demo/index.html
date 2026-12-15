@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>智绘工坊 · AI 视频创作台</title>
 <script async src="https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-analytics@latest/lib/analytics.global.js"></script>
-<link rel="stylesheet" href="./styles.css?v=20261224a" />
+<link rel="stylesheet" href="./styles.css?v=20261225a" />
 </head>
 <body class="auth-locked">
 <div class="auth-gate" id="authGate">
@@ -74,6 +74,9 @@
     <button class="side-item" id="openSettings" title="参数与进度">
       <span class="side-item-icon">⚙</span> 参数与进度
     </button>
+    <button class="side-item" id="openQc" title="成片质检：客观检查黑屏、静止、无声与音画时长">
+      <span class="side-item-icon">◎</span> 成片质检
+    </button>
 
     <div class="side-label">作品</div>
     <button class="side-item" id="openGallery">
@@ -112,6 +115,7 @@
           <span class="switch-track"><span class="switch-dot"></span></span>
           <span class="switch-text">一键生成</span>
         </label>
+        <button class="btn ghost" id="btnQc" title="成片质检：检查黑屏 / 长时间静止 / 配音无声 / 音画时长 / 角色参考图">质检</button>
         <button class="btn ghost" id="btnPanel">设置</button>
       </div>
     </header>
@@ -366,6 +370,12 @@
         <div class="tip">成片保留 <b>3 小时</b>，请及时下载；过期后可在「我的作品」查看状态。</div>
       </section>
 
+      <section class="pblock" id="qcBlock">
+        <div class="pblock-head"><span>成片质检</span><span class="pill" id="qcPill">未检查</span></div>
+        <button class="btn primary block" id="qcRunBtn" type="button">检查当前会话</button>
+        <div id="qcResult" class="qc-result"><p class="pnote">生成画面 / 配音 / 镜头后点检查：自动识别黑屏、长时间静止、无声、音画时长不匹配与未绑角色参考图；只读分析，不改动素材。</p></div>
+      </section>
+
       <section class="pblock" id="sbBlock">
         <div class="pblock-head"><span>分镜 AI 助手</span><span class="pill" id="sbPill">内置模板</span></div>
         <div class="key-row">
@@ -422,6 +432,6 @@
 <div class="toast hidden" id="toast"></div>
 <script src="./vendor/workbuddy-cloud-sdk.js?v=20261218e"></script>
 <script src="./cloud.js?v=20261218e"></script>
-<script src="./app.js?v=20261224a"></script>
+<script src="./app.js?v=20261225a"></script>
 </body>
 </html>

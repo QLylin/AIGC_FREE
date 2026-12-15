@@ -47,6 +47,7 @@ import agents
 import free_media
 import media
 import pipeline
+import qc
 from llm import PRESETS, LLMConfig, LLMError, chat as llm_chat
 from pipeline import PipelineConfig, PipelineError, run_pipeline
 
@@ -934,7 +935,7 @@ async def config():
         "canvas_lib": {"history_max": CANVAS_HISTORY_MAX, "jobs_max": 80},
         "features": {"share": True, "roles": True, "storyboard": True, "canvas_jobs": True,
                      "subtitles_bi": True, "duck": True, "library_sqlite": True,
-                     "multi_ref": True, "script": True},
+                     "multi_ref": True, "script": True, "qc": True},
     }
 
 
@@ -1398,6 +1399,21 @@ async def get_session(sid: str):
         raise HTTPException(404, "会话不存在或已过期")
     jobs = [{"job_id": k, **v} for k, v in JOBS.items() if v.get("session_id") == sid]
     return {"session_id": sid, **_scan_assets(d), "jobs": jobs}
+
+
+@app.get("/api/session/{sid}/qc")
+async def session_qc(sid: str):
+    """成片质检：逐幕检查黑屏/长时间静止/配音无声/音画时长/角色参考图，给出评分与修复动作。"""
+    d = _session_dir(sid)
+    if not d or not d.is_dir():
+        raise HTTPException(404, "会话不存在或已过期")
+    meta = _load_meta(d)
+    scan = _scan_assets(d)
+    try:
+        return qc.analyze_session(d, meta, scan, meta.get("scene") or {})
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("质检失败 %s", sid)
+        raise HTTPException(500, f"质检分析失败：{exc}")
 
 
 @app.post("/api/session/{sid}/scene")

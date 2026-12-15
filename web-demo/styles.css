@@ -984,3 +984,50 @@ body.auth-locked .wb { filter: blur(3px); pointer-events: none; user-select: non
   .mode-hint { width: 100%; margin-left: 0; }
   .script-scenes { max-height: 300px; }
 }
+
+/* ---------------- P14 成片质检 ---------------- */
+.qc-result { margin-top: 10px; display: flex; flex-direction: column; gap: 9px; }
+.qc-top { display: flex; align-items: center; gap: 12px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; background: #fbfbfe; }
+.qc-score { width: 58px; height: 58px; border-radius: 14px; display: flex; flex-direction: column; align-items: center; justify-content: center; flex: none; border: 1px solid var(--line); background: #fff; }
+.qc-score b { font-size: 20px; line-height: 1.1; }
+.qc-score span { font-size: 10px; color: var(--muted); }
+.qc-score.A b { color: #2f7d4f; }
+.qc-score.B b { color: #3d6bb3; }
+.qc-score.C b { color: #9a6b1f; }
+.qc-score.D b { color: #b33a3a; }
+.qc-top-main { min-width: 0; flex: 1 1 auto; }
+.qc-top-main p { margin: 0 0 4px; font-size: 12.5px; color: var(--text); line-height: 1.5; }
+.qc-stats { display: flex; flex-wrap: wrap; gap: 5px; font-size: 10.5px; color: var(--muted); }
+.qc-stat { padding: 2px 6px; border-radius: 999px; background: #fff; border: 1px solid var(--line); }
+.qc-stat.err { color: #b33a3a; border-color: #efc9c9; background: #fff5f5; }
+.qc-stat.warn { color: #9a6b1f; border-color: #ecd9b5; background: #fffaf0; }
+.qc-sugs { margin: 0; padding: 8px 10px 8px 26px; border: 1px dashed var(--line); border-radius: 10px; font-size: 11.5px; color: var(--text-2); line-height: 1.55; }
+.qc-final { border: 1px solid var(--line); border-radius: 10px; padding: 9px 10px; background: #fff; font-size: 11.5px; color: var(--text-2); }
+.qc-final b { color: var(--text); font-size: 12px; }
+.qc-list { display: flex; flex-direction: column; gap: 7px; }
+.qc-scene { border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; background: #fff; }
+.qc-scene.error { border-color: #efc9c9; background: #fffafa; }
+.qc-scene.warn { border-color: #ecd9b5; background: #fffdf8; }
+.qc-scene.idle { opacity: .82; }
+.qc-scene-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; }
+.qc-scene-head b { font-size: 12px; }
+.qc-scene-tag { font-size: 10.5px; color: var(--muted); }
+.qc-badge { font-size: 10px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--line); }
+.qc-badge.error { color: #b33a3a; border-color: #efc9c9; background: #fff0f0; }
+.qc-badge.warn { color: #9a6b1f; border-color: #ecd9b5; background: #fff7e6; }
+.qc-badge.ok { color: #2f7d4f; border-color: #bfe3cd; background: #f1fbf4; }
+.qc-badge.idle { color: var(--muted); }
+.qc-issues { display: flex; flex-direction: column; gap: 3px; }
+.qc-issue { font-size: 11px; line-height: 1.45; padding-left: 12px; position: relative; color: var(--text-2); }
+.qc-issue::before { content: ''; position: absolute; left: 2px; top: 6px; width: 5px; height: 5px; border-radius: 50%; background: #b8bce0; }
+.qc-issue.error { color: #a83232; }
+.qc-issue.error::before { background: #d9534f; }
+.qc-issue.warn { color: #8a5f19; }
+.qc-issue.warn::before { background: #e0a33c; }
+.qc-acts { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.qc-acts .mini { font-size: 10.5px; padding: 3px 7px; }
+.qc-acts .mini.go { color: var(--accent); border-color: #c9cdf0; }
+@media (max-width: 640px) {
+  .qc-top { align-items: flex-start; }
+  .qc-score { width: 50px; height: 50px; }
+}

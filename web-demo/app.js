@@ -73,6 +73,7 @@
           stageNote: '', advOpen: {}, saveTimer: null },
     rolesLib: [], roleAssets: [], sb: { topic: '', scenes: [], busy: false, rewriteIdx: 0 },
     mode: 'topic', script: null, scriptText: '', scriptBusy: false,
+    qc: { busy: false, data: null },
     audioLib: { bgm: [], sfx: [] }, sfxSel: 'ding', langLines: null, langTarget: 'en',
     settings: {
       preset: 'siliconflow', base: '', model: '', llmKey: '', mediaKey: '',
@@ -2693,6 +2694,7 @@
     store.set('aigc.project.title', title);
     syncProjectTitle();
     S.planStatus = 'completed'; S.planT0 = Date.now(); S.fallback = d.engine !== '模型拆解';
+    S.qc = { busy: false, data: null };
     S.sessionId = null; S.taskId = null; S.taskStatus = 'idle';
     S.shots = { images: {}, candidates: {}, audios: {}, videos: {}, endframes: {}, refs: {},
                 parts: {}, final: null, finalClean: null, picked: {}, srt: null, meta: {} };
@@ -2768,6 +2770,134 @@
     } finally {
       if (btn) { btn.disabled = false; btn.textContent = '生成到画布'; }
     }
+  }
+
+  // ---------------------------------------------------------------- P14 成片质检
+  const QC_LABEL = { error: '问题', warn: '注意', ok: '通过', idle: '未生成' };
+
+  function renderQc() {
+    const box = $('qcResult'), pill = $('qcPill');
+    if (!box) return;
+    const d = S.qc.data;
+    if (!d) {
+      if (pill) { pill.textContent = '未检查'; pill.className = 'pill'; }
+      box.innerHTML = '<p class="pnote">生成画面 / 配音 / 镜头后点检查：自动识别黑屏、长时间静止、无声、音画时长不匹配与未绑角色参考图；只读分析，不改动素材。</p>';
+      return;
+    }
+    const sm = d.summary || {};
+    const grade = d.grade || 'N/A';
+    if (pill) {
+      pill.textContent = grade === 'N/A' ? '无素材' : ('评级 ' + grade + ' · ' + d.score + ' 分');
+      pill.className = 'pill ' + (grade === 'A' ? 'ok' : (grade === 'B' ? 'run' : (grade === 'N/A' ? '' : 'low')));
+    }
+    let html = '<div class="qc-top"><div class="qc-score ' + esc(grade) + '"><b>' + (grade === 'N/A' ? '—' : esc(String(d.score))) + '</b><span>' + esc(grade) + '</span></div>' +
+      '<div class="qc-top-main"><p>' + esc(d.message || '') + '</p><div class="qc-stats">' +
+      '<span class="qc-stat">镜头 ' + (sm.videos || 0) + '</span>' +
+      '<span class="qc-stat">配音 ' + (sm.audios || 0) + '</span>' +
+      '<span class="qc-stat err">问题 ' + (sm.errors || 0) + '</span>' +
+      '<span class="qc-stat warn">注意 ' + (sm.warns || 0) + '</span>' +
+      (d.final ? '<span class="qc-stat">含成片检查</span>' : '') +
+      '</div></div></div>';
+    if (d.suggestions && d.suggestions.length) {
+      html += '<ul class="qc-sugs">' + d.suggestions.map((x) => '<li>' + esc(x) + '</li>').join('') + '</ul>';
+    }
+    if (sm.errors > 0) {
+      html += '<div class="qc-acts"><button class="btn primary" id="qcFixAll" type="button">重做全部标红幕</button></div>';
+    }
+    if (d.final) {
+      const f = d.final;
+      const fi = (f.issues || []).map((x) => '<div class="qc-issue ' + esc(x.level) + '">' + esc(x.message) + '</div>').join('');
+      html += '<div class="qc-final"><b>成片检查</b>：' + esc(f.duration || 0) + 's · ' + esc(f.width || 0) + '×' + esc(f.height || 0) +
+        ' · ' + esc(f.fps || 0) + 'fps' + (f.mean_volume != null ? ' · 平均 ' + esc(f.mean_volume) + 'dB' : '') +
+        (fi ? '<div class="qc-issues" style="margin-top:5px">' + fi + '</div>' : '<div class="pnote-inline">未发现画面/音量硬伤</div>') + '</div>';
+    }
+    const rows = d.scenes || [];
+    if (!rows.length) {
+      html += '<p class="pnote">还没有可检查的镜头或配音。</p>';
+    } else {
+      html += '<div class="qc-list">' + rows.map((r) => {
+        const v = r.video || null;
+        const head = '<div class="qc-scene-head"><b>第 ' + r.index + ' 幕</b>' +
+          '<span class="qc-badge ' + esc(r.status) + '">' + esc(QC_LABEL[r.status] || r.status) + '</span>' +
+          (v ? '<span class="qc-scene-tag">' + esc(v.duration) + 's · ' + esc(v.width) + '×' + esc(v.height) + ' · ' + esc(v.fps) + 'fps</span>' :
+               (r.has_image ? '<span class="qc-scene-tag">仅首帧</span>' : '')) +
+          ((r.audio || {}).duration ? '<span class="qc-scene-tag">配音 ' + esc(r.audio.duration) + 's</span>' : '') +
+          '</div>';
+        const iss = (r.issues || []).length
+          ? '<div class="qc-issues">' + r.issues.map((x) => '<div class="qc-issue ' + esc(x.level) + '">' + esc(x.message) + '</div>').join('') + '</div>'
+          : '<div class="pnote-inline">没有发现问题</div>';
+        const acts = (r.actions || []).length
+          ? '<div class="qc-acts">' + r.actions.map((a) => '<button class="mini go" type="button" data-qc-fix="' + r.index + '" data-qc-act="' + esc(a.act) + '">' + esc(a.label) + '</button>').join('') + '</div>'
+          : '';
+        return '<div class="qc-scene ' + esc(r.status) + '" data-qc-scene="' + r.index + '">' + head + iss + acts + '</div>';
+      }).join('') + '</div>';
+    }
+    box.innerHTML = html;
+  }
+
+  async function runQc(silent) {
+    if (!S.sessionId) { if (!silent) toast('还没有会话素材，先套用方案并生成画面/配音/镜头再质检', true); return; }
+    if (S.qc.busy) return;
+    S.qc.busy = true;
+    const pill = $('qcPill');
+    if (pill) { pill.textContent = '检查中…'; pill.className = 'pill run'; }
+    try {
+      const d = await getJson('/api/session/' + encodeURIComponent(S.sessionId) + '/qc');
+      S.qc.data = d;
+      renderQc();
+      if (!silent) toast('质检完成：' + (d.grade === 'N/A' ? '暂无可检查素材' : ('评级 ' + d.grade + ' · ' + d.score + ' 分')));
+      logLine('成片质检完成：' + d.grade + ' · ' + d.score + ' 分（问题 ' + ((d.summary || {}).errors || 0) + ' / 注意 ' + ((d.summary || {}).warns || 0) + '）', 'ok');
+    } catch (e) {
+      if (pill) { pill.textContent = '失败'; pill.className = 'pill low'; }
+      if (!silent) toast('质检失败：' + humanError(e), true);
+    } finally {
+      S.qc.busy = false;
+    }
+  }
+
+  async function fixQcScene(idx, act) {
+    const s = sceneByIndex(idx);
+    if (!s || !S.sessionId) return false;
+    if (act === 'ref') {
+      const r = (S.rolesLib || []).find((x) => x.name === s.role);
+      if (!r) { toast('未找到角色卡「' + (s.role || '') + '」，请先在右侧角色库创建并绑定形象图', true); return false; }
+      await applyRoleById(r.id);
+      return true;
+    }
+    if (act === 'extend') { await extendShot(idx); return true; }
+    if (act === 'audio') return await genAudio(idx, true);
+    if (act === 'video' || act === 'redo') {
+      if (act === 'redo' || !asset('images', idx)) {
+        const okImg = await genImage(idx, 1);
+        if (!okImg) return false;
+      }
+      if (act === 'redo' && (s.narration || '').trim()) {
+        const okA = await genAudio(idx, false);
+        if (!okA) return false;
+      }
+      return await genVideo(idx);
+    }
+    return false;
+  }
+
+  async function fixAllQc() {
+    const d = S.qc.data;
+    if (!d) return;
+    const bad = (d.scenes || []).filter((r) => r.status === 'error');
+    if (!bad.length) { toast('没有标红镜头需要重做'); return; }
+    if (!confirm('将按顺序重做 ' + bad.length + ' 个标红镜头（每个镜头会重新出图/配音/出片，可能消耗额度），继续？')) return;
+    toast('开始重做 ' + bad.length + ' 个标红镜头…');
+    for (const r of bad) {
+      const seen = {};
+      for (const a of (r.actions || [])) {
+        const act = a.act === 'audio' ? 'audio' : (a.act === 'video' ? 'redo' : a.act);
+        if (seen[act]) continue;
+        seen[act] = 1;
+        await fixQcScene(r.index, act);
+      }
+    }
+    await runQc(true);
+    toast('标红镜头已按建议重做，质检结果已刷新');
   }
 
   // 分镜 AI 助手
@@ -3231,7 +3361,7 @@
     syncCanvasEntry();
     loadSettings();
     syncProjectTitle();
-    const BUILD = '20261224a';
+    const BUILD = '20261225a';
     const bt = $('buildTag');
     if (bt) bt.textContent = 'v' + BUILD;
 
@@ -3424,6 +3554,7 @@
       S.cloudProjectId = null; S.cloudProjectPromise = null;
       S.projectTitle = ''; S.projectJustCreated = false;
       S.script = null; S.scriptText = ''; S.scriptBusy = false;
+      S.qc = { busy: false, data: null };
       store.set('aigc.project.title', '');
       S.shots = { images: {}, candidates: {}, audios: {}, videos: {}, endframes: {}, refs: {},
                   parts: {}, final: null, finalClean: null, picked: {}, srt: null, meta: {} };
@@ -3514,6 +3645,25 @@
       showPanel(true);
     });
     $('openGallery').addEventListener('click', () => { openTab('progress'); showPanel(true); loadGallery(); });
+    const openQcPanel = () => {
+      $('sideBar').classList.remove('open'); $('sideMask').classList.remove('show');
+      openTab('progress'); showPanel(true); runQc();
+    };
+    if ($('btnQc')) $('btnQc').addEventListener('click', openQcPanel);
+    if ($('openQc')) $('openQc').addEventListener('click', openQcPanel);
+    if ($('qcRunBtn')) $('qcRunBtn').addEventListener('click', () => runQc());
+    if ($('qcResult')) $('qcResult').addEventListener('click', (e) => {
+      if (e.target.closest('#qcFixAll')) { fixAllQc(); return; }
+      const b = e.target.closest('[data-qc-fix]');
+      if (!b) return;
+      if (b.disabled) return;
+      const idx = Number(b.dataset.qcFix), act = b.dataset.qcAct || 'redo';
+      b.disabled = true;
+      const oldTxt = b.textContent; b.textContent = '处理中…';
+      Promise.resolve(fixQcScene(idx, act)).then((ok) => {
+        if (ok) setTimeout(() => runQc(true), 500);
+      }).finally(() => { b.disabled = false; b.textContent = oldTxt; });
+    });
     $('galleryRefresh').addEventListener('click', loadGallery);
     $('galleryList').addEventListener('click', (e) => {
       const btn = e.target.closest && e.target.closest('[data-gdel]');
