@@ -951,7 +951,7 @@ async def config():
                      "subtitles_bi": True, "duck": True, "library_sqlite": True,
                      "multi_ref": True, "script": True, "qc": True, "script_edit": True,
                      "packaging": True, "dual_channel": True, "history": True,
-                     "hardening": True},
+                     "hardening": True, "ssrf_dns": True},
     }
 
 

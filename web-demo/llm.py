@@ -11,9 +11,11 @@
 """
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 import re
+import socket
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -87,6 +89,68 @@ def validate_base_url(base: str) -> str:
     return base
 
 
+def _normalize_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address):
+    """把 IPv4-mapped IPv6（::ffff:127.0.0.1）还原成 IPv4，避免绕过保留地址判断。"""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def _ip_blocked(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    ip = _normalize_ip(ip)
+    return bool(ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
+                or ip.is_multicast or ip.is_unspecified)
+
+
+def resolve_and_check_base_url(base: str) -> list[str]:
+    """对 Base URL 主机做 DNS 解析并复核解析结果，拦截解析到内网/回环/保留地址的域名。
+
+    静态校验（validate_base_url）管字形，这里管 DNS 之后真正连到的地址。
+    字面 IP 不触发 DNS；localhost 只允许解析到回环地址，其余主机只要任一解析结果
+    命中内网/保留地址就整体拒绝（fail closed）。
+    """
+    base = validate_base_url(base)
+    parts = urlsplit(base)
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        return [str(_normalize_ip(literal))]
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except (socket.gaierror, UnicodeError, OSError) as exc:
+        raise LLMError(f"Base URL 域名无法解析：{host}，请检查域名是否正确") from exc
+    ips: list[str] = []
+    for info in infos:
+        addr = str((info[4][0] if len(info) > 4 else "") or "").split("%", 1)[0]
+        try:
+            ip = _normalize_ip(ipaddress.ip_address(addr))
+        except ValueError:
+            continue
+        if host == "localhost":
+            if not ip.is_loopback:
+                raise LLMError("Base URL 的 localhost 解析到了非本机回环地址，已拒绝")
+        elif _ip_blocked(ip):
+            raise LLMError(f"Base URL 域名解析到内网或保留地址（{ip}），已拒绝")
+        if str(ip) not in ips:
+            ips.append(str(ip))
+    if not ips:
+        raise LLMError(f"Base URL 域名没有可用的解析结果：{host}")
+    return ips
+
+
+async def validate_resolved_base_url(base: str, timeout: float = 4.0) -> list[str]:
+    """异步版 DNS 复核：解析放到线程里避免阻塞事件循环，解析超时按失败处理。"""
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(resolve_and_check_base_url, base),
+                                      timeout=timeout)
+    except asyncio.TimeoutError as exc:
+        raise LLMError("Base URL 域名解析超时，请检查网络或稍后再试") from exc
+
+
 @dataclass
 class LLMConfig:
     base_url: str
@@ -152,6 +216,7 @@ async def chat(
     cfg = cfg.normalized()
     if not cfg.api_key:
         raise LLMError("未填写模型 API Key")
+    await validate_resolved_base_url(cfg.base_url)
     payload = {
         "model": cfg.model,
         "messages": messages,
