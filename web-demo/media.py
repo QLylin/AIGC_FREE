@@ -111,6 +111,24 @@ def probe(path: Path) -> dict:
     return info
 
 
+def prune_probe_cache(max_entries: int = 600) -> None:
+    """清掉已不存在文件的探针缓存，并限制总条数，避免长跑服务内存缓慢增长。"""
+    try:
+        dead = [k for k in list(_PROBE_CACHE) if not Path(k).is_file()]
+    except RuntimeError:
+        dead = []
+    for k in dead:
+        _PROBE_CACHE.pop(k, None)
+    try:
+        while len(_PROBE_CACHE) > max_entries:
+            k = next(iter(_PROBE_CACHE), None)
+            if k is None:
+                break
+            _PROBE_CACHE.pop(k, None)
+    except RuntimeError:
+        pass
+
+
 def _fps(raw) -> float:
     raw = str(raw or "")
     if "/" in raw:

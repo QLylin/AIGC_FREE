@@ -3641,7 +3641,7 @@
     syncCanvasEntry();
     loadSettings();
     syncProjectTitle();
-    const BUILD = '20261227c';
+    const BUILD = '20261227d';
     const bt = $('buildTag');
     if (bt) bt.textContent = 'v' + BUILD;
 

@@ -49,7 +49,7 @@ import free_media
 import media
 import pipeline
 import qc
-from llm import PRESETS, LLMConfig, LLMError, chat as llm_chat
+from llm import PRESETS, LLMConfig, LLMError, chat as llm_chat, validate_base_url
 from pipeline import PipelineConfig, PipelineError, run_pipeline
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -63,6 +63,9 @@ FONT = ROOT / "assets" / "simhei.ttf"
 
 STAGES = ["SCRIPTING", "GENERATING_IMAGES", "GENERATING_AUDIO", "GENERATING_VIDEOS", "COMPOSING"]
 RETENTION_SECONDS = 3 * 60 * 60
+# 素材路由只放行媒体与字幕文件，内部 json/tmp 等不对外
+_ASSET_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".mp3", ".wav", ".m4a", ".aac", ".ogg",
+               ".mp4", ".mov", ".webm", ".srt"}
 
 API_KEY_PREFIXES = ("pk", "sk")
 _KEY_TRANSLATION = str.maketrans({"－": "-", "—": "-", "–": "-", "−": "-"})
@@ -117,7 +120,7 @@ def _persist_jobs() -> None:
     try:
         WORK_ROOT.mkdir(parents=True, exist_ok=True)
         items = sorted(JOBS.items(), key=lambda kv: kv[1].get("created_at") or 0)[-400:]
-        tmp = JOBS_FILE.with_name(".jobs.tmp")
+        tmp = WORK_ROOT / f".jobs.{uuid.uuid4().hex[:8]}.tmp"
         tmp.write_text(json.dumps({k: {f: v.get(f) for f in JOB_KEYS} for k, v in items},
                                   ensure_ascii=False), encoding="utf-8")
         tmp.replace(JOBS_FILE)
@@ -345,7 +348,7 @@ def resolve_llm(req_llm: LLMIn | None, media_key: str) -> LLMConfig | None:
     if not (base and model and key):
         return None
     try:
-        return LLMConfig(base_url=base, model=model, api_key=key)
+        return LLMConfig(base_url=validate_base_url(base), model=model, api_key=key)
     except LLMError:
         return None
 
@@ -782,16 +785,16 @@ async def library_import_session(request: Request, session_id: str = ""):
 @app.post("/api/library/upload")
 async def library_upload(request: Request, file: UploadFile = File(...), prompt: str = ""):
     """从本机上传图片 / 视频 / 音频存入资产库。"""
-    data = await file.read()
-    if not data:
-        raise HTTPException(400, "文件是空的")
     ext = Path(file.filename or "upload.png").suffix.lower()
     if ext not in LIB_EXT_MEDIA:
         raise HTTPException(400, "只支持图片（png/jpg/webp）、视频（mp4/webm/mov）或音频（mp3/wav/m4a）")
-    media = LIB_EXT_MEDIA[ext]
-    limit_mb = {"image": 20, "video": 120, "audio": 30}[media]
-    if len(data) > limit_mb * 1024 * 1024:
-        raise HTTPException(400, f"{LIB_MEDIA_LABEL[media]}过大（上限 {limit_mb}MB）")
+    media_kind = LIB_EXT_MEDIA[ext]
+    limit_mb = {"image": 20, "video": 120, "audio": 30}[media_kind]
+    data = await _read_limited(file, limit_mb * 1024 * 1024,
+                               f"{LIB_MEDIA_LABEL[media_kind]}过大（上限 {limit_mb}MB）")
+    if not data:
+        raise HTTPException(400, "文件是空的")
+    media = media_kind
     LIB_DIR.mkdir(parents=True, exist_ok=True)
     tmp = LIB_DIR / ("_up-" + uuid.uuid4().hex[:12] + ext)
     try:
@@ -947,18 +950,63 @@ async def config():
         "features": {"share": True, "roles": True, "storyboard": True, "canvas_jobs": True,
                      "subtitles_bi": True, "duck": True, "library_sqlite": True,
                      "multi_ref": True, "script": True, "qc": True, "script_edit": True,
-                     "packaging": True, "dual_channel": True, "history": True},
+                     "packaging": True, "dual_channel": True, "history": True,
+                     "hardening": True},
     }
+
+
+_PRUNE_AT = 0.0
+
+
+def _prune_retention(force: bool = False) -> None:
+    """回收过期会话/画布目录与内存任务表（默认 3 小时），懒执行并节流。"""
+    global _PRUNE_AT
+    now = time.time()
+    if not force and now - _PRUNE_AT < 300:
+        return
+    _PRUNE_AT = now
+    cutoff = now - RETENTION_SECONDS
+    for table in (SESSIONS, TASKS, PLANS, JOBS):
+        for k in [k for k, v in table.items()
+                  if isinstance(v, dict) and v.get("created_at")
+                  and float(v.get("created_at") or 0) < cutoff]:
+            table.pop(k, None)
+    try:
+        media.prune_probe_cache()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        active: set[str] = set()
+        for j in JOBS.values():
+            if j.get("status") in ("queued", "running"):
+                active.add(str(j.get("session_id") or ""))
+                active.add(str(j.get("canvas_id") or ""))
+        for child in WORK_ROOT.iterdir():
+            if not child.is_dir() or child.name.startswith("_") or child.name in active:
+                continue
+            anchor = child / "meta.json"
+            if not anchor.is_file():
+                anchor = child / "canvas.json"
+            try:
+                mt = anchor.stat().st_mtime if anchor.is_file() else child.stat().st_mtime
+            except OSError:
+                continue
+            if mt < cutoff:
+                shutil.rmtree(child, ignore_errors=True)
+    except OSError:
+        pass
 
 
 @app.get("/health")
 async def health():
+    _prune_retention()
     return {"ok": True, "version": 2}
 
 
 # ------------------------------------------------------------------ 会话与素材
 def _session_dir(sid: str) -> Path | None:
-    if not sid or not re.fullmatch(r"[A-Za-z0-9_-]{4,40}", sid):
+    # 必须以字母/数字开头：排除 _assets / _roles / _shares 等保留目录，防止被当会话读取
+    if not sid or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{3,39}", sid):
         return None
     d = WORK_ROOT / sid
     return d if d.is_dir() else None
@@ -980,7 +1028,7 @@ def _load_meta(d: Path) -> dict:
 
 def _save_meta(d: Path, meta: dict) -> None:
     try:
-        tmp = _meta_path(d).with_suffix(".tmp")
+        tmp = d / f".meta.{uuid.uuid4().hex[:8]}.tmp"
         tmp.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
         tmp.replace(_meta_path(d))
     except Exception:
@@ -1031,7 +1079,7 @@ def _hist_load(d: Path) -> list[dict]:
 def _hist_save(d: Path, items: list[dict]) -> None:
     try:
         h = _hist_dir(d)
-        tmp = h / "index.tmp"
+        tmp = h / f".index.{uuid.uuid4().hex[:8]}.tmp"
         tmp.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
         tmp.replace(h / "index.json")
     except Exception:
@@ -1268,6 +1316,21 @@ def _lib_category_of(p: Path) -> str:
 def _owner_id(request: Request) -> str:
     raw = (request.headers.get("x-owner-id") or "local").strip()
     return re.sub(r"[^A-Za-z0-9_-]", "", raw)[:64] or "local"
+
+
+async def _read_limited(file: UploadFile, limit: int, too_big: str) -> bytes:
+    """分块读取上传文件并在超限时立刻中断，避免先把超大文件整包读进内存。"""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(400, too_big)
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _lib_autosave(request: Request) -> bool:
@@ -1548,11 +1611,13 @@ def _lib_save_job(d: Path, owner: str | None, autosave: bool, file_path: Path, *
 
 
 @app.post("/api/session")
-async def create_session(req: SessionIn):
+async def create_session(req: SessionIn, request: Request):
+    _prune_retention()
     sid = uuid.uuid4().hex[:12]
     d = WORK_ROOT / sid
     d.mkdir(parents=True, exist_ok=True)
     meta = {"topic": req.topic[:120], "style": req.style, "ratio": req.ratio,
+            "owner": _owner_id(request),
             "created_at": int(time.time()), "order": [], "picked": {}, "audio": {},
             "video": {}, "scene": {}, "parts": {}}
     _save_meta(d, meta)
@@ -1578,7 +1643,7 @@ async def session_qc(sid: str):
     meta = _load_meta(d)
     scan = _scan_assets(d)
     try:
-        return qc.analyze_session(d, meta, scan, meta.get("scene") or {})
+        return await asyncio.to_thread(qc.analyze_session, d, meta, scan, meta.get("scene") or {})
     except Exception as exc:  # noqa: BLE001
         logger.exception("质检失败 %s", sid)
         raise HTTPException(500, f"质检分析失败：{exc}")
@@ -1683,6 +1748,9 @@ async def shot_image(req: ShotIn, request: Request):
             if mode in ("auto", "text", "ref") and len(prompts) == 1:
                 st: dict = {}
                 use_ref = bool(ref) and mode in ("auto", "ref")
+                # 单图重出：清掉上一轮抽卡/双通道残留的候选，避免过期文件继续被当候选
+                for old in d.glob(f"img-{req.index}-c*.png"):
+                    old.unlink(missing_ok=True)
                 if mode == "ref" and not ref:
                     note = "未绑定参考图，参考图通道已跳过（本次按纯提示词出图）"
                 await pipeline._fetch_image(client, cfg, pipeline._decorate(cfg, scene),
@@ -2028,6 +2096,8 @@ async def history_file(sid: str, name: str):
     p = (hd / name).resolve()
     if hd not in p.parents or not p.is_file():
         raise HTTPException(404, "文件不存在")
+    if p.suffix.lower() not in _ASSET_EXTS:
+        raise HTTPException(404, "文件不存在")
     mime = {".png": "image/png", ".jpg": "image/jpeg", ".mp3": "audio/mpeg",
             ".mp4": "video/mp4"}.get(p.suffix.lower(), "application/octet-stream")
     return FileResponse(p, media_type=mime, headers={"Cache-Control": "no-store"})
@@ -2101,16 +2171,36 @@ async def upload(sid: str, file: UploadFile = File(...), kind: str = "ref", scen
     d = _session_dir(sid)
     if not d:
         raise HTTPException(404, "会话不存在或已过期")
-    data = await file.read()
-    if len(data) > 12 * 1024 * 1024:
-        raise HTTPException(400, "文件太大（上限 12MB）")
+    kind = (kind or "ref").strip().lower()
+    if kind not in ("ref", "bgm"):
+        raise HTTPException(400, "kind 只支持 ref 或 bgm")
+    if scene < 0 or scene > 24:
+        raise HTTPException(400, "scene 必须在 0–24 之间")
+    if kind == "bgm" and scene:
+        raise HTTPException(400, "BGM 只支持会话级（scene=0）")
+    data = await _read_limited(file, 12 * 1024 * 1024, "文件太大（上限 12MB）")
+    if not data:
+        raise HTTPException(400, "文件是空的")
     if kind == "bgm":
-        dest = d / "bgm.mp3"
+        tmp = d / f".bgm-{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            tmp.write_bytes(data)
+            try:
+                info = await asyncio.to_thread(media.probe, tmp)
+            except media.MediaError:
+                raise HTTPException(400, "BGM 文件无法解析为音频，请上传真实的 mp3/wav 等音频")
+            if not info.get("has_audio") or float(info.get("duration") or 0) <= 0.05:
+                raise HTTPException(400, "BGM 文件里没有可用的音频轨")
+            dest = d / "bgm.mp3"
+            tmp.replace(dest)
+        finally:
+            tmp.unlink(missing_ok=True)
     elif scene and 1 <= scene <= 24:
         dest = d / f"ref-s{scene}.png"
+        dest.write_bytes(data)
     else:
         dest = d / "ref.png"
-    dest.write_bytes(data)
+        dest.write_bytes(data)
     if kind == "bgm":
         _remember(d, 0, bgm=dest.name)
     info = _scan_assets(d)
@@ -2201,6 +2291,8 @@ async def compose_session(req: ComposeIn, request: Request):
 
     cfg = PipelineConfig(topic="", ratio=req.ratio, subtitle=req.subtitle, tone=req.tone,
                          api_key=normalize_api_key(req.api_key), resolution=req.resolution)
+    # 每次合成用独立工作目录，结束后清理：并发合成不互相覆盖中间文件，也不污染会话目录
+    wd = d / f"_compose_{uuid.uuid4().hex[:8]}"
     try:
         out = await asyncio.to_thread(
             media.compose, clips,
@@ -2211,9 +2303,34 @@ async def compose_session(req: ComposeIn, request: Request):
                 label=req.label, transition=req.transition, fit_audio=req.fit_audio,
                 bgm=bgm, bgm_volume=req.bgm_volume, crf=req.crf, clean_export=req.clean_export,
                 duck=req.duck, voice_volume=req.voice_volume, subtitle_bi=req.subtitle_bi,
-            ), d, FONT)
+            ), wd, FONT)
+        final = d / "final.mp4"
+        shutil.copyfile(out["path"], final)
+        out["path"] = str(final)
+        srt_dst = d / "subs.srt"
+        if out.get("srt") and Path(out["srt"]).is_file():
+            shutil.copyfile(out["srt"], srt_dst)
+            out["srt"] = str(srt_dst)
+        else:
+            srt_dst.unlink(missing_ok=True)
+        # 保留纯文本 ASS 字幕稿，方便排查样式/手动二次编辑（中间文件仍随工作目录清理）
+        ass_src = wd / "subs.ass"
+        ass_dst = d / "subs.ass"
+        if ass_src.is_file():
+            shutil.copyfile(ass_src, ass_dst)
+        else:
+            ass_dst.unlink(missing_ok=True)
+        clean_dst = d / "final-clean.mp4"
+        if out.get("clean") and Path(out["clean"]).is_file():
+            shutil.copyfile(out["clean"], clean_dst)
+            out["clean"] = str(clean_dst)
+        else:
+            clean_dst.unlink(missing_ok=True)
+            out["clean"] = None
     except media.MediaError as exc:
         raise HTTPException(500, str(exc))
+    finally:
+        shutil.rmtree(wd, ignore_errors=True)
 
     pkg_parts = []
     if intro_title or intro_sub:
@@ -2255,8 +2372,14 @@ async def asset(sid: str, name: str):
     p = (d / name).resolve()
     if d.resolve() not in p.parents or not p.is_file():
         raise HTTPException(404, "文件不存在")
-    mime = {".png": "image/png", ".jpg": "image/jpeg", ".mp3": "audio/mpeg",
-            ".mp4": "video/mp4", ".srt": "text/plain; charset=utf-8"}.get(
+    # 只放行素材类文件，meta.json / canvas.json / history/index.json 等内部文件不对外暴露
+    if p.suffix.lower() not in _ASSET_EXTS:
+        raise HTTPException(404, "文件不存在")
+    mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+            ".webp": "image/webp", ".mp3": "audio/mpeg", ".wav": "audio/wav",
+            ".m4a": "audio/mp4", ".aac": "audio/aac", ".ogg": "audio/ogg",
+            ".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm",
+            ".srt": "text/plain; charset=utf-8"}.get(
         p.suffix.lower(), "application/octet-stream")
     if p.suffix.lower() == ".png":
         headers = {"Cache-Control": "no-store"}
@@ -2840,27 +2963,35 @@ def _canvas_compose_timeline(d: Path, req: "CanvasComposeIn") -> dict:
         duck=bool(req.duck),
         voice_volume=max(0.0, min(3.0, float(req.voice_volume or 0.0))),
     )
-    wd = d / "_timeline"
-    # 每次导出用干净工作目录，避免上次残留的 final-clean / subs.srt 被当成本次产物
-    shutil.rmtree(wd, ignore_errors=True)
-    out = media.compose(clips, opts, wd, FONT)
-    final = d / "canvas-final.mp4"
-    shutil.copyfile(Path(out["path"]), final)
-    srt_dst = d / "canvas-subs.srt"
-    srt_src = Path(out.get("srt") or "")
-    has_srt = False
-    if srt_src.is_file() and srt_src.stat().st_size > 0:
-        shutil.copyfile(srt_src, srt_dst)
-        has_srt = True
-    else:
-        srt_dst.unlink(missing_ok=True)
-    clean_name = None
-    clean_dst = d / "canvas-final-clean.mp4"
-    if out.get("clean") and Path(out["clean"]).is_file():
-        shutil.copyfile(Path(out["clean"]), clean_dst)
-        clean_name = "canvas-final-clean.mp4"
-    else:
-        clean_dst.unlink(missing_ok=True)
+    wd = d / f"_timeline_{uuid.uuid4().hex[:8]}"
+    # 每次导出用独立干净工作目录，避免并发导出互相覆盖、也避免残留中间文件污染画布目录
+    try:
+        out = media.compose(clips, opts, wd, FONT)
+        final = d / "canvas-final.mp4"
+        shutil.copyfile(Path(out["path"]), final)
+        srt_dst = d / "canvas-subs.srt"
+        srt_src = Path(out.get("srt") or "")
+        has_srt = False
+        if srt_src.is_file() and srt_src.stat().st_size > 0:
+            shutil.copyfile(srt_src, srt_dst)
+            has_srt = True
+        else:
+            srt_dst.unlink(missing_ok=True)
+        ass_src = wd / "subs.ass"
+        ass_dst = d / "canvas-subs.ass"
+        if ass_src.is_file():
+            shutil.copyfile(ass_src, ass_dst)
+        else:
+            ass_dst.unlink(missing_ok=True)
+        clean_name = None
+        clean_dst = d / "canvas-final-clean.mp4"
+        if out.get("clean") and Path(out["clean"]).is_file():
+            shutil.copyfile(Path(out["clean"]), clean_dst)
+            clean_name = "canvas-final-clean.mp4"
+        else:
+            clean_dst.unlink(missing_ok=True)
+    finally:
+        shutil.rmtree(wd, ignore_errors=True)
     return {"out": out, "final": final, "srt": (srt_dst if has_srt else None),
             "clean": clean_name, "skipped": skipped, "clip_count": len(clips), "bgm": bgm is not None}
 
@@ -2891,8 +3022,7 @@ def _canvas_compose_sync(d: Path, vids: list[Path], out: Path) -> float:
     cmd += ["-filter_complex", fc, "-map", "[v]", "-an",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
             "-movflags", "+faststart", str(out)]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=420,
-                       encoding="utf-8", errors="replace")
+    r = media._run(cmd, timeout=420)
     if r.returncode != 0 or not out.is_file():
         tail = " | ".join((r.stderr or "").strip().splitlines()[-4:])
         raise RuntimeError("画布成片合成失败" + ("：" + tail if tail else ""))
@@ -2984,16 +3114,14 @@ async def canvas_upload(request: Request, file: UploadFile = File(...), canvas_i
     if not d:
         raise HTTPException(404, "画布不存在或已过期，请先新建画布")
     kind = "audio" if (kind or "").lower() == "audio" else "video"
-    data = await file.read()
     limit = 40 * 1024 * 1024 if kind == "audio" else 150 * 1024 * 1024
-    if not data:
-        raise HTTPException(400, "文件是空的")
-    if len(data) > limit:
-        raise HTTPException(400, f"文件过大（上限 {limit // 1048576}MB）")
     ext = Path(file.filename or "").suffix.lower()
     allowed = _CANVAS_UPLOAD_EXTS[kind]
     if ext not in allowed:
         raise HTTPException(400, "只支持 " + " / ".join(sorted(allowed)) + (" 视频" if kind == "video" else " 音频"))
+    data = await _read_limited(file, limit, f"文件过大（上限 {limit // 1048576}MB）")
+    if not data:
+        raise HTTPException(400, "文件是空的")
     name = f"up-{uuid.uuid4().hex[:10]}{ext}"
     dest = d / name
     dest.write_bytes(data)
@@ -3181,7 +3309,7 @@ def _canvas_ref_plan(d: Path, req: "CanvasNodeIn") -> tuple[Path | None, str]:
             cmd = [media.FFMPEG, "-nostdin", "-y", "-hide_banner", "-loglevel", "error"]
             cmd += chunks + ["-filter_complex", scale + ";" + stack,
                              "-map", "[v]", "-frames:v", "1", str(out)]
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            r = media._run(cmd, timeout=30)
             if r.returncode != 0 or not out.is_file():
                 out = main
     except Exception:  # noqa: BLE001

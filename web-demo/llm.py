@@ -11,9 +11,11 @@
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -56,6 +58,35 @@ class LLMError(Exception):
     """模型调用失败，message 直接面向用户展示。"""
 
 
+def validate_base_url(base: str) -> str:
+    """校验模型 Base URL：只允许 https（本机 localhost 允许 http），并拦截内网/保留地址防 SSRF。"""
+    base = (base or "").strip().rstrip("/")
+    if not base:
+        raise LLMError("请填写模型 Base URL（例如 https://api.deepseek.com/v1）")
+    parts = urlsplit(base)
+    if parts.scheme not in ("http", "https"):
+        raise LLMError("Base URL 必须以 http:// 或 https:// 开头")
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise LLMError("Base URL 缺少主机名")
+    if parts.username or parts.password:
+        raise LLMError("Base URL 不允许携带账号密码")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    is_loop = host in ("localhost", "::1") or bool(ip and ip.is_loopback)
+    if not is_loop and ip is not None and (ip.is_private or ip.is_link_local or ip.is_loopback
+                                           or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
+        raise LLMError("Base URL 不允许指向内网或保留地址")
+    if not is_loop and (host.endswith(".local") or host.endswith(".internal")
+                        or host in ("metadata.google.internal", "169.254.169.254")):
+        raise LLMError("Base URL 不允许指向内网主机")
+    if parts.scheme == "http" and not is_loop:
+        raise LLMError("公网 Base URL 必须使用 https://（仅本机 localhost 允许 http://）")
+    return base
+
+
 @dataclass
 class LLMConfig:
     base_url: str
@@ -66,11 +97,7 @@ class LLMConfig:
     timeout: float = 120.0
 
     def normalized(self) -> "LLMConfig":
-        base = (self.base_url or "").strip().rstrip("/")
-        if not base:
-            raise LLMError("请填写模型 Base URL（例如 https://api.deepseek.com/v1）")
-        if not re.match(r"^https?://", base):
-            raise LLMError("Base URL 必须以 http:// 或 https:// 开头")
+        base = validate_base_url(self.base_url)
         model = (self.model or "").strip()
         if not model:
             raise LLMError("请填写模型名称（例如 gpt-4o-mini / deepseek-chat）")

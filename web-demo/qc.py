@@ -13,8 +13,10 @@ _ISSUE_LEVEL = {"error": 20, "warn": 8, "info": 0}
 
 
 def _run(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                          timeout=timeout)
+    # 与 media/free_media 共用全局串行锁，避免并发 ffmpeg 抢句柄导致偶发 rc=5
+    with media.FFMPEG_LOCK:
+        return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=timeout)
 
 
 def analyze_video(path: Path) -> dict:
