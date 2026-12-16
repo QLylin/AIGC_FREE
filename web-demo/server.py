@@ -269,6 +269,7 @@ class ShotIn(BaseModel):
     motion: int = 0
     end_image: str = ""               # 尾帧文件名（会话内）
     ref_image: str = ""               # 参考图文件名（会话内）
+    image_mode: str = "auto"          # auto/ref/text/both：生图通道（双通道出对照候选）
     style_prefix: bool = True
     cast: list[ShotCast] = Field(default_factory=list)   # 多角色配音表 [{name, voice}]
 
@@ -938,7 +939,8 @@ async def config():
         "canvas_lib": {"history_max": CANVAS_HISTORY_MAX, "jobs_max": 80},
         "features": {"share": True, "roles": True, "storyboard": True, "canvas_jobs": True,
                      "subtitles_bi": True, "duck": True, "library_sqlite": True,
-                     "multi_ref": True, "script": True, "qc": True, "script_edit": True, "packaging": True},
+                     "multi_ref": True, "script": True, "qc": True, "script_edit": True,
+                     "packaging": True, "dual_channel": True},
     }
 
 
@@ -1001,11 +1003,14 @@ def _scan_assets(d: Path) -> dict:
     meta = _load_meta(d)
     out: dict = {"images": {}, "candidates": {}, "audios": {}, "videos": {}, "final": None,
                  "picked": meta.get("picked", {}), "endframes": {}, "refs": {},
-                 "parts": {}, "meta": {"order": meta.get("order") or [],
-                                       "scene": meta.get("scene") or {},
-                                       "final_meta": meta.get("final_meta"),
-                                       "bgm": meta.get("bgm"), "topic": meta.get("topic", ""),
-                                       "created_at": meta.get("created_at")}}
+                 "parts": {}, "variants": meta.get("variants", {}),
+                 "image_mode": meta.get("image_mode", {}),
+                 "variant_note": meta.get("variant_note", {}),
+                 "meta": {"order": meta.get("order") or [],
+                          "scene": meta.get("scene") or {},
+                          "final_meta": meta.get("final_meta"),
+                          "bgm": meta.get("bgm"), "topic": meta.get("topic", ""),
+                          "created_at": meta.get("created_at")}}
 
     def item(p: Path, extra: dict | None = None) -> dict:
         base = {"name": p.name, "url": f"/api/asset/{sid}/{p.name}",
@@ -1482,9 +1487,19 @@ def _remember(d: Path, idx: int, **kw) -> dict:
     return meta
 
 
+_IMAGE_MODES = ("auto", "ref", "text", "both")
+
+
 @app.post("/api/shot/image")
 async def shot_image(req: ShotIn, request: Request):
-    """生成一幕的首帧。prompts 多于 1 条时视为抽卡，每条约一张候选。"""
+    """生成一幕的首帧。prompts 多于 1 条时视为抽卡，每条约一张候选。
+
+    image_mode:
+      auto  — 有参考图就走图生图，没有就纯提示词（旧行为）；
+      ref   — 强制参考图通道，没绑参考图则跳过该通道并提示；
+      text  — 强制纯提示词通道；
+      both  — 两路并行：前 n 张参考图候选 + 后 n 张纯提示词候选。
+    """
     d = _session_dir(req.session_id)
     if not d:
         raise HTTPException(404, "会话不存在或已过期")
@@ -1492,31 +1507,68 @@ async def shot_image(req: ShotIn, request: Request):
     prompts = [p.strip() for p in (req.prompts or [req.prompt]) if p and p.strip()][:4]
     if not prompts:
         raise HTTPException(400, "缺少画面提示词")
+    mode = str(req.image_mode or "auto").strip().lower()
+    if mode not in _IMAGE_MODES:
+        raise HTTPException(400, "生图通道只支持 auto / ref / text / both")
 
     cfg = _shot_cfg(key, req)
     scene = pipeline.Scene(index=req.index, image_prompt=prompts[0][:1200],
                            negative_prompt=req.negative_prompt, seed=req.seed)
     ref = _resolve_ref(d, req.ref_image)
+    variants: list[dict] = []
+    note = ""
     try:
         async with httpx.AsyncClient(timeout=pipeline.HTTP_TIMEOUT) as client:
-            if len(prompts) == 1:
+            if mode in ("auto", "text", "ref") and len(prompts) == 1:
+                st: dict = {}
+                use_ref = bool(ref) and mode in ("auto", "ref")
+                if mode == "ref" and not ref:
+                    note = "未绑定参考图，参考图通道已跳过（本次按纯提示词出图）"
                 await pipeline._fetch_image(client, cfg, pipeline._decorate(cfg, scene),
                                             d / f"img-{req.index}.png",
                                             negative_prompt=req.negative_prompt, seed=req.seed,
-                                            ref=ref)
-                meta = _load_meta(d)
-                meta.setdefault("picked", {})[str(req.index)] = 0
-                _remember(d, req.index, picked=meta.get("picked", {}))
+                                            ref=ref if use_ref else None, ref_meta=st)
+                variants.append({"k": 0, "mode": "ref" if use_ref else "text",
+                                 "skipped": mode == "ref" and not ref, **st})
+                _remember(d, req.index, picked={str(req.index): 0})
             else:
-                outs = await pipeline.gen_image_candidates(client, cfg, scene, prompts, d, ref=ref)
-                outs.sort(key=lambda p: p.name)
+                # 抽卡或双通道：候选统一落 img-N-cK.png，两条通道用不同编号避免互相覆盖
+                for old in d.glob(f"img-{req.index}-c*.png"):
+                    old.unlink(missing_ok=True)
+                branches: list[tuple[str, Path | None, int]] = []
+                if mode == "both":
+                    if ref:
+                        branches.append(("ref", ref, 0))
+                    else:
+                        note = "未绑定参考图，双通道对比只生成纯提示词候选"
+                    branches.append(("text", None, len(prompts)))
+                elif mode == "ref" and not ref:
+                    note = "未绑定参考图，参考图通道已跳过（本次按纯提示词出图）"
+                    branches.append(("text", None, 0))
+                else:
+                    use_ref = bool(ref) and mode in ("auto", "ref")
+                    branches.append(("ref" if use_ref else "text", ref if use_ref else None, 0))
+                for label, branch_ref, offset in branches:
+                    states: list[dict] = []
+                    await pipeline.gen_image_candidates(
+                        client, cfg, scene, prompts, d, ref=branch_ref,
+                        ref_meta=states, k_offset=offset)
+                    for i, st in enumerate(states):
+                        variants.append({"k": offset + i, "mode": label,
+                                         "skipped": False, **st})
+                variants.sort(key=lambda x: x["k"])
+                outs = sorted(d.glob(f"img-{req.index}-c*.png"),
+                              key=lambda p: int(re.search(r"-c(\d+)\.png$", p.name).group(1)))
                 for old in d.glob(f"img-{req.index}.png"):
                     old.unlink(missing_ok=True)
-                shutil.copy2(outs[0], d / f"img-{req.index}.png")
+                if outs:
+                    shutil.copy2(outs[0], d / f"img-{req.index}.png")
                 _remember(d, req.index, picked={str(req.index): 0})
     except PipelineError as exc:
         raise HTTPException(400, str(exc))
 
+    _remember(d, req.index, variants={str(req.index): variants},
+              image_mode={str(req.index): mode}, variant_note={str(req.index): note})
     info = _scan_assets(d)
     eng, mdl = pipeline.engine_of(cfg, "image"), cfg.image_model
     main = info["images"].get(str(req.index))
@@ -1526,13 +1578,16 @@ async def shot_image(req: ShotIn, request: Request):
                             scene_index=req.index)
     for c in info["candidates"].get(str(req.index), []):
         k = int(c.get("k") or 0)
+        v = next((x for x in variants if x.get("k") == k), {})
+        label = "参考图候选" if v.get("mode") == "ref" else "纯提示词候选"
         _lib_save_generated(d, request, d / c["name"],
                             prompt=prompts[k] if k < len(prompts) else prompts[0],
-                            category="card", label=f"抽卡候选 {k + 1}", engine=eng,
+                            category="card", label=f"{label} {k + 1}", engine=eng,
                             model=mdl, ratio=cfg.ratio, scene_index=req.index)
     return {"ok": True, "index": req.index,
             "engine": eng, "model": mdl,
             "ref": ref.name if ref else "",
+            "image_mode": mode, "variants": variants, "note": note,
             "image": main,
             "candidates": info["candidates"].get(str(req.index), []),
             "prompts": prompts}

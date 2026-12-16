@@ -36,6 +36,10 @@
   const SUB_OPTIONS = [{ v: 'bottom', t: '底部' }, { v: 'middle', t: '居中' }, { v: 'top', t: '顶部' }, { v: 'none', t: '不烧字幕' }];
   const RES_OPTIONS = [{ v: '720p', t: '720p' }, { v: '1080p', t: '1080p' }];
   const TRANS_OPTIONS = [{ v: 'cut', t: '硬切' }, { v: 'fade', t: '淡化' }];
+  const IMG_MODE_OPTIONS = [
+    { v: 'auto', t: '自动' }, { v: 'ref', t: '仅参考图' },
+    { v: 'text', t: '仅提示词' }, { v: 'both', t: '双通道对比' },
+  ];
   const DUR_STEPS = [3, 5, 8, 10];
 
   const LS = {
@@ -53,6 +57,7 @@
     speed: 'aigc.p.speed', duck: 'aigc.p.duck', voiceVol: 'aigc.p.voicevol',
     subBi: 'aigc.p.subbi', lang: 'aigc.p.lang',
     introTitle: 'aigc.p.introTitle', introSub: 'aigc.p.introSub', outroText: 'aigc.p.outroText',
+    imageMode: 'aigc.p.imgmode',
   };
 
   const S = {
@@ -304,6 +309,8 @@
     s.introTitle = String(store.get(LS.introTitle, '') || '').slice(0, 40);
     s.introSub = String(store.get(LS.introSub, '') || '').slice(0, 60);
     s.outroText = String(store.get(LS.outroText, '') || '').slice(0, 80);
+    s.imageMode = String(store.get(LS.imageMode, 'auto') || 'auto');
+    if (!IMG_MODE_OPTIONS.some((x) => x.v === s.imageMode)) s.imageMode = 'auto';
     S.langTarget = s.langTarget;
     S.oneClick = store.bool(LS.oneClick, true);
   }
@@ -321,6 +328,7 @@
       bgmVolume: LS.bgmVolume, cleanExport: LS.cleanExport, stylePrefix: LS.stylePrefix,
       speed: LS.speed, duck: LS.duck, voiceVolume: LS.voiceVol, subBilingual: LS.subBi, langTarget: LS.lang,
       introTitle: LS.introTitle, introSub: LS.introSub, outroText: LS.outroText,
+      imageMode: LS.imageMode,
     };
     if (map[key]) store.set(map[key], typeof value === 'boolean' ? (value ? '1' : '0') : String(value));
   }
@@ -419,6 +427,11 @@
     renderChips($('subThemeChips'), themes.length ? themes : [{ v: 'classic', t: '经典白字' }],
       S.settings.subStyle, (v) => { saveSetting('subStyle', v); renderParamChips(); toast('字幕样式：' + ((themes.find((x) => x.v === v) || {}).t || v) + '（重新合成成片生效）'); });
     renderChips($('transChips'), TRANS_OPTIONS, S.settings.transition, (v) => { saveSetting('transition', v); renderParamChips(); });
+    const imEl = $('imgModeChips');
+    if (imEl) renderChips(imEl, IMG_MODE_OPTIONS, S.settings.imageMode || 'auto', (v) => {
+      saveSetting('imageMode', v); renderParamChips();
+      toast(v === 'both' ? '双通道对比：出两组候选（约双倍消耗），可在候选卡上挑一张' : '生图通道已切换：' + ((IMG_MODE_OPTIONS.find((x) => x.v === v) || {}).t || v));
+    });
     $('sceneRange').value = S.settings.scenes;
     $('sceneValue').textContent = S.settings.scenes;
     $('labelOn').checked = !!S.settings.labelOn;
@@ -698,10 +711,20 @@
     const list = candsOf(idx);
     if (!list.length) return;
     const picked = Number((S.shots.picked || {})[String(idx)] || 0);
+    const variants = (S.shots.variants || {})[String(idx)] || [];
+    const badge = (c) => {
+      const v = variants.find((x) => Number(x.k) === Number(c.k));
+      if (!v) return '';
+      if (v.mode === 'ref') {
+        return '<span class="cand-mode ref' + (v.applied ? '' : ' down') + '">' +
+          (v.applied ? '参考图' : v.fallback ? '参考图·已回退' : '参考图·未生效') + '</span>';
+      }
+      return '<span class="cand-mode text">纯提示词</span>';
+    };
     const html = '<div class="cands"><span class="cands-label">候选 · 点一张定为首帧</span>' +
       list.map((c) => '<button class="cand' + (picked === c.k ? ' on' : '') + '" data-act="pick" data-k="' + c.k + '">' +
         '<img src="' + c.url + '?t=' + c.t + '" alt="候选 ' + (c.k + 1) + '" loading="lazy">' +
-        '<span class="cand-k">' + (c.k + 1) + '</span></button>').join('') + '</div>';
+        badge(c) + '<span class="cand-k">' + (c.k + 1) + '</span></button>').join('') + '</div>';
     shot.insertAdjacentHTML('beforeend', html);
   }
 
@@ -1184,7 +1207,7 @@
     });
     S.sessionId = d.session_id;
     S.shots = { images: {}, candidates: {}, audios: {}, videos: {}, endframes: {}, refs: {},
-                parts: {}, final: null, finalClean: null, picked: {}, srt: null, meta: {} };
+                parts: {}, final: null, finalClean: null, picked: {}, srt: null, meta: {}, variants: {} };
     return S.sessionId;
   }
 
@@ -1197,7 +1220,7 @@
         audios: d.audios || {}, videos: d.videos || {}, endframes: d.endframes || {},
         refs: d.refs || {}, parts: d.parts || {}, final: d.final || null,
         finalClean: d.final_clean || null, picked: d.picked || {},
-        srt: d.srt || null, meta: d.meta || {},
+        srt: d.srt || null, meta: d.meta || {}, variants: d.variants || {},
       };
       mergeSceneParams(d.meta && d.meta.scene);
     } catch (_) { /* 保持内存状态 */ }
@@ -1280,6 +1303,7 @@
       voice: (s && s.voice) || S.settings.voice || '',
       speed: Number((s && s.speed) || S.settings.speed || 1) || 1,
       ref_image: refFor(idx),
+      image_mode: S.settings.imageMode || 'auto',
       cast: (S.settings.cast || []).filter((c) => c && String(c.name || '').trim() && c.voice)
         .map((c) => ({ name: String(c.name).trim().slice(0, 12), voice: c.voice })),
     }, extra || {});
@@ -1305,10 +1329,21 @@
       S.shots.images[String(idx)] = d.image;
       S.shots.candidates[String(idx)] = d.candidates || [];
       S.shots.picked[String(idx)] = 0;
+      (S.shots.variants || (S.shots.variants = {}))[String(idx)] = d.variants || [];
       paintImage(idx); paintCands(idx); paintRail(); paintBar();
       setCell(idx, 'image', 'ok', '已就绪');
       if (asset('videos', idx)) setCell(idx, 'video', 'stale', '首帧已换 · 建议重出');
-      track('image', idx, d.image, { image_prompt: base, camera: s.camera || '', seed: s.seed || null }, '分镜首帧');
+      const vs = d.variants || [];
+      if (vs.length) {
+        const nr = vs.filter((v) => v.mode === 'ref' && v.applied).length;
+        const nt = vs.filter((v) => v.mode === 'text').length;
+        logLine('第 ' + idx + ' 幕生图通道：' + (d.image_mode || 'auto') +
+          '（参考图 ' + nr + ' 张 / 纯提示词 ' + nt + ' 张' +
+          (vs.some((v) => v.fallback) ? '，有候选已回退纯文生图' : '') + '）');
+      }
+      if (d.note) toast(d.note);
+      track('image', idx, d.image, { image_prompt: base, camera: s.camera || '', seed: s.seed || null,
+        image_mode: d.image_mode || 'auto', variants: vs }, '分镜首帧');
       refreshAssetBadge();
       (d.candidates || []).forEach((c, k) => {
         track('card', idx, c.url, { image_prompt: (prompts && prompts[k]) || base, k: c.k }, '抽卡 ' + (c.k + 1));
@@ -1795,7 +1830,7 @@
       S.cloudProjectId = null; S.cloudProjectPromise = null;
     }
     S.shots = { images: {}, candidates: {}, audios: {}, videos: {}, endframes: {}, refs: {},
-                parts: {}, final: null, finalClean: null, picked: {}, srt: null, meta: {} };
+                parts: {}, final: null, finalClean: null, picked: {}, srt: null, meta: {}, variants: {} };
     S.ui = { running: false, stop: false, status: {}, logs: [], lastJobMsg: '',
              stageNote: '', advOpen: {}, saveTimer: null };
     $('player').removeAttribute('src');
@@ -2840,7 +2875,7 @@
     S.qc = { busy: false, data: null };
     S.sessionId = null; S.taskId = null; S.taskStatus = 'idle';
     S.shots = { images: {}, candidates: {}, audios: {}, videos: {}, endframes: {}, refs: {},
-                parts: {}, final: null, finalClean: null, picked: {}, srt: null, meta: {} };
+                parts: {}, final: null, finalClean: null, picked: {}, srt: null, meta: {}, variants: {} };
     S.ui = { running: false, stop: false, status: {}, logs: [], lastJobMsg: '',
              stageNote: '', advOpen: {}, saveTimer: null };
     const primaryVoice = (scenes.find((s) => s.voice) || {}).voice || S.settings.voice || '';
@@ -3504,7 +3539,7 @@
     syncCanvasEntry();
     loadSettings();
     syncProjectTitle();
-    const BUILD = '20261227a';
+    const BUILD = '20261227b';
     const bt = $('buildTag');
     if (bt) bt.textContent = 'v' + BUILD;
 
@@ -3702,7 +3737,7 @@
       S.qc = { busy: false, data: null };
       store.set('aigc.project.title', '');
       S.shots = { images: {}, candidates: {}, audios: {}, videos: {}, endframes: {}, refs: {},
-                  parts: {}, final: null, finalClean: null, picked: {}, srt: null, meta: {} };
+                  parts: {}, final: null, finalClean: null, picked: {}, srt: null, meta: {}, variants: {} };
       S.ui = { running: false, stop: false, status: {}, logs: [], lastJobMsg: '',
                stageNote: '', advOpen: {}, saveTimer: null };
       $('brief').value = '';

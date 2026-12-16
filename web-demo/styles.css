@@ -1057,3 +1057,12 @@ body.auth-locked .wb { filter: blur(3px); pointer-events: none; user-select: non
 /* ---------------- P16 成片包装（片头/片尾） ---------------- */
 .pp-grid { display: flex; flex-direction: column; gap: 6px; }
 .pp-grid input { width: 100%; }
+
+/* ---------------- P17 双通道生图候选标注 ---------------- */
+.cand-mode {
+  position: absolute; left: 3px; bottom: 3px; z-index: 2;
+  font-size: 9px; line-height: 1.2; padding: 2px 5px; border-radius: 5px;
+  color: #fff; background: rgba(43, 96, 168, .88); white-space: nowrap;
+}
+.cand-mode.text { background: rgba(88, 96, 112, .88); }
+.cand-mode.ref.down { background: rgba(176, 96, 32, .9); }

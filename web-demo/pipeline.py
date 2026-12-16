@@ -333,11 +333,22 @@ def image_size_for(model: str, ratio: str) -> str:
 
 async def _fetch_image(client: httpx.AsyncClient, cfg: PipelineConfig, prompt: str,
                        dest: Path, stage: str = "GENERATING_IMAGES",
-                       ref: Path | None = None, **extra) -> Path:
+                       ref: Path | None = None, ref_meta: dict | None = None,
+                       **extra) -> Path:
+    """生成一张图；ref_meta 回传参考图通道是否真正生效。
+
+    applied=True 表示「走了图生图通道」，不代表主体一定与参考图一致；
+    fallback=True 表示模型拒绝 image 参数、已自动回退纯文生图。
+    """
+    want_ref = bool(ref and Path(ref).is_file())
+    if ref_meta is not None:
+        ref_meta.update({"requested": want_ref, "applied": False, "fallback": False})
     if use_free(cfg.api_key, cfg.image_model):
         w, h = free_media.pixel_size(cfg.ratio, cfg.resolution)
         seed = str(extra.get("seed") or "")
         await asyncio.to_thread(free_media.make_image, dest, w, h, prompt, seed, ref)
+        if ref_meta is not None:
+            ref_meta["applied"] = want_ref
         return dest
     payload = {"model": cfg.image_model, "prompt": prompt,
                "image_size": image_size_for(cfg.image_model, cfg.ratio)}
@@ -352,10 +363,14 @@ async def _fetch_image(client: httpx.AsyncClient, cfg: PipelineConfig, prompt: s
             with_ref = dict(payload)
             with_ref["image"] = _to_data_uri(Path(ref), "image/png")
             data = await _post_json(client, "/images/generations", cfg.api_key, with_ref, stage)
+            if ref_meta is not None:
+                ref_meta["applied"] = True
         except PipelineError as first:
             msg = str(first)
             if any(code in msg for code in ("（400）", "（404）", "（422）")):
                 logger.info("参考图参数被模型拒绝，回退纯文生图：%s", msg[:120])
+                if ref_meta is not None:
+                    ref_meta["fallback"] = True
                 data = None
             else:
                 raise
@@ -409,16 +424,27 @@ async def gen_images(client: httpx.AsyncClient, cfg: PipelineConfig, scenes: lis
 
 async def gen_image_candidates(client: httpx.AsyncClient, cfg: PipelineConfig, scene: Scene,
                                prompts: list[str], workdir: Path,
-                               ref: Path | None = None) -> list[Path]:
-    """抽卡：同一幕一次出多张，落 img-N-cK.png，互不覆盖。"""
+                               ref: Path | None = None,
+                               ref_meta: list[dict] | None = None,
+                               k_offset: int = 0) -> list[Path]:
+    """抽卡：同一幕一次出多张，落 img-N-cK.png，互不覆盖。
+
+    ref_meta 逐张回传参考图通道状态；k_offset 让两条通道的候选落在不同编号，
+    默认 0 保持旧调用方行为不变。
+    """
     outs: list[Path] = []
 
     async def one(k: int, prompt: str) -> None:
-        dest = workdir / f"img-{scene.index}-c{k}.png"
+        dest = workdir / f"img-{scene.index}-c{k + k_offset}.png"
         seed = (scene.seed + k) if scene.seed else None
+        st: dict = {}
         await _fetch_image(client, cfg, prompt[:1800], dest,
                            negative_prompt=scene.negative_prompt, seed=seed,
-                           ref=ref or scene.ref_image)
+                           ref=ref, ref_meta=st)
+        if ref_meta is not None:
+            while len(ref_meta) <= k:
+                ref_meta.append({})
+            ref_meta[k] = st
         outs.append(dest)
 
     await asyncio.gather(*[one(k, p) for k, p in enumerate(prompts)])

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>智绘工坊 · AI 视频创作台</title>
 <script async src="https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-analytics@latest/lib/analytics.global.js"></script>
-<link rel="stylesheet" href="./styles.css?v=20261227a" />
+<link rel="stylesheet" href="./styles.css?v=20261227b" />
 </head>
 <body class="auth-locked">
 <div class="auth-gate" id="authGate">
@@ -291,6 +291,8 @@
         <label class="field checkline"><input type="checkbox" id="subBi" />
           <span>中英双语字幕（每句自动附英文译文）</span></label>
         <div class="field"><span>转场</span><div class="chips" id="transChips"></div></div>
+        <div class="field"><span>生图通道</span><div class="chips" id="imgModeChips"></div></div>
+        <p class="pnote">双通道对比会同时出「参考图 + 提示词」与「单提示词」两组候选（约双倍耗时/费用），出图后可在候选卡上挑一张。</p>
         <div class="field"><span>片头片尾（可选，重新合成生效）</span>
           <div class="pp-grid">
             <input type="text" id="introTitle" maxlength="40" placeholder="片头标题，如：雨夜重逢（留空不加片头）" autocomplete="off" />
@@ -439,6 +441,6 @@
 <div class="toast hidden" id="toast"></div>
 <script src="./vendor/workbuddy-cloud-sdk.js?v=20261218e"></script>
 <script src="./cloud.js?v=20261218e"></script>
-<script src="./app.js?v=20261227a"></script>
+<script src="./app.js?v=20261227b"></script>
 </body>
 </html>
