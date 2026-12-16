@@ -1896,11 +1896,14 @@
         resumeWatch(n, j.job_id);
       });
       // 本地记录为运行中但服务端已无对应任务：标记中断，给出重试入口
+      let lostMarked = false;
       S.nodes.forEach((n) => {
         if (n.status === 'running' && !activeByNode[n.id] && !S.jobs[n.id]) {
           markRunFail(n, new Error('任务已中断（页面刷新/服务重启），请点重试失败重跑'));
+          lostMarked = true;
         }
       });
+      if (lostMarked) save();
       updateRetryBtn();
     } catch (_) { /* 旧后端或离线时忽略 */ }
   }

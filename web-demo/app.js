@@ -934,6 +934,7 @@
       (s.camera || s.motion ? '<span class="shot-tag">' + esc(((S.config.cameras || []).find((c) => c.v === s.camera) || {}).t || '') +
         (s.motion ? ' · 幅度 ' + s.motion : '') + '</span>' : '') +
       '<div class="shot-ops">' +
+      '<button class="mini" data-act="history" title="查看这一幕的历史版本，可一键恢复">历史</button>' +
       '<button class="mini" data-act="up" title="上移">↑</button>' +
       '<button class="mini" data-act="down" title="下移">↓</button>' +
       '<button class="mini" data-act="dup" title="复制这一幕">⧉</button>' +
@@ -1138,6 +1139,106 @@
     cloudSyncProject();
   }
 
+  // ---------------------------------------------------------------- P18 版本历史
+  let histIdx = 0;
+
+  function histModeLabel(v) {
+    return ({ auto: '自动', ref: '仅参考图', text: '仅提示词', both: '双通道对比' })[v] || v || '';
+  }
+
+  async function openHistory(idx) {
+    if (!S.sessionId) { toast('还没有会话素材：先生成画面或镜头再来查看历史', true); return; }
+    const m = $('histModal');
+    if (!m) return;
+    histIdx = idx;
+    $('histTitle').textContent = '第 ' + idx + ' 幕 · 历史版本';
+    $('histBody').innerHTML = '<div class="hist-empty">加载中…</div>';
+    m.classList.remove('hidden');
+    await loadHistory(idx);
+  }
+
+  function closeHistory() {
+    const m = $('histModal');
+    if (m) m.classList.add('hidden');
+  }
+
+  async function loadHistory(idx) {
+    try {
+      const d = await getJson('/api/shot/history?session_id=' + encodeURIComponent(S.sessionId) + '&index=' + idx);
+      if (histIdx !== idx) return;
+      paintHistory(d.items || []);
+    } catch (e) {
+      if (histIdx !== idx) return;
+      $('histBody').innerHTML = '<div class="hist-empty">读取历史版本失败：' + esc(humanError(e)) + '</div>';
+    }
+  }
+
+  function paintHistory(items) {
+    const box = $('histBody');
+    if (!box) return;
+    if (!items.length) {
+      box.innerHTML = '<div class="hist-empty">这一幕还没有历史版本。<br>重新生成画面 / 尾帧 / 镜头后，旧版本会自动留档在这里，可随时恢复。</div>';
+      return;
+    }
+    box.innerHTML = '<div class="hist-grid">' + items.map((x) => {
+      const when = x.t ? new Date(x.t * 1000).toLocaleString('zh-CN', { hour12: false }) : '';
+      const tags = '<span class="hist-tag kind">' + esc(x.kind_label || x.kind) + '</span>' +
+        (x.source_label ? '<span class="hist-tag">' + esc(x.source_label) + '</span>' : '') +
+        (x.image_mode ? '<span class="hist-tag">' + esc(histModeLabel(x.image_mode)) + '</span>' : '') +
+        (x.ref_applied === true ? '<span class="hist-tag on">参考图生效</span>' : '');
+      const media = x.kind === 'video'
+        ? '<video class="hist-thumb" controls preload="metadata" playsinline src="' + esc(x.url) + '"></video>'
+        : '<img class="hist-thumb" src="' + esc(x.url) + '" alt="历史版本" loading="lazy">';
+      return '<article class="hist-card' + (x.current ? ' current' : '') + '" data-hist-id="' + esc(x.id) + '">' +
+        '<div class="hist-thumb-wrap">' + media + (x.current ? '<span class="hist-cur">当前</span>' : '') + '</div>' +
+        '<div class="hist-info"><div class="hist-tags">' + tags + '</div>' +
+        (x.prompt ? '<p class="hist-prompt" title="' + esc(x.prompt) + '">' + esc(x.prompt) + '</p>' : '') +
+        '<div class="hist-when">' + esc(when) + '</div>' +
+        (x.current ? '' : '<button class="btn mini hist-restore" data-hist-restore="' + esc(x.id) + '" type="button">恢复此版本</button>') +
+        '</div></article>';
+    }).join('') + '</div>';
+  }
+
+  async function restoreHistory(id) {
+    if (!S.sessionId || !histIdx) return;
+    const btn = document.querySelector('[data-hist-restore="' + id + '"]');
+    if (btn) { btn.disabled = true; btn.textContent = '恢复中…'; }
+    const idx = histIdx;
+    try {
+      const d = await postJson('/api/shot/history/restore', { session_id: S.sessionId, index: idx, id });
+      if (d.image) S.shots.images[String(idx)] = d.image;
+      if (d.endframe) S.shots.endframes[String(idx)] = d.endframe;
+      if (d.video) {
+        S.shots.videos[String(idx)] = d.video;
+        S.shots.parts[String(idx)] = d.parts || [];
+      }
+      if (d.picked) S.shots.picked = d.picked;
+      paintImage(idx); paintVideo(idx); paintRail(); paintBar();
+      if (d.kind === 'image') {
+        if (asset('videos', idx)) setCell(idx, 'video', 'stale', '首帧已恢复 · 建议重出');
+        setCell(idx, 'image', 'ok', '已恢复');
+      } else if (d.kind === 'video') {
+        setCell(idx, 'video', 'ok', '已恢复');
+      }
+      logLine('第 ' + idx + ' 幕已恢复历史' + (d.kind === 'video' ? '镜头' : (d.kind === 'endframe' ? '尾帧' : '首帧')), 'ok');
+      toast('已恢复历史版本');
+      await loadHistory(idx);
+    } catch (e) {
+      toast('恢复失败：' + humanError(e), true);
+      await loadHistory(idx);
+    }
+  }
+
+  function bindHistory() {
+    if (!$('histModal')) return;
+    $('histClose').addEventListener('click', closeHistory);
+    $('histModal').addEventListener('click', (e) => {
+      if (e.target.closest('[data-hclose]')) { closeHistory(); return; }
+      const rb = e.target.closest('[data-hist-restore]');
+      if (rb) restoreHistory(rb.dataset.histRestore);
+    });
+  }
+
   function onBoardClick(ev) {
     const b = ev.target.closest('[data-act]');
     if (!b) return;
@@ -1151,6 +1252,7 @@
     const idx = Number(b.closest('.shot').dataset.idx);
     if (act === 'ref') { openRefPicker(idx); return; }
     if (act === 'ref-clear') { clearSceneRef(idx); return; }
+    if (act === 'history') { openHistory(idx); return; }
     const s = sceneByIndex(idx);
     if (!s) return;
     if (act === 'image') genImage(idx, 1);
@@ -3539,7 +3641,7 @@
     syncCanvasEntry();
     loadSettings();
     syncProjectTitle();
-    const BUILD = '20261227b';
+    const BUILD = '20261227c';
     const bt = $('buildTag');
     if (bt) bt.textContent = 'v' + BUILD;
 
@@ -3850,6 +3952,7 @@
       if (btn) deleteGalleryProject(btn.dataset.gdel, btn);
     });
     bindAssets();
+    bindHistory();
 
     // 空格：成片播放/暂停；Esc：收起面板
     document.addEventListener('keydown', (e) => {
@@ -3859,7 +3962,10 @@
         const v = $('player');
         if (v && v.src) { e.preventDefault(); v.paused ? v.play() : v.pause(); }
       }
-      if (e.key === 'Escape') showPanel(false);
+      if (e.key === 'Escape') {
+        if ($('histModal') && !$('histModal').classList.contains('hidden')) { closeHistory(); return; }
+        showPanel(false);
+      }
     });
   }
 

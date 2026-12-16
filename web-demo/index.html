@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>智绘工坊 · AI 视频创作台</title>
 <script async src="https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-analytics@latest/lib/analytics.global.js"></script>
-<link rel="stylesheet" href="./styles.css?v=20261227b" />
+<link rel="stylesheet" href="./styles.css?v=20261227c" />
 </head>
 <body class="auth-locked">
 <div class="auth-gate" id="authGate">
@@ -438,9 +438,20 @@
   </div>
 </div>
 
+<div class="hist-modal hidden" id="histModal" role="dialog" aria-modal="true" aria-label="历史版本">
+  <div class="hist-mask" data-hclose="1"></div>
+  <div class="hist-sheet">
+    <header class="hist-head">
+      <div class="hist-title"><b id="histTitle">历史版本</b><span id="histSub">重出前的旧版本会自动留档，可随时恢复</span></div>
+      <button class="icon-btn" id="histClose" title="关闭">×</button>
+    </header>
+    <div class="hist-body" id="histBody"><div class="hist-empty">加载中…</div></div>
+  </div>
+</div>
+
 <div class="toast hidden" id="toast"></div>
 <script src="./vendor/workbuddy-cloud-sdk.js?v=20261218e"></script>
 <script src="./cloud.js?v=20261218e"></script>
-<script src="./app.js?v=20261227b"></script>
+<script src="./app.js?v=20261227c"></script>
 </body>
 </html>

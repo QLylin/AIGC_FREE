@@ -1066,3 +1066,39 @@ body.auth-locked .wb { filter: blur(3px); pointer-events: none; user-select: non
 }
 .cand-mode.text { background: rgba(88, 96, 112, .88); }
 .cand-mode.ref.down { background: rgba(176, 96, 32, .9); }
+
+/* ---------------- P18 版本历史 ---------------- */
+.hist-modal { position: fixed; inset: 0; z-index: 620; display: grid; place-items: center; padding: 24px; }
+.hist-modal.hidden { display: none; }
+.hist-mask { position: absolute; inset: 0; background: rgba(18, 22, 38, .42); }
+.hist-sheet { position: relative; width: min(860px, 100%); max-height: min(680px, 88vh); background: var(--panel);
+  border-radius: 18px; box-shadow: 0 24px 70px rgba(20, 24, 40, .22); display: flex; flex-direction: column; overflow: hidden; }
+.hist-head { display: flex; align-items: center; gap: 12px; padding: 15px 18px 12px; border-bottom: 1px solid var(--line-soft); }
+.hist-title { display: flex; align-items: baseline; gap: 10px; flex: 1; min-width: 0; }
+.hist-title b { font-size: 16px; white-space: nowrap; }
+.hist-title span { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hist-body { flex: 1; overflow: auto; padding: 16px 18px 20px; }
+.hist-empty { text-align: center; color: var(--muted); font-size: 13px; padding: 46px 12px; line-height: 1.9; }
+.hist-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 14px; }
+.hist-card { border: 1px solid var(--line); border-radius: 14px; overflow: hidden; background: #fff; display: flex; flex-direction: column; }
+.hist-card.current { border-color: #bfc5f4; box-shadow: 0 0 0 2px rgba(88, 92, 214, .10); }
+.hist-thumb-wrap { position: relative; background: #0f1729; aspect-ratio: 16 / 9; overflow: hidden; }
+.hist-thumb { width: 100%; height: 100%; object-fit: contain; display: block; }
+.hist-cur { position: absolute; top: 8px; left: 8px; padding: 2px 8px; border-radius: 999px; font-size: 11px;
+  background: var(--accent); color: #fff; }
+.hist-info { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.hist-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+.hist-tag { font-size: 10.5px; padding: 2px 6px; border-radius: 5px; background: #f1f2f7; color: var(--muted); white-space: nowrap; }
+.hist-tag.kind { background: #eef0fe; color: var(--accent); }
+.hist-tag.on { background: #e7f6ee; color: #1d7a46; }
+.hist-prompt { margin: 0; font-size: 12px; color: var(--text-2); line-height: 1.45; display: -webkit-box;
+  -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.hist-when { font-size: 11px; color: var(--muted); }
+.hist-restore { align-self: flex-start; margin-top: 2px; cursor: pointer; }
+@media (max-width: 640px) {
+  .hist-modal { padding: 0; }
+  .hist-sheet { width: 100%; height: 100%; max-height: none; border-radius: 0; }
+  .hist-head { padding: 12px 14px 10px; }
+  .hist-title span { display: none; }
+  .hist-grid { grid-template-columns: 1fr; }
+}

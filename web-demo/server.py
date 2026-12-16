@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import hashlib
 import logging
 import os
 import re
@@ -278,6 +279,12 @@ class PickIn(BaseModel):
     session_id: str
     index: int = Field(1, ge=1, le=24)
     k: int = 0
+
+
+class HistoryRestoreIn(BaseModel):
+    session_id: str
+    index: int = Field(1, ge=1, le=24)
+    id: str = ""
 
 
 class OrderIn(BaseModel):
@@ -940,7 +947,7 @@ async def config():
         "features": {"share": True, "roles": True, "storyboard": True, "canvas_jobs": True,
                      "subtitles_bi": True, "duck": True, "library_sqlite": True,
                      "multi_ref": True, "script": True, "qc": True, "script_edit": True,
-                     "packaging": True, "dual_channel": True},
+                     "packaging": True, "dual_channel": True, "history": True},
     }
 
 
@@ -992,6 +999,159 @@ def _shot_parts(d: Path, idx: int) -> list[Path]:
         parts.append(p)
         n += 1
     return parts
+
+
+# ---------------------------------------------------------------- P18 版本历史
+# 每次重出首帧 / 尾帧 / 镜头前，先把当前生效的文件复制进 history/ 并登记；
+# 内容与最新一条相同则不重复归档（选同一候选、连续恢复同一版都不会刷记录）。
+HISTORY_MAX = 8              # 每幕每类（首帧 / 尾帧 / 镜头）保留最近 N 版
+_HIST_KIND_LABEL = {"image": "首帧", "endframe": "尾帧", "video": "镜头"}
+_HIST_SOURCE_LABEL = {"regen": "重新生成", "pick": "换候选", "extend": "延长前",
+                      "before-restore": "恢复前"}
+
+
+def _hist_dir(d: Path) -> Path:
+    h = d / "history"
+    h.mkdir(parents=True, exist_ok=True)
+    return h
+
+
+def _hist_load(d: Path) -> list[dict]:
+    p = d / "history" / "index.json"
+    if p.is_file():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return [x for x in data if isinstance(x, dict)]
+        except Exception:
+            pass
+    return []
+
+
+def _hist_save(d: Path, items: list[dict]) -> None:
+    try:
+        h = _hist_dir(d)
+        tmp = h / "index.tmp"
+        tmp.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(h / "index.json")
+    except Exception:
+        logger.warning("写入 %s 的历史索引失败", d.name)
+
+
+def _hist_sha(files: list[Path]) -> str:
+    h = hashlib.sha1()
+    try:
+        for p in files:
+            with open(p, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+    except OSError:
+        return ""
+    return h.hexdigest()
+
+
+def _hist_current_files(d: Path, idx: int, kind: str) -> list[Path]:
+    """当前生效的素材：首帧 img-N.png / 尾帧 img-N-end.png / 镜头 video-N.mp4 及其分段。"""
+    if kind == "image":
+        p = d / f"img-{idx}.png"
+        return [p] if p.is_file() else []
+    if kind == "endframe":
+        p = d / f"img-{idx}-end.png"
+        return [p] if p.is_file() else []
+    if kind == "video":
+        return _shot_parts(d, idx)
+    return []
+
+
+def _hist_archive(d: Path, idx: int, kind: str, source: str = "regen",
+                  prompt: str | None = None) -> dict | None:
+    """把当前生效素材复制进 history/ 并登记一条历史；与最新一条内容相同则跳过。"""
+    cur = _hist_current_files(d, idx, kind)
+    if not cur:
+        return None
+    sha = _hist_sha(cur)
+    if not sha:
+        return None
+    items = _hist_load(d)
+    same = [x for x in items if x.get("idx") == idx and x.get("kind") == kind]
+    if same and same[-1].get("sha") == sha:
+        return None
+    meta = _load_meta(d)
+    hdir = _hist_dir(d)
+    eid = uuid.uuid4().hex[:10]
+    stored: list[str] = []
+    for i, p in enumerate(cur):
+        tail = f"-p{i + 1}" if (kind == "video" and i > 0) else ""
+        name = f"{kind}-{idx}-{eid}{tail}{p.suffix}"
+        shutil.copy2(p, hdir / name)
+        stored.append(name)
+    info: dict = {"id": eid, "idx": idx, "kind": kind, "files": stored, "sha": sha,
+                  "t": int(time.time()), "source": source, "prompt": "", "image_mode": "",
+                  "ref_applied": None, "duration": None}
+    if prompt is not None:
+        info["prompt"] = str(prompt)[:200]
+    elif kind == "image":
+        info["prompt"] = str((meta.get("last_image_prompt") or {}).get(str(idx), ""))[:200]
+    elif kind == "endframe":
+        info["prompt"] = str((meta.get("last_endframe_prompt") or {}).get(str(idx), ""))[:200]
+    elif kind == "video":
+        info["prompt"] = str((meta.get("last_motion_prompt") or {}).get(str(idx), ""))[:200]
+    if kind == "image":
+        info["image_mode"] = str((meta.get("image_mode") or {}).get(str(idx), ""))[:20]
+        vs = (meta.get("variants") or {}).get(str(idx)) or []
+        pk = int((meta.get("picked") or {}).get(str(idx), 0) or 0)
+        v = next((x for x in vs if int(x.get("k", -1)) == pk), None)
+        if v:
+            info["ref_applied"] = bool(v.get("applied")) if v.get("mode") == "ref" else False
+    if kind == "video":
+        info["duration"] = (meta.get("video") or {}).get(str(idx))
+    items.append(info)
+    same = [x for x in items if x.get("idx") == idx and x.get("kind") == kind]
+    if len(same) > HISTORY_MAX:
+        drop = same[:-HISTORY_MAX]
+        drop_ids = {x.get("id") for x in drop}
+        for x in drop:
+            for n in x.get("files") or []:
+                (hdir / n).unlink(missing_ok=True)
+        items = [x for x in items if x.get("id") not in drop_ids]
+    _hist_save(d, items)
+    return info
+
+
+def _hist_public(d: Path, idx: int | None = None) -> list[dict]:
+    items = _hist_load(d)
+    hdir = _hist_dir(d)
+    cur_sha: dict[tuple, str] = {}
+    out: list[dict] = []
+    for pos, x in enumerate(items):
+        if idx is not None and x.get("idx") != idx:
+            continue
+        kind = x.get("kind")
+        files = [n for n in (x.get("files") or []) if (hdir / n).is_file()]
+        if not files:
+            continue
+        key = (x.get("idx"), kind)
+        if key not in cur_sha:
+            cf = _hist_current_files(d, x.get("idx"), kind)
+            cur_sha[key] = _hist_sha(cf) if cf else ""
+        out.append({
+            "id": x.get("id"), "index": x.get("idx"), "kind": kind,
+            "kind_label": _HIST_KIND_LABEL.get(kind, kind),
+            "source": x.get("source", ""),
+            "source_label": _HIST_SOURCE_LABEL.get(x.get("source", ""), x.get("source", "")),
+            "t": x.get("t", 0), "prompt": x.get("prompt", ""),
+            "image_mode": x.get("image_mode", ""), "ref_applied": x.get("ref_applied"),
+            "duration": x.get("duration"),
+            "current": bool(cur_sha[key]) and x.get("sha") == cur_sha[key],
+            "url": f"/api/history/{d.name}/{files[0]}",
+            "files": [f"/api/history/{d.name}/{n}" for n in files],
+            "_pos": pos,
+        })
+    # 同一秒内多次归档时 t 相同：用写入顺序兜底，保证最新一版排最前
+    out.sort(key=lambda z: (z.get("t") or 0, z.get("_pos", 0)), reverse=True)
+    for z in out:
+        z.pop("_pos", None)
+    return out
 
 
 def _scan_assets(d: Path) -> dict:
@@ -1517,6 +1677,7 @@ async def shot_image(req: ShotIn, request: Request):
     ref = _resolve_ref(d, req.ref_image)
     variants: list[dict] = []
     note = ""
+    _hist_archive(d, req.index, "image", source="regen")
     try:
         async with httpx.AsyncClient(timeout=pipeline.HTTP_TIMEOUT) as client:
             if mode in ("auto", "text", "ref") and len(prompts) == 1:
@@ -1568,7 +1729,8 @@ async def shot_image(req: ShotIn, request: Request):
         raise HTTPException(400, str(exc))
 
     _remember(d, req.index, variants={str(req.index): variants},
-              image_mode={str(req.index): mode}, variant_note={str(req.index): note})
+              image_mode={str(req.index): mode}, variant_note={str(req.index): note},
+              last_image_prompt={str(req.index): prompts[0][:200]})
     info = _scan_assets(d)
     eng, mdl = pipeline.engine_of(cfg, "image"), cfg.image_model
     main = info["images"].get(str(req.index))
@@ -1607,6 +1769,7 @@ async def shot_endframe(req: ShotIn, request: Request):
     scene = pipeline.Scene(index=req.index, image_prompt=prompt[:1200],
                            negative_prompt=req.negative_prompt, seed=req.seed)
     ref = _resolve_ref(d, req.ref_image)
+    _hist_archive(d, req.index, "endframe", source="regen")
     try:
         async with httpx.AsyncClient(timeout=pipeline.HTTP_TIMEOUT) as client:
             await pipeline._fetch_image(client, cfg, pipeline._decorate(cfg, scene),
@@ -1615,6 +1778,7 @@ async def shot_endframe(req: ShotIn, request: Request):
                                         ref=ref)
     except PipelineError as exc:
         raise HTTPException(400, str(exc))
+    _remember(d, req.index, last_endframe_prompt={str(req.index): prompt[:200]})
     info = _scan_assets(d)
     eng, mdl = pipeline.engine_of(cfg, "image"), cfg.image_model
     _lib_save_generated(d, request, d / f"img-{req.index}-end.png", prompt=prompt,
@@ -1736,6 +1900,9 @@ async def _run_video_job(job_id: str, d: Path, cfg: PipelineConfig, scene: pipel
     job = JOBS[job_id]
     try:
         async with VIDEO_GATE:
+            # 重出 / 延长前先把当前镜头（含分段）留档，出问题可恢复
+            await asyncio.to_thread(_hist_archive, d, scene.index, "video",
+                                    "extend" if kind == "extend" else "regen")
             if kind == "extend":
                 parts = _shot_parts(d, scene.index)
                 dest = d / f"video-{scene.index}-p{len(parts) + 1}.mp4"
@@ -1767,6 +1934,7 @@ async def _run_video_job(job_id: str, d: Path, cfg: PipelineConfig, scene: pipel
         _remember(d, scene.index,
                   video={str(scene.index): total},
                   parts={str(scene.index): [p.name for p in parts]},
+                  last_motion_prompt={str(scene.index): (scene.motion_prompt or "")[:200]},
                   video_ts=int(time.time()))
         meta = _load_meta(d)
         job.update(status="completed", message=("镜头已延长" if kind == "extend" else "镜头已生成"),
@@ -1828,10 +1996,93 @@ async def shot_pick(req: PickIn):
     src = d / f"img-{req.index}-c{req.k}.png"
     if not src.is_file():
         raise HTTPException(404, "该候选不存在")
+    cur = d / f"img-{req.index}.png"
+    # 选中的就是当前首帧（重复点同一张）时不留历史，避免刷重复记录
+    if cur.is_file() and _hist_sha([cur]) != _hist_sha([src]):
+        _hist_archive(d, req.index, "image", source="pick")
     shutil.copy2(src, d / f"img-{req.index}.png")
     _remember(d, req.index, picked={str(req.index): req.k}, video_ts=int(time.time()))
     info = _scan_assets(d)
     return {"ok": True, "index": req.index, "image": info["images"].get(str(req.index))}
+
+
+@app.get("/api/shot/history")
+async def shot_history(session_id: str, index: int = 0):
+    """历史版本列表：重出首帧 / 尾帧 / 镜头前会自动把上一版留档，按时间倒序返回。"""
+    d = _session_dir(session_id)
+    if not d:
+        raise HTTPException(404, "会话不存在或已过期")
+    return {"ok": True, "session_id": session_id, "index": index, "max": HISTORY_MAX,
+            "items": _hist_public(d, index if index > 0 else None)}
+
+
+@app.get("/api/history/{sid}/{name}")
+async def history_file(sid: str, name: str):
+    """历史版本文件回放（只允许读 history/ 目录下的文件）。"""
+    d = _session_dir(sid)
+    if not d:
+        raise HTTPException(404, "会话不存在")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name) or ".." in name:
+        raise HTTPException(400, "非法文件名")
+    hd = (d / "history").resolve()
+    p = (hd / name).resolve()
+    if hd not in p.parents or not p.is_file():
+        raise HTTPException(404, "文件不存在")
+    mime = {".png": "image/png", ".jpg": "image/jpeg", ".mp3": "audio/mpeg",
+            ".mp4": "video/mp4"}.get(p.suffix.lower(), "application/octet-stream")
+    return FileResponse(p, media_type=mime, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/shot/history/restore")
+async def shot_history_restore(req: HistoryRestoreIn):
+    """把某个历史版本恢复为当前生效素材；恢复前先把当前版本留档，便于反悔。"""
+    d = _session_dir(req.session_id)
+    if not d:
+        raise HTTPException(404, "会话不存在或已过期")
+    items = _hist_load(d)
+    ent = next((x for x in items if x.get("id") == req.id and x.get("idx") == req.index), None)
+    if not ent:
+        raise HTTPException(404, "历史版本不存在")
+    hdir = _hist_dir(d)
+    files = [hdir / n for n in (ent.get("files") or [])]
+    if not files or any(not p.is_file() for p in files):
+        raise HTTPException(404, "历史文件已缺失")
+    kind = ent.get("kind")
+    idx = req.index
+    cur = _hist_current_files(d, idx, kind)
+    if cur and _hist_sha(cur) != ent.get("sha"):
+        _hist_archive(d, idx, kind, source="before-restore")
+    if kind == "image":
+        shutil.copyfile(files[0], d / f"img-{idx}.png")   # 不保留旧 mtime，前端据此刷新缓存
+        _remember(d, idx, picked={str(idx): -1}, video_ts=int(time.time()))
+    elif kind == "endframe":
+        shutil.copyfile(files[0], d / f"img-{idx}-end.png")
+    elif kind == "video":
+        for old in list(d.glob(f"video-{idx}.mp4")) + list(d.glob(f"video-{idx}-p*.mp4")):
+            old.unlink(missing_ok=True)
+        names: list[str] = []
+        for i, p in enumerate(files):
+            dest = d / (f"video-{idx}.mp4" if i == 0 else f"video-{idx}-p{i + 1}.mp4")
+            shutil.copyfile(p, dest)
+            names.append(dest.name)
+        dur = ent.get("duration")
+        if not dur:
+            try:
+                dur = round(sum(media.duration_of(p, 0) for p in files), 3)
+            except Exception:
+                dur = 0
+        _remember(d, idx, video={str(idx): dur}, parts={str(idx): names},
+                  video_ts=int(time.time()))
+    else:
+        raise HTTPException(400, "该版本类型不支持恢复")
+    info = _scan_assets(d)
+    logger.info("会话 %s 第 %s 幕恢复历史版本 %s（%s）", d.name, idx, req.id, kind)
+    return {"ok": True, "index": idx, "kind": kind, "id": req.id,
+            "image": info["images"].get(str(idx)),
+            "endframe": info["endframes"].get(str(idx)),
+            "video": info["videos"].get(str(idx)),
+            "parts": info["parts"].get(str(idx), []),
+            "picked": info.get("picked", {})}
 
 
 @app.post("/api/shot/order")
