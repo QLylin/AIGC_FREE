@@ -20,7 +20,11 @@ python start.py            # 读取 PORT，默认 8000
 - `pipeline.py` 文生图 → 配音 → 图生视频（异步提交 + 轮询）
 - `media.py`   ffmpeg 画质层：探测、抽末帧、缩略图、字幕、拼接与混音
 - `index.html` / `styles.css` / `app.js` 三栏工作台（含分镜级生产台）
-- `cloud.js`  云端账号与隐私隔离层：手机号验证码 / 微信扫码登录、云端记录与素材读写
+- `cloud.js`  云端账号与隐私隔离层：手机号验证码 / 微信扫码登录、云端记录与素材读写；登录后换取后端 HttpOnly 会话 Cookie
+- `auth.py`   服务端鉴权：云端 access_token 校验、内测邀请码、HMAC 会话 Cookie、请求归属识别
+- `limits.py` 内测防护阈值：滑动窗口限流、单账号并发保护、每日上传额度账本、磁盘水位与配额
+- `legal.html` 内测版服务条款与隐私说明（`/legal`）
+- `ops_backup.py` 运维备份/恢复脚本（资产库、角色、分享、模板、任务与额度账本）
 - `vendor/workbuddy-cloud-sdk.js`  本地化的官方云服务 SDK（不依赖 CDN）
 
 ## 生产台能控制什么
@@ -71,3 +75,28 @@ python start.py            # 读取 PORT，默认 8000
 ## 密钥
 
 - 策划层密钥与媒体层（硅基流动）密钥都由浏览器随请求提交，服务端只在单次调用中使用，不落盘、不写日志、不进响应。
+- 浏览器端默认只把密钥保存在 `sessionStorage`（关闭标签页即失效）；在参数面板主动勾选「在此设备记住密钥」后才落 `localStorage`，退出登录会清除已保存的密钥。
+
+## 内测上线加固（P20）
+
+线上默认 `AIGC_AUTH_MODE=cloud`：除 `/health`、`/api/config`、`/api/auth/*`、只读分享与静态页外，所有 `/api/*` 必须携带登录后签发的 HttpOnly 会话 Cookie。
+
+- 登录流程：前端把 WorkBuddy Cloud `access_token`（与邀请码）提交 `POST /api/auth/login` → 后端向 `{AIGC_CLOUD_ENDPOINT}/.cloud/auth/v1/user/me` 校验 → 签发 HMAC-SHA256 签名 Cookie `aigc_sid`（`SameSite=Lax`、`HttpOnly`、线上默认 `Secure`，默认 7 天）。
+- 资源归属：cloud 模式下账号 ID 只取签名 Cookie，忽略前端 `X-Owner-Id`；会话 `meta.json`、画布 `canvas.json`/`.owner` 记录归属，跨账号读/写/删/查任务一律拒绝或返回空/占位。
+- 内测准入：`AIGC_INVITE_CODES`（逗号分隔，不区分大小写）配置后登录必须填邀请码。
+- 限流与配额（单进程内存/本地账本，均可用环境变量覆盖）：
+  - 限流：普通写 600/分、生成 30/分、上传 60/分、登录 15/分（按 IP），超限返回 429 + `Retry-After`；单账号并发生成/上传默认 4。
+  - 配额：每日上传 300MB/账号（账本落盘 `.quotas.json`，重启不丢）、个人工作区 1GB、活跃会话 30、画布 30；后台任务排队上限 20；磁盘剩余低于 500MB 水位时先清理过期目录，仍不足返回 503。
+- 安全：跨站 Origin 写请求 403；上传按文件魔数校验真实媒体类型（图片/视频/音频）且核对扩展名；统一安全响应头（CSP、`X-Frame-Options: DENY`、`Referrer-Policy`、`Permissions-Policy`、`nosniff`、反代 https 时 HSTS）与 API `Cache-Control: no-store`；访问日志对分享 token 打码，不记录查询串、Cookie 与密钥；cloud 模式关闭 `/docs` 与 `/openapi.json`。
+- 分享：`/api/share/sh-*/` 与 `/api/share/sh-*/asset/*` 免登录只读，且仅放行该分享实际引用的媒体文件；成片/画布节点 URL 自动改写为分享只读路由，不暴露 `/api/asset`。
+- 保留期：工作目录会话/画布默认 24 小时回收（`AIGC_RETENTION_HOURS`），资产库按账号保留。
+- 运维备份（先停服务或在低峰执行）：
+
+```bash
+python ops_backup.py backup  --work-dir work --out backups      # 打包 _assets/_roles/_shares/_canvas_templates/.jobs.json/.quotas.json
+python ops_backup.py list    --out backups
+python ops_backup.py restore backups/xxx.tar.gz --work-dir work --yes
+```
+
+- 常用环境变量：`AIGC_AUTH_MODE=cloud|dev`（`dev` 仅本地/回归测试，允许 `X-Owner-Id`）、`AIGC_CLOUD_ENDPOINT`、`AIGC_CLOUD_PUBLISHABLE_KEY`、`AIGC_SESSION_SECRET`（未配置时启动随机生成，重启会使已登录 Cookie 失效，线上务必显式配置）、`AIGC_SESSION_TTL`、`AIGC_COOKIE_SECURE=0/1`、`AIGC_INVITE_CODES`、`AIGC_RL_*`、`AIGC_DAILY_UPLOAD_MB`、`AIGC_OWNER_DISK_MB`、`AIGC_DISK_WATERMARK_MB`、`AIGC_VIDEO_QUEUE_MAX`、`AIGC_MAX_SESSIONS_PER_OWNER`、`AIGC_MAX_CANVAS_PER_OWNER`、`AIGC_RETENTION_HOURS`。
+- `/health` 返回 `build / auth_mode / disk_free_mb / active_jobs / video_queue_max / retention_hours / session_secret`，供发布与监控探活。

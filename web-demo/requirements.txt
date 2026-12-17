@@ -1,5 +1,5 @@
-fastapi>=0.110
-uvicorn[standard]>=0.27
-httpx>=0.26
-imageio-ffmpeg>=0.5
-python-multipart>=0.0.9
+fastapi==0.168.0
+uvicorn[standard]==0.56.0
+httpx==0.29.0
+imageio-ffmpeg==0.8.2
+python-multipart==0.0.34

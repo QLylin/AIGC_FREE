@@ -24,8 +24,9 @@
 from __future__ import annotations
 
 import asyncio
-import json
+import contextvars
 import hashlib
+import json
 import logging
 import os
 import re
@@ -37,15 +38,18 @@ import time
 import unicodedata
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import agents
+import auth
 import free_media
+import limits
 import media
 import pipeline
 import qc
@@ -62,7 +66,7 @@ WORK_ROOT.mkdir(parents=True, exist_ok=True)
 FONT = ROOT / "assets" / "simhei.ttf"
 
 STAGES = ["SCRIPTING", "GENERATING_IMAGES", "GENERATING_AUDIO", "GENERATING_VIDEOS", "COMPOSING"]
-RETENTION_SECONDS = 3 * 60 * 60
+RETENTION_SECONDS = limits.RETENTION_HOURS * 3600
 # 素材路由只放行媒体与字幕文件，内部 json/tmp 等不对外
 _ASSET_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".mp3", ".wav", ".m4a", ".aac", ".ogg",
                ".mp4", ".mov", ".webm", ".srt"}
@@ -99,7 +103,13 @@ def is_valid_api_key(key: str) -> bool:
     return key.lower().startswith(API_KEY_PREFIXES)
 
 
-app = FastAPI(title="智绘工坊", docs_url=None, redoc_url=None)
+app = FastAPI(title="智绘工坊", docs_url=None, redoc_url=None,
+              openapi_url=("/openapi.json" if auth.mode() == "dev" else None))
+
+_OWNER_CTX: contextvars.ContextVar[str | None] = contextvars.ContextVar("aigc_owner", default=None)
+_RATE = limits.RateLimiter()
+_INFLIGHT = limits.ConcurrencyGuard()
+_QUOTAS = limits.QuotaStore(WORK_ROOT / ".quotas.json")
 
 TASKS: dict[str, dict] = {}
 PLANS: dict[str, dict] = {}
@@ -151,6 +161,143 @@ VIDEO_GATE = asyncio.Semaphore(max(1, int(os.environ.get("CC_VIDEO_SERVER", "2")
 CANVAS_GATE = asyncio.Semaphore(max(1, int(os.environ.get("CC_CANVAS_SERVER", "2"))))
 CANVAS_TASKS: dict[str, asyncio.Task] = {}
 _CANVAS_CANCEL: set[str] = set()
+
+
+# ------------------------------------------------------------------ 内测上线加固：鉴权 / 限流 / 安全头 / 日志脱敏
+_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "same-origin",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+    "Content-Security-Policy": (
+        "default-src 'self'; "
+        "script-src 'self' https://cdn.jsdelivr.net; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob: https:; "
+        "media-src 'self' data: blob: https:; "
+        "connect-src 'self' https:; "
+        "font-src 'self' data:; "
+        "frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    ),
+}
+
+
+def _sanitize_owner(raw: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "", (raw or "").strip())[:64] or "local"
+
+
+def _request_owner() -> str | None:
+    return _OWNER_CTX.get()
+
+
+def _client_ip(request: Request) -> str:
+    xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    if xff and re.fullmatch(r"[0-9a-fA-F:.]{3,45}", xff):
+        return xff
+    return request.client.host if request.client else "unknown"
+
+
+def _is_public_api(path: str, method: str) -> bool:
+    if not path.startswith("/api/"):
+        return True
+    if path in ("/health", "/api/config", "/api/auth/login", "/api/auth/logout", "/api/auth/me"):
+        return True
+    if method in ("GET", "HEAD"):
+        if re.fullmatch(r"/api/share/sh-[a-f0-9]{8,16}", path):
+            return True
+        if re.fullmatch(r"/api/share/sh-[a-f0-9]{8,16}/asset/[A-Za-z0-9_.-]{1,80}", path):
+            return True
+    return False
+
+
+def _rate_limit_for(bucket: str) -> int:
+    return {"gen": limits.RATE_GENERATE, "upload": limits.RATE_UPLOAD}.get(bucket, limits.RATE_GENERAL)
+
+
+def _json_429(detail: str, retry: int = 3) -> JSONResponse:
+    return JSONResponse({"detail": detail, "retry_after": retry}, status_code=429,
+                        headers={"Retry-After": str(retry)})
+
+
+@app.middleware("http")
+async def hardening_middleware(request: Request, call_next):
+    started = time.perf_counter()
+    rid = uuid.uuid4().hex[:12]
+    request.state.request_id = rid
+    path = request.url.path
+    method = request.method.upper()
+    resp = None
+    entered_owner: str | None = None
+    owner: str | None = None
+    try:
+        # 跨站写请求拦截（同源校验；无 Origin 的非浏览器调用不受影响）
+        if method not in ("GET", "HEAD", "OPTIONS"):
+            origin = (request.headers.get("origin") or "").strip()
+            if origin:
+                try:
+                    o_host = urlsplit(origin).netloc.lower()
+                except Exception:  # noqa: BLE001
+                    o_host = ""
+                hosts = {(request.headers.get("host") or "").lower(),
+                         (request.headers.get("x-forwarded-host") or "").lower()}
+                if o_host and o_host not in hosts:
+                    resp = JSONResponse({"detail": "跨站请求已拒绝"}, status_code=403)
+        public = _is_public_api(path, method)
+        if auth.mode() == "dev":
+            owner = _sanitize_owner(request.headers.get("x-owner-id") or "local")
+        else:
+            sess = auth.read_session(request.cookies.get(auth.COOKIE_NAME))
+            if sess:
+                owner = sess["id"]
+                request.state.user = sess
+        if resp is None and not public and not owner:
+            resp = JSONResponse({"detail": "请先登录后再操作"}, status_code=401)
+        if resp is None and path.startswith("/api/"):
+            if path == "/api/auth/login":
+                allowed, retry = _RATE.hit(f"login:{_client_ip(request)}", limits.RATE_LOGIN)
+                if not allowed:
+                    resp = _json_429("登录尝试过于频繁，请稍后再试", retry)
+            elif owner:
+                bucket = limits.classify(path, method)
+                if bucket:
+                    allowed, retry = _RATE.hit(f"{bucket}:{owner}", _rate_limit_for(bucket))
+                    if not allowed:
+                        resp = _json_429("操作过于频繁，请稍后再试", retry)
+                    elif bucket in ("gen", "upload"):
+                        if not _INFLIGHT.try_enter(owner):
+                            resp = _json_429("当前已有较多生成/上传在处理，请稍后再试", 4)
+                        else:
+                            entered_owner = owner
+        if resp is None:
+            token = _OWNER_CTX.set(owner)
+            try:
+                resp = await call_next(request)
+            finally:
+                _OWNER_CTX.reset(token)
+        for k, v in _SECURITY_HEADERS.items():
+            resp.headers.setdefault(k, v)
+        resp.headers.setdefault("X-Request-Id", rid)
+        if path.startswith("/api/"):
+            resp.headers.setdefault("Cache-Control", "no-store")
+        proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "").lower()
+        if proto == "https" and auth.mode() != "dev":
+            resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+        return resp
+    finally:
+        if entered_owner:
+            _INFLIGHT.leave(entered_owner)
+        log_path = "/api/share/[token]" if path.startswith("/api/share/sh-") else path
+        code = getattr(resp, "status_code", 500)
+        logger.info("req=%s %s %s -> %s %dms owner=%s", rid, method, log_path, code,
+                    int((time.perf_counter() - started) * 1000), owner or "-")
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    rid = getattr(request.state, "request_id", "-")
+    logger.exception("req=%s 未预期异常 %s %s: %s", rid, request.method,
+                     request.url.path[:160], exc.__class__.__name__)
+    return JSONResponse({"detail": "服务内部错误，请稍后重试", "request_id": rid}, status_code=500)
 
 
 def _noop(stage: str, message: str) -> None:
@@ -701,11 +848,11 @@ async def library_list(request: Request, category: str = "", media: str = "",
 
 
 @app.get("/api/library/file/{aid}")
-async def library_file(aid: str):
+async def library_file(aid: str, request: Request):
     if not re.fullmatch(r"as-[a-f0-9]{8,20}", aid):
         raise HTTPException(404, "资产不存在或已删除")
     hit = next((e for e in _lib_read() if e.get("id") == aid), None)
-    if not hit:
+    if not hit or (auth.mode() != "dev" and hit.get("owner") != _owner_id(request)):
         raise HTTPException(404, "资产不存在或已删除")
     path = LIB_DIR / Path(hit.get("file", "")).name
     if not path.is_file():
@@ -789,18 +936,23 @@ async def library_upload(request: Request, file: UploadFile = File(...), prompt:
     if ext not in LIB_EXT_MEDIA:
         raise HTTPException(400, "只支持图片（png/jpg/webp）、视频（mp4/webm/mov）或音频（mp3/wav/m4a）")
     media_kind = LIB_EXT_MEDIA[ext]
+    owner = _owner_id(request)
     limit_mb = {"image": 20, "video": 120, "audio": 30}[media_kind]
     data = await _read_limited(file, limit_mb * 1024 * 1024,
                                f"{LIB_MEDIA_LABEL[media_kind]}过大（上限 {limit_mb}MB）")
     if not data:
         raise HTTPException(400, "文件是空的")
+    sniff = _sniff_media(data)
+    if _MEDIA_KIND_BY_SNIFF.get(sniff) != media_kind:
+        raise HTTPException(400, "文件内容与扩展名不符，请上传真实的媒体文件")
+    _check_upload_quota(owner, len(data))
     media = media_kind
     LIB_DIR.mkdir(parents=True, exist_ok=True)
     tmp = LIB_DIR / ("_up-" + uuid.uuid4().hex[:12] + ext)
     try:
         tmp.write_bytes(data)
         entry = _lib_add_owner(
-            tmp, _owner_id(request),
+            tmp, owner,
             prompt=prompt or Path(file.filename or "").stem, label="手动上传",
             category="upload", source="上传", origin=f"upload/{tmp.name}", media=media)
     finally:
@@ -810,6 +962,7 @@ async def library_upload(request: Request, file: UploadFile = File(...), prompt:
             pass
     if not entry:
         raise HTTPException(500, "写入资产库失败")
+    _record_upload(owner, len(data))
     return {"ok": True, "item": entry}
 
 
@@ -951,15 +1104,71 @@ async def config():
                      "subtitles_bi": True, "duck": True, "library_sqlite": True,
                      "multi_ref": True, "script": True, "qc": True, "script_edit": True,
                      "packaging": True, "dual_channel": True, "history": True,
-                     "hardening": True, "ssrf_dns": True},
+                     "hardening": True, "ssrf_dns": True, "auth_session": True,
+                     "rate_limit": True, "quotas": True, "security_headers": True},
+        "auth": {"mode": auth.mode(), "required": auth.mode() != "dev",
+                 "invite_required": auth.invite_required(),
+                 "session_ttl": auth.SESSION_TTL},
+        "quotas": {"daily_upload_mb": limits.DAILY_UPLOAD_MB,
+                   "owner_disk_mb": limits.OWNER_DISK_MB,
+                   "max_sessions": limits.OWNER_SESSIONS_MAX,
+                   "max_canvas": limits.OWNER_CANVAS_MAX},
+        "rate_limit": {"general_per_min": limits.RATE_GENERAL,
+                       "generate_per_min": limits.RATE_GENERATE,
+                       "upload_per_min": limits.RATE_UPLOAD,
+                       "max_inflight": limits.MAX_INFLIGHT_PER_OWNER},
     }
+
+
+class LoginIn(BaseModel):
+    access_token: str = ""
+    invite_code: str = ""
+
+
+@app.post("/api/auth/login")
+async def auth_login(req: LoginIn, request: Request):
+    """用 WorkBuddy Cloud access_token（+ 可选邀请码）换取后端 HttpOnly 会话 Cookie。"""
+    if auth.mode() == "dev":
+        owner = _sanitize_owner(request.headers.get("x-owner-id") or "local")
+        return {"ok": True, "mode": "dev", "user": {"id": owner, "name": "本机创作"}}
+    token = str(req.access_token or "").strip()
+    if not token:
+        bearer = request.headers.get("authorization") or ""
+        if bearer.lower().startswith("bearer "):
+            token = bearer[7:].strip()
+    try:
+        cookie, user = await auth.exchange_login(token, req.invite_code or "")
+    except auth.AuthError as exc:
+        raise HTTPException(exc.status, exc.message)
+    resp = JSONResponse({"ok": True, "mode": "cloud", "user": {"id": user["id"], "name": user.get("name") or ""}})
+    resp.set_cookie(auth.COOKIE_NAME, cookie, max_age=auth.SESSION_TTL, path="/",
+                    httponly=True, secure=auth.COOKIE_SECURE, samesite="lax")
+    return resp
+
+
+@app.get("/api/auth/me")
+async def auth_me(request: Request):
+    if auth.mode() == "dev":
+        owner = _sanitize_owner(request.headers.get("x-owner-id") or "local")
+        return {"ok": True, "mode": "dev", "user": {"id": owner, "name": "本机创作"}}
+    sess = auth.read_session(request.cookies.get(auth.COOKIE_NAME))
+    if not sess:
+        raise HTTPException(401, "未登录或登录已过期")
+    return {"ok": True, "mode": "cloud", "user": {"id": sess["id"], "name": sess.get("name") or ""}}
+
+
+@app.post("/api/auth/logout")
+async def auth_logout():
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(auth.COOKIE_NAME, path="/")
+    return resp
 
 
 _PRUNE_AT = 0.0
 
 
 def _prune_retention(force: bool = False) -> None:
-    """回收过期会话/画布目录与内存任务表（默认 3 小时），懒执行并节流。"""
+    """回收过期会话/画布目录与内存任务表（默认 24 小时，可用 AIGC_RETENTION_HOURS 调整）。"""
     global _PRUNE_AT
     now = time.time()
     if not force and now - _PRUNE_AT < 300:
@@ -1000,16 +1209,49 @@ def _prune_retention(force: bool = False) -> None:
 @app.get("/health")
 async def health():
     _prune_retention()
-    return {"ok": True, "version": 2}
+    active_jobs = sum(1 for j in JOBS.values() if j.get("status") in ("queued", "running"))
+    return {
+        "ok": True, "version": 2,
+        "build": "v20261227f",
+        "auth_mode": auth.mode(),
+        "disk_free_mb": round(limits.disk_free_mb(WORK_ROOT), 1),
+        "active_jobs": active_jobs,
+        "video_queue_max": limits.VIDEO_QUEUE_MAX,
+        "retention_hours": limits.RETENTION_HOURS,
+        "session_secret": auth.session_secret_source(),
+    }
 
 
 # ------------------------------------------------------------------ 会话与素材
+def _dir_owner_hint(d: Path) -> str:
+    """读目录归属：会话 meta.json / 画布 canvas.json / 未保存画布的 .owner 标记。"""
+    try:
+        mf = d / "meta.json"
+        if mf.is_file():
+            return str(json.loads(mf.read_text(encoding="utf-8")).get("owner") or "")
+        cf = d / "canvas.json"
+        if cf.is_file():
+            return str(json.loads(cf.read_text(encoding="utf-8")).get("owner") or "")
+        of = d / ".owner"
+        if of.is_file():
+            return of.read_text(encoding="utf-8").strip()[:64]
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
 def _session_dir(sid: str) -> Path | None:
     # 必须以字母/数字开头：排除 _assets / _roles / _shares 等保留目录，防止被当会话读取
     if not sid or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{3,39}", sid):
         return None
     d = WORK_ROOT / sid
-    return d if d.is_dir() else None
+    if not d.is_dir():
+        return None
+    if auth.mode() != "dev":
+        owner = _OWNER_CTX.get()
+        if owner and _dir_owner_hint(d) != owner:
+            return None
+    return d
 
 
 def _meta_path(d: Path) -> Path:
@@ -1314,8 +1556,139 @@ def _lib_category_of(p: Path) -> str:
 
 
 def _owner_id(request: Request) -> str:
-    raw = (request.headers.get("x-owner-id") or "local").strip()
-    return re.sub(r"[^A-Za-z0-9_-]", "", raw)[:64] or "local"
+    owner = _OWNER_CTX.get()
+    if owner:
+        return owner
+    if auth.mode() == "dev":
+        raw = (request.headers.get("x-owner-id") or "local").strip()
+        return _sanitize_owner(raw)
+    raise HTTPException(401, "请先登录后再操作")
+
+
+def _owned_dirs(owner: str) -> list[Path]:
+    out = []
+    try:
+        for child in WORK_ROOT.iterdir():
+            if child.is_dir() and not child.name.startswith("_") and _dir_owner_hint(child) == owner:
+                out.append(child)
+    except OSError:
+        pass
+    return out
+
+
+def _dir_tree_bytes(d: Path) -> int:
+    total = 0
+    try:
+        for p in d.rglob("*"):
+            if p.is_file():
+                try:
+                    total += p.stat().st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def _owner_workspace_bytes(owner: str) -> int:
+    total = sum(_dir_tree_bytes(d) for d in _owned_dirs(owner))
+    try:
+        total += sum(int(e.get("bytes") or 0) for e in _lib_read() if e.get("owner") == owner)
+    except Exception:  # noqa: BLE001
+        pass
+    return total
+
+
+def _ensure_disk_watermark() -> None:
+    if limits.DISK_WATERMARK_MB <= 0:
+        return
+    if limits.disk_free_mb(WORK_ROOT) >= limits.DISK_WATERMARK_MB:
+        return
+    try:
+        _prune_retention(force=True)
+    except Exception:  # noqa: BLE001
+        pass
+    if limits.disk_free_mb(WORK_ROOT) < limits.DISK_WATERMARK_MB:
+        raise HTTPException(503, "服务存储空间不足，请稍后再试")
+
+
+def _check_owner_dir_quota(owner: str, kind: str) -> None:
+    _ensure_disk_watermark()
+    dirs = _owned_dirs(owner)
+    if kind == "session":
+        n = sum(1 for d in dirs if (d / "meta.json").is_file())
+        if n >= limits.OWNER_SESSIONS_MAX:
+            raise HTTPException(429, f"活跃会话数量已达上限（{limits.OWNER_SESSIONS_MAX}），请先清理旧会话")
+    elif kind == "canvas":
+        n = sum(1 for d in dirs if (d / "canvas.json").is_file() or (d / ".owner").is_file())
+        if n >= limits.OWNER_CANVAS_MAX:
+            raise HTTPException(429, f"活跃画布数量已达上限（{limits.OWNER_CANVAS_MAX}），请先清理旧画布")
+    if _owner_workspace_bytes(owner) >= limits.OWNER_DISK_MB * 1024 * 1024:
+        raise HTTPException(413, f"个人工作区空间已用完（上限 {limits.OWNER_DISK_MB}MB），请清理旧作品")
+
+
+def _check_upload_quota(owner: str, nbytes: int) -> None:
+    _ensure_disk_watermark()
+    limit = limits.DAILY_UPLOAD_MB * 1024 * 1024
+    if _QUOTAS.used(owner) + nbytes > limit:
+        raise HTTPException(413, f"今日上传额度已用完（每日上限 {limits.DAILY_UPLOAD_MB}MB），请明天再试")
+    if _owner_workspace_bytes(owner) + nbytes > limits.OWNER_DISK_MB * 1024 * 1024:
+        raise HTTPException(413, f"个人工作区空间不足（上限 {limits.OWNER_DISK_MB}MB），请清理旧作品")
+
+
+def _assert_job_queue_room() -> None:
+    active = sum(1 for j in JOBS.values() if j.get("status") in ("queued", "running"))
+    if active >= limits.VIDEO_QUEUE_MAX:
+        raise HTTPException(429, f"任务队列已满（上限 {limits.VIDEO_QUEUE_MAX}），请稍后再试",
+                            headers={"Retry-After": "5"})
+
+
+def _record_upload(owner: str, nbytes: int) -> None:
+    try:
+        _QUOTAS.add(owner, nbytes)
+    except Exception:  # noqa: BLE001
+        logger.warning("上传额度记账失败", exc_info=True)
+
+
+def _sniff_media(data: bytes) -> str:
+    """按文件魔数识别真实媒体类型，防止伪装扩展名上传。"""
+    if len(data) >= 8 and data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if len(data) >= 3 and data[:3] == b"\xff\xd8\xff":
+        return "jpg"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        return "wav"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"AVI ":
+        return "avi"
+    if len(data) >= 3 and data[:3] == b"ID3":
+        return "mp3"
+    if len(data) >= 4 and data[:4] == b"OggS":
+        return "ogg"
+    if len(data) >= 4 and data[:4] == b"fLaC":
+        return "flac"
+    if len(data) >= 8 and data[4:8] == b"ftyp":
+        brand = data[8:12].lower() if len(data) >= 12 else b""
+        if brand.startswith(b"m4a"):
+            return "m4a"
+        if brand in (b"qt  ", b"moov", b"wide"):
+            return "mov"
+        return "mp4"
+    if len(data) >= 4 and data[:4] == b"\x1a\x45\xdf\xa3":
+        return "webm"
+    if len(data) >= 4 and data[:4] in (b"\x00\x00\x01\x00", b"\x00\x00\x01\xba"):
+        return "mpg"
+    if len(data) >= 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0:
+        return "mp3"
+    return ""
+
+
+_MEDIA_KIND_BY_SNIFF = {
+    "png": "image", "jpg": "image", "webp": "image",
+    "wav": "audio", "mp3": "audio", "ogg": "audio", "m4a": "audio", "flac": "audio", "aac": "audio",
+    "mp4": "video", "mov": "video", "webm": "video", "avi": "video", "mpg": "video",
+}
 
 
 async def _read_limited(file: UploadFile, limit: int, too_big: str) -> bytes:
@@ -1613,11 +1986,13 @@ def _lib_save_job(d: Path, owner: str | None, autosave: bool, file_path: Path, *
 @app.post("/api/session")
 async def create_session(req: SessionIn, request: Request):
     _prune_retention()
+    owner = _owner_id(request)
+    _check_owner_dir_quota(owner, "session")
     sid = uuid.uuid4().hex[:12]
     d = WORK_ROOT / sid
     d.mkdir(parents=True, exist_ok=True)
     meta = {"topic": req.topic[:120], "style": req.style, "ratio": req.ratio,
-            "owner": _owner_id(request),
+            "owner": owner,
             "created_at": int(time.time()), "order": [], "picked": {}, "audio": {},
             "video": {}, "scene": {}, "parts": {}}
     _save_meta(d, meta)
@@ -1920,6 +2295,7 @@ async def shot_video(req: ShotIn, request: Request):
     key = _need_key(req.api_key)
     scene = _build_scene(d, req)
     cfg = _shot_cfg(key, req)
+    _assert_job_queue_room()
     job_id = uuid.uuid4().hex[:10]
     JOBS[job_id] = {"status": "queued", "message": "已提交，等待并发位…", "index": req.index,
                     "session_id": req.session_id, "created_at": int(time.time()),
@@ -1952,6 +2328,7 @@ async def shot_extend(req: ShotIn, request: Request):
                            image_path=tail, negative_prompt=req.negative_prompt, seed=req.seed,
                            camera=req.camera, motion=req.motion)
     cfg = _shot_cfg(key, req)
+    _assert_job_queue_room()
     job_id = uuid.uuid4().hex[:10]
     JOBS[job_id] = {"status": "queued", "message": "已提交，等待并发位…", "index": req.index,
                     "session_id": req.session_id, "created_at": int(time.time()),
@@ -2031,9 +2408,9 @@ async def _run_video_job(job_id: str, d: Path, cfg: PipelineConfig, scene: pipel
 
 
 @app.get("/api/job/{job_id}")
-async def job_status(job_id: str):
+async def job_status(job_id: str, request: Request):
     job = JOBS.get(job_id)
-    if not job:
+    if not job or (auth.mode() != "dev" and (job.get("owner") or "") != _owner_id(request)):
         return {"job_id": job_id, "status": "lost",
                 "message": "任务已随服务重启中断，请重跑这一幕",
                 "error": "服务重启导致任务中断"}
@@ -2041,12 +2418,13 @@ async def job_status(job_id: str):
 
 
 @app.get("/api/jobs")
-async def jobs_batch(ids: str = ""):
+async def jobs_batch(request: Request, ids: str = ""):
     """批量查询：一屏三个镜头同时跑时，前端只发一个请求。"""
+    owner = _owner_id(request) if auth.mode() != "dev" else ""
     out = {}
     for jid in [x.strip() for x in ids.split(",") if x.strip()][:12]:
         job = JOBS.get(jid)
-        if job:
+        if job and (auth.mode() == "dev" or (job.get("owner") or "") == owner):
             out[jid] = job
         else:
             out[jid] = {"status": "lost",
@@ -2166,11 +2544,13 @@ async def shot_order(req: OrderIn):
 
 
 @app.post("/api/upload/{sid}")
-async def upload(sid: str, file: UploadFile = File(...), kind: str = "ref", scene: int = 0):
+async def upload(sid: str, request: Request, file: UploadFile = File(...),
+                 kind: str = "ref", scene: int = 0):
     """上传参考图 / BGM。kind=ref 时 scene=0 为全局参考图，1..N 为分幕参考图（ref-sN.png）。"""
     d = _session_dir(sid)
     if not d:
         raise HTTPException(404, "会话不存在或已过期")
+    owner = _owner_id(request)
     kind = (kind or "ref").strip().lower()
     if kind not in ("ref", "bgm"):
         raise HTTPException(400, "kind 只支持 ref 或 bgm")
@@ -2181,6 +2561,11 @@ async def upload(sid: str, file: UploadFile = File(...), kind: str = "ref", scen
     data = await _read_limited(file, 12 * 1024 * 1024, "文件太大（上限 12MB）")
     if not data:
         raise HTTPException(400, "文件是空的")
+    if kind == "ref":
+        sniff = _sniff_media(data)
+        if _MEDIA_KIND_BY_SNIFF.get(sniff) != "image":
+            raise HTTPException(400, "参考图需为真实的 PNG / JPG / WebP 图片")
+    _check_upload_quota(owner, len(data))
     if kind == "bgm":
         tmp = d / f".bgm-{uuid.uuid4().hex[:8]}.tmp"
         try:
@@ -2201,6 +2586,7 @@ async def upload(sid: str, file: UploadFile = File(...), kind: str = "ref", scen
     else:
         dest = d / "ref.png"
         dest.write_bytes(data)
+    _record_upload(owner, len(data))
     if kind == "bgm":
         _remember(d, 0, bgm=dest.name)
     info = _scan_assets(d)
@@ -2445,9 +2831,17 @@ def _asset_url(dir_name: str, name: str) -> str:
 
 
 @app.post("/api/canvas/new")
-async def canvas_new():
+async def canvas_new(request: Request):
+    _prune_retention()
+    owner = _owner_id(request)
+    _check_owner_dir_quota(owner, "canvas")
     cid = "canvas-" + uuid.uuid4().hex[:10]
-    (WORK_ROOT / cid).mkdir(parents=True, exist_ok=True)
+    d = WORK_ROOT / cid
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        (d / ".owner").write_text(owner, encoding="utf-8")
+    except OSError:
+        pass
     return {"canvas_id": cid}
 
 
@@ -3122,9 +3516,15 @@ async def canvas_upload(request: Request, file: UploadFile = File(...), canvas_i
     data = await _read_limited(file, limit, f"文件过大（上限 {limit // 1048576}MB）")
     if not data:
         raise HTTPException(400, "文件是空的")
+    sniff = _sniff_media(data)
+    if _MEDIA_KIND_BY_SNIFF.get(sniff) != kind:
+        raise HTTPException(400, "文件内容与扩展名不符，请上传真实的视频/音频文件")
+    owner = _owner_id(request)
+    _check_upload_quota(owner, len(data))
     name = f"up-{uuid.uuid4().hex[:10]}{ext}"
     dest = d / name
     dest.write_bytes(data)
+    _record_upload(owner, len(data))
     return {"ok": True, "file": name, "url": _asset_url(d.name, name), "kind": kind,
             "media": kind, "duration": round(media.duration_of(dest, 0.0), 2)}
 
@@ -3146,9 +3546,12 @@ async def canvas_import_session(req: CanvasImportIn, request: Request):
                    if str(k).isdigit()})
     if not idxs:
         raise HTTPException(400, "当前会话还没有可导入的画面或镜头，先生成几幕再来")
+    owner = _owner_id(request)
+    _check_owner_dir_quota(owner, "canvas")
     cid = "canvas-" + uuid.uuid4().hex[:10]
     cd = WORK_ROOT / cid
     cd.mkdir(parents=True, exist_ok=True)
+    (cd / ".owner").write_text(owner, encoding="utf-8")
     nodes: list[dict] = []
     edges: list[dict] = []
     seq = 0
@@ -3542,6 +3945,7 @@ async def canvas_node(req: CanvasNodeIn, request: Request):
         raise HTTPException(400, "请先写提示词")
 
     if req.background:
+        _assert_job_queue_room()
         job_id = uuid.uuid4().hex[:10]
         JOBS[job_id] = {
             "status": "queued", "message": "排队中…", "progress": 0, "index": 0,
@@ -3570,10 +3974,10 @@ async def canvas_node(req: CanvasNodeIn, request: Request):
 
 
 @app.post("/api/job/{job_id}/cancel")
-async def job_cancel(job_id: str):
+async def job_cancel(job_id: str, request: Request):
     """取消画布异步任务（排队中直接取消；生成中打断任务并标记已取消）。"""
     job = JOBS.get(job_id)
-    if not job:
+    if not job or (auth.mode() != "dev" and (job.get("owner") or "") != _owner_id(request)):
         raise HTTPException(404, "任务不存在或已过期")
     if job.get("status") in ("completed", "failed", "cancelled"):
         return {"ok": True, "job_id": job_id, "status": job.get("status")}
@@ -3590,8 +3994,11 @@ async def job_cancel(job_id: str):
 
 
 @app.get("/api/canvas/jobs/{cid}")
-async def canvas_jobs(cid: str):
+async def canvas_jobs(cid: str, request: Request):
     """画布最近的任务列表：刷新页面后接续轮询未完成任务 / 展示最近失败原因。"""
+    # 不存在的画布（或已过期）返回空列表，保持旧行为；存在但不属于当前账号时 _session_dir 仍 404
+    if not _session_dir(cid):
+        return {"jobs": [], "total": 0}
     now = time.time()
     out = []
     for jid, job in JOBS.items():
@@ -4278,9 +4685,11 @@ async def script_to_canvas(req: ScriptCanvasIn, request: Request):
     if not scenes:
         raise HTTPException(400, "缺少分镜，请先拆解剧本")
     scenes = scenes[:8]
+    _check_owner_dir_quota(owner, "canvas")
     cid = "canvas-" + uuid.uuid4().hex[:10]
     cd = WORK_ROOT / cid
     cd.mkdir(parents=True, exist_ok=True)
+    (cd / ".owner").write_text(owner, encoding="utf-8")
     # 角色形象参考图复制进画布目录，节点 refs 直接可执行
     role_refs: dict[str, list[dict]] = {}
     refs_bound = 0
@@ -4517,7 +4926,50 @@ def _share_public(data: dict) -> dict:
     for k in ("state", "template", "url", "duration", "file", "canvas_id", "session_id"):
         if k in data and data.get(k) not in (None, ""):
             out[k] = data[k]
+    tok = str(out.get("token") or "")
+    if out.get("kind") == "final" and out.get("file"):
+        # 成片只通过分享 token 的只读媒体路由访问，不再暴露受保护的 /api/asset
+        out["url"] = f"/api/share/{tok}/asset/{out['file']}"
+    if out.get("kind") == "canvas" and isinstance(out.get("state"), dict):
+        state = dict(out["state"])
+        nodes = []
+        for n in state.get("nodes") or []:
+            if not isinstance(n, dict):
+                continue
+            n = dict(n)
+            o = n.get("out")
+            if isinstance(o, dict) and o.get("url"):
+                m = re.match(r"/api/asset/[^/]+/([A-Za-z0-9_.-]{1,80})", str(o.get("url")))
+                if m:
+                    o = dict(o)
+                    o["url"] = f"/api/share/{tok}/asset/{m.group(1)}"
+                    n["out"] = o
+            nodes.append(n)
+        state["nodes"] = nodes
+        out["state"] = state
     return out
+
+
+def _share_asset_names(data: dict) -> set[str]:
+    """分享画布允许公开读取的文件集合：只放行节点产出里引用到的媒体文件名。"""
+    names: set[str] = set()
+    state = data.get("state") if isinstance(data.get("state"), dict) else {}
+    for n in state.get("nodes") or []:
+        if not isinstance(n, dict):
+            continue
+        outs = [n.get("out")] + list(n.get("vers") or [])
+        for o in outs:
+            if not isinstance(o, dict):
+                continue
+            for u in (o.get("url"),):
+                if u:
+                    m = re.search(r"/api/asset/[^/]+/([A-Za-z0-9_.-]{1,80})", str(u))
+                    if m:
+                        names.add(m.group(1))
+            f = o.get("file")
+            if isinstance(f, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", f):
+                names.add(f)
+    return names
 
 
 @app.post("/api/share/create")
@@ -4600,6 +5052,44 @@ async def share_list(request: Request):
     return {"items": items[:60], "total": len(items)}
 
 
+@app.get("/api/share/{token}/asset/{name}")
+async def share_asset(token: str, name: str):
+    """公开只读分享媒体：仅放行该分享实际引用的媒体文件，不暴露会话内其他内容。"""
+    fp = _share_path(token)
+    if not fp or not fp.is_file():
+        raise HTTPException(404, "分享链接不存在或已取消")
+    try:
+        data = json.loads(fp.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        raise HTTPException(404, "分享内容已损坏")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", name) or ".." in name:
+        raise HTTPException(400, "非法文件名")
+    kind = data.get("kind")
+    if kind == "final":
+        if name != data.get("file"):
+            raise HTTPException(404, "文件不存在")
+        dir_name = str(data.get("session_id") or "")
+    elif kind == "canvas":
+        if name not in _share_asset_names(data):
+            raise HTTPException(404, "文件不存在")
+        dir_name = str(data.get("canvas_id") or "")
+    else:
+        raise HTTPException(404, "文件不存在")
+    d = _session_dir(dir_name)
+    if not d:
+        raise HTTPException(404, "共享内容已过期")
+    p = (d / name).resolve()
+    if d.resolve() not in p.parents or not p.is_file() or p.suffix.lower() not in _ASSET_EXTS:
+        raise HTTPException(404, "文件不存在")
+    mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+            ".webp": "image/webp", ".mp3": "audio/mpeg", ".wav": "audio/wav",
+            ".m4a": "audio/mp4", ".aac": "audio/aac", ".ogg": "audio/ogg",
+            ".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm",
+            ".srt": "text/plain; charset=utf-8"}.get(p.suffix.lower(), "application/octet-stream")
+    return FileResponse(p, media_type=mime, headers={"Accept-Ranges": "bytes",
+                                                    "Cache-Control": "public, max-age=600"})
+
+
 @app.get("/api/share/{token}")
 async def share_get(token: str):
     fp = _share_path(token)
@@ -4667,6 +5157,11 @@ async def canvas_css():
 @app.get("/share")
 async def share_page():
     return FileResponse(STATIC / "share.html", headers=NO_STORE)
+
+
+@app.get("/legal")
+async def legal_page():
+    return FileResponse(STATIC / "legal.html", headers=NO_STORE)
 
 
 @app.get("/share.js")

@@ -27,6 +27,21 @@
   var onAuthChange = null;
   var pendingPhone = null; // { phone, verificationId, isExistingUser }
   var loginBusy = false;
+  var backendReady = false;
+
+  function inviteCode() {
+    var inp = el('authInvite');
+    var raw = (inp && inp.value ? inp.value : '') || '';
+    try { raw = raw || sessionStorage.getItem('aigc.invite') || ''; } catch (_) {}
+    return String(raw || '').trim();
+  }
+  function rememberInvite(v) {
+    try { sessionStorage.setItem('aigc.invite', String(v || '').trim()); } catch (_) {}
+  }
+  function showRetry(show) {
+    var b = el('authInviteRetry');
+    if (b) b.classList.toggle('hidden', !show);
+  }
 
   function sdk() {
     if (!cloud) {
@@ -91,9 +106,74 @@
     document.body.classList.add('auth-locked');
   }
 
-  function enterApp(s) {
+  // 用云端 access_token 换后端 HttpOnly 会话 Cookie；邀请码由后端校验
+  async function exchangeBackendSession(s) {
+    var token = '';
+    try { token = await sdk().auth.getAccessToken(); } catch (_) {}
+    if (!token && s && s.accessToken) token = s.accessToken;
+    if (!token) throw new Error('登录凭证缺失，请重新登录');
+    var res;
+    try {
+      res = await fetch('/api/auth/login', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ access_token: token, invite_code: inviteCode() }),
+      });
+    } catch (_) {
+      throw new Error('无法连接服务，请稍后重试');
+    }
+    var j = {};
+    try { j = await res.json(); } catch (_) { j = {}; }
+    if (!res.ok) {
+      var err = new Error((j && (j.detail || j.message)) || ('登录校验失败（' + res.status + '）'));
+      err.kind = res.status === 403 ? 'invite' : 'backend';
+      throw err;
+    }
+    backendReady = true;
+    showRetry(false);
+    return j;
+  }
+
+  async function enterApp(s) {
+    try {
+      await exchangeBackendSession(s);
+    } catch (e) {
+      if (e && e.kind === 'invite') showRetry(true);
+      throw e;
+    }
     session = s;
     showApp();
+  }
+
+  // 后端会话 Cookie 过期时用当前云端会话重新换一次 Cookie
+  async function resyncBackend() {
+    if (LOCAL) return true;
+    try {
+      var s = await currentSession();
+      if (!s) return false;
+      await exchangeBackendSession(s);
+      session = s;
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // 云端 OAuth 已完成但后端校验（如邀请码）未通过时，补齐后重试
+  async function retryBackend() {
+    if (loginBusy) return;
+    loginBusy = true;
+    clearLoginError();
+    try {
+      var s = await currentSession();
+      if (!s) throw new Error('请先完成登录');
+      await enterApp(s);
+    } catch (e) {
+      showLoginError(friendly(e));
+    } finally {
+      loginBusy = false;
+    }
   }
 
   // ---------------------------------------------------------------- 登录回调分发
@@ -129,7 +209,7 @@
       ['code', 'state', 'provider'].forEach(function (k) { url.searchParams.delete(k); });
       history.replaceState(null, '', url.pathname + url.search + url.hash);
       session = r.data;
-      showApp();
+      return true;
     }
     return true;
   }
@@ -193,7 +273,7 @@
       var s = r.data || (await currentSession());
       if (!s) throw new Error('登录未完成，请重试');
       pendingPhone = null;
-      enterApp(s);
+      await enterApp(s);
     } catch (e) {
       showLoginError(friendly(e));
     } finally {
@@ -224,8 +304,11 @@
 
   async function signOut() {
     try { await sdk().auth.signOut(); } catch (_) {}
+    try { await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }); } catch (_) {}
     session = null;
     pendingPhone = null;
+    backendReady = false;
+    showRetry(false);
     showGate();
     if (typeof global.onCloudSignOut === 'function') global.onCloudSignOut();
   }
@@ -362,17 +445,32 @@
   var api = {
     init: function (opts) {
       if (opts && opts.onAuthChange) onAuthChange = opts.onAuthChange;
+      var inv = el('authInvite');
+      if (inv) {
+        try { inv.value = sessionStorage.getItem('aigc.invite') || ''; } catch (_) {}
+        inv.addEventListener('input', function () { rememberInvite(inv.value); });
+      }
       if (LOCAL) { session = localSession(); showApp(); return; }
       sdk(); // 提前初始化，确保回调处理时 SDK 已就绪
     },
     whenReady: function () {
-      // 本机开发直接放行；线上处理回调 → 恢复会话 → 失败保持登录页
+      // 本机开发直接放行；线上处理回调 → 恢复会话 → 换后端 Cookie → 失败保持登录页
       return (async function () {
         if (LOCAL) { session = localSession(); showApp(); return session; }
         try {
           var handled = await handleCallbackIfAny();
           var s = await currentSession();
-          if (s) { enterApp(s); return s; }
+          if (s) {
+            try {
+              await enterApp(s);
+              return s;
+            } catch (e) {
+              session = null;
+              showGate();
+              showLoginError(friendly(e));
+              return null;
+            }
+          }
           if (!handled) showGate();
           return null;
         } catch (e) {
@@ -385,7 +483,10 @@
     session: function () { return session; },
     user: function () { return session && session.user; },
     // 本机没有云端账号，返回 false 让生成流程跳过留痕（线上不受影响）
-    isSignedIn: function () { return !LOCAL && !!session; },
+    isSignedIn: function () { return !LOCAL && !!session && backendReady; },
+    retryBackend: retryBackend,
+    resyncBackend: resyncBackend,
+    ensureBackend: enterApp,
     requireSession: requireSession,
     signInWithWechat: signInWithWechat,
     sendPhoneCode: sendPhoneCode,

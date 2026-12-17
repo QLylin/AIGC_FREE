@@ -88,7 +88,7 @@
       subtitle: 'bottom', subSize: 1, subStyle: 'classic', resolution: '720p', labelOn: true,
       transition: 'cut', fitAudio: true, bgmVolume: 0.22, cleanExport: true, stylePrefix: true,
       speed: 1, duck: true, voiceVolume: 1, subBilingual: false, langTarget: 'en',
-      introTitle: '', introSub: '', outroText: '',
+      introTitle: '', introSub: '', outroText: '', rememberKeys: false,
     },
   };
 
@@ -97,6 +97,34 @@
     set(k, v) { try { localStorage.setItem(k, v); } catch (_) {} },
     bool(k, d) { const v = store.get(k, d ? '1' : '0'); return v === '1' || v === 'true'; },
   };
+  // 模型密钥默认只存 sessionStorage（关闭标签页即失效）；用户显式勾选「记住」才持久化
+  function getKey(k) {
+    try {
+      const s = sessionStorage.getItem(k);
+      if (s != null) return s;
+      const l = localStorage.getItem(k);
+      if (l != null && store.bool('aigc.p.rememberKeys', false)) return l;
+      if (l != null) {
+        try { sessionStorage.setItem(k, l); localStorage.removeItem(k); } catch (_) {}
+        return l;
+      }
+    } catch (_) {}
+    return '';
+  }
+  function setKey(k, v) {
+    const val = String(v == null ? '' : v);
+    try { sessionStorage.setItem(k, val); } catch (_) {}
+    try {
+      if (store.bool('aigc.p.rememberKeys', false)) localStorage.setItem(k, val);
+      else localStorage.removeItem(k);
+    } catch (_) {}
+  }
+  function clearStoredKeys() {
+    [LS.llmKey, LS.mediaKey].forEach((k) => {
+      try { sessionStorage.removeItem(k); } catch (_) {}
+      try { localStorage.removeItem(k); } catch (_) {}
+    });
+  }
   S.projectTitle = String(store.get('aigc.project.title', '') || '').slice(0, 40);
 
   function esc(s) {
@@ -236,15 +264,25 @@
     const ct = (res.headers.get('content-type') || '').toLowerCase();
     return !ct.includes('json');
   }
+  let authResyncBusy = false;
   async function apiFetch(path, opts, retries) {
     const left = retries == null ? 2 : retries;
-    let res = null, lastErr = null;
+    let res = null, lastErr = null, resynced = false;
     for (let i = 0; i <= left; i++) {
       try {
         res = await fetch(path, opts);
         lastErr = null;
       } catch (e) {
         res = null; lastErr = e;
+      }
+      if (res && res.status === 401 && !resynced && !authResyncBusy && window.Cloud && window.Cloud.resyncBackend) {
+        resynced = true;
+        authResyncBusy = true;
+        try {
+          const ok = await window.Cloud.resyncBackend();
+          authResyncBusy = false;
+          if (ok) { i -= 1; continue; }
+        } catch (_) { authResyncBusy = false; }
       }
       if (res && !isTransientRes(res)) return res;
       if (res && res.body && res.body.cancel) { try { res.body.cancel(); } catch (_) {} }
@@ -273,8 +311,9 @@
     s.preset = store.get(LS.preset, 'siliconflow');
     s.base = store.get(LS.base, '');
     s.model = store.get(LS.model, '');
-    s.llmKey = store.get(LS.llmKey, '');
-    s.mediaKey = store.get(LS.mediaKey, '');
+    s.llmKey = getKey(LS.llmKey);
+    s.mediaKey = getKey(LS.mediaKey);
+    s.rememberKeys = store.bool('aigc.p.rememberKeys', false);
     s.imageModel = store.get(LS.imageModel, '');
     s.videoModel = store.get(LS.videoModel, '');
     s.ttsModel = store.get(LS.ttsModel, '');
@@ -318,9 +357,12 @@
   function saveSetting(key, value) {
     S.settings[key] = value;
     if (key === 'cast') { store.set(LS.cast, JSON.stringify(value || [])); return; }
+    if (key === 'llmKey') { setKey(LS.llmKey, value); return; }
+    if (key === 'mediaKey') { setKey(LS.mediaKey, value); return; }
+    if (key === 'rememberKeys') { store.set('aigc.p.rememberKeys', value ? '1' : '0'); return; }
     const map = {
-      preset: LS.preset, base: LS.base, model: LS.model, llmKey: LS.llmKey,
-      mediaKey: LS.mediaKey, imageModel: LS.imageModel, videoModel: LS.videoModel,
+      preset: LS.preset, base: LS.base, model: LS.model,
+      imageModel: LS.imageModel, videoModel: LS.videoModel,
       ttsModel: LS.ttsModel,
       style: LS.style, ratio: LS.ratio, scenes: LS.scenes, voice: LS.voice,
       subtitle: LS.subtitle, resolution: LS.resolution, subSize: LS.subSize, subStyle: LS.subStyle,
@@ -2186,6 +2228,7 @@
   }
 
   window.onCloudSignOut = function () {
+    clearStoredKeys();
     S.cloudProjectId = null;
     S.plan = null; S.sessionId = null;
     location.reload();
@@ -3615,6 +3658,12 @@
     });
     if ($('authCodeBtn')) $('authCodeBtn').addEventListener('click', () => window.Cloud.sendPhoneCode());
     if ($('authSubmit')) $('authSubmit').addEventListener('click', () => window.Cloud.submitPhoneCode());
+    if ($('authInvite')) $('authInvite').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); if (window.Cloud.retryBackend) window.Cloud.retryBackend(); }
+    });
+    if ($('authInviteRetry')) $('authInviteRetry').addEventListener('click', () => {
+      if (window.Cloud.retryBackend) window.Cloud.retryBackend();
+    });
     if ($('authWechat')) $('authWechat').addEventListener('click', () => window.Cloud.signInWithWechat());
     if ($('authCode')) $('authCode').addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); window.Cloud.submitPhoneCode(); }
@@ -3641,7 +3690,7 @@
     syncCanvasEntry();
     loadSettings();
     syncProjectTitle();
-    const BUILD = '20261227e';
+    const BUILD = '20261227f';
     const bt = $('buildTag');
     if (bt) bt.textContent = 'v' + BUILD;
 
@@ -3672,6 +3721,7 @@
     $('llmModel').value = S.settings.model;
     $('llmKey').value = S.settings.llmKey;
     $('mediaKey').value = S.settings.mediaKey;
+    if ($('rememberKeys')) $('rememberKeys').checked = !!S.settings.rememberKeys;
     const dm = (S.config.default_models || {});
     $('imageModel').value = S.settings.imageModel || '';
     $('videoModel').value = S.settings.videoModel || '';
@@ -3711,6 +3761,14 @@
       try { v = v.normalize('NFKC'); } catch (_) {}
       v = v.replace(/[\uFF0D\u2014\u2013\u2212]/g, '-').replace(/\s+/g, '');
       saveSetting('mediaKey', v); updatePills();
+    });
+    if ($('rememberKeys')) $('rememberKeys').addEventListener('change', (e) => {
+      S.settings.rememberKeys = !!e.target.checked;
+      saveSetting('rememberKeys', !!e.target.checked);
+      // 切换后把当前已填密钥按新策略重写一遍（勾选才落 localStorage，取消则只留 sessionStorage）
+      setKey(LS.llmKey, S.settings.llmKey || '');
+      setKey(LS.mediaKey, S.settings.mediaKey || '');
+      toast(e.target.checked ? '已开启：密钥将保存在此设备浏览器' : '已关闭：密钥只在本次标签页有效');
     });
     $('imageModel').addEventListener('input', (e) => saveSetting('imageModel', e.target.value.trim()));
     $('videoModel').addEventListener('input', (e) => saveSetting('videoModel', e.target.value.trim()));

@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>协议与隐私说明 · 智绘工坊</title>
+<style>
+  body { margin:0; background:#0b1020; color:#eef2ff; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; line-height:1.75; }
+  main { max-width:820px; margin:0 auto; padding:28px 20px 60px; }
+  h1 { font-size:22px; margin:0 0 6px; }
+  h2 { font-size:17px; margin:28px 0 8px; color:#c7d2fe; }
+  p, li { font-size:14px; color:#dbe3ff; }
+  .muted { color:#93a0c0; font-size:12.5px; }
+  a { color:#8fa8ff; }
+  ul { padding-left:20px; }
+  .card { background:#141b31; border:1px solid rgba(255,255,255,.12); border-radius:14px; padding:18px 20px; margin-top:16px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>智绘工坊 · 内测版协议与隐私说明</h1>
+  <p class="muted">生效日期：2026-12-17 · 内测阶段说明，正式公开运营前将更新为完整协议。</p>
+
+  <div class="card" id="terms">
+    <h2>一、服务说明（内测）</h2>
+    <p>智绘工坊提供 AI 视频创作辅助工具：用户输入创意、剧本、参考图与提示词，由模型生成画面、旁白、镜头与成片。当前为邀请制内测，功能、额度和可用性可能调整，不承诺商业级 SLA。</p>
+    <h2>二、用户内容与合规</h2>
+    <ul>
+      <li>请勿上传或生成违法违规、侵权、冒充他人、涉未成年人有害内容；你需对输入素材拥有合法权利。</li>
+      <li>AI 生成内容按照《人工智能生成合成内容标识办法》等要求默认添加「AI生成」显式标识，并在导出媒体元数据写入 AIGC 标识；请勿恶意去除标识后误导传播。</li>
+      <li>第三方模型（含你自行填写的模型服务）按其条款计费与处理请求；API Key 仅在当次调用透传，不写入日志与磁盘。</li>
+      <li>发现违规内容或滥用行为，我们有权限制账号并删除相关内容。</li>
+    </ul>
+    <h2>三、账号与使用规范</h2>
+    <ul>
+      <li>通过手机号或微信登录；请妥善保管账号与 API Key，不得出借、批量注册或绕过额度/限流。</li>
+      <li>内测账号可能被回收；对恶意消耗资源、攻击服务或批量滥用的账号可立即停用。</li>
+    </ul>
+  </div>
+
+  <div class="card" id="privacy">
+    <h2>四、我们收集与处理的信息</h2>
+    <ul>
+      <li><b>账号标识</b>：手机号/微信登录后的用户 ID 与昵称，用于登录鉴权与数据归属隔离。</li>
+      <li><b>创作内容</b>：主题、剧本、分镜、提示词、上传素材与生成产物，用于完成生成与作品库展示；创作记录与素材按账号保存在云端数据库/对象存储，其访问由行级权限隔离。</li>
+      <li><b>模型密钥</b>：你填写的第三方模型 API Key 默认仅保存在当前浏览器标签页（sessionStorage），关闭标签页即失效；只有你主动勾选「在此设备记住密钥」才会保存在本机浏览器，退出登录会清除。</li>
+      <li><b>运行日志</b>：请求方法、接口路径、状态码、耗时与匿名化账号标识，用于安全审计与故障排查；不记录密钥、密码、请求正文或分享 token。</li>
+      <li><b>本地临时文件</b>：服务端工作目录默认保留 24 小时（可配置），用于生成与合成；资产库中的作品按账号保留，超出容量上限时需手动清理。</li>
+    </ul>
+    <h2>五、数据删除与退出</h2>
+    <ul>
+      <li>你可以在作品/项目界面删除自己的项目与记录；退出登录会清除本机保存的模型密钥与后端会话 Cookie。</li>
+      <li>内测期间如需删除账号全部云端创作数据，请通过内测反馈渠道联系运营处理；我们会在核实身份后 7 个工作日内处理。</li>
+      <li>本地工作目录的临时产物会按保留策略自动清理；备份仅用于故障恢复，不用于其他目的。</li>
+    </ul>
+    <h2>六、第三方与安全</h2>
+    <ul>
+      <li>登录与云端数据由 WorkBuddy Cloud 提供；模型生成可能调用硅基流动等第三方兼容服务，仅发送完成生成所必需的提示词、参考图与音频文本。</li>
+      <li>我们采取服务端鉴权、资源归属隔离、限流、上传校验、日志脱敏等措施，但互联网服务无法保证绝对安全，请勿上传敏感个人信息或商业秘密。</li>
+    </ul>
+    <h2>七、联系我们</h2>
+    <p>内测期间请通过邀请通知中的反馈渠道联系我们；本说明如有更新将在站内公示。</p>
+  </div>
+
+  <p class="muted"><a href="/">返回创作台</a></p>
+</main>
+</body>
+</html>

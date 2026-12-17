@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>智绘工坊 · AI 视频创作台</title>
 <script async src="https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-analytics@latest/lib/analytics.global.js"></script>
-<link rel="stylesheet" href="./styles.css?v=20261227e" />
+<link rel="stylesheet" href="./styles.css?v=20261227f" />
 </head>
 <body class="auth-locked">
 <div class="auth-gate" id="authGate">
@@ -39,8 +39,13 @@
       <button class="auth-primary" id="authWechat" type="button">使用微信登录</button>
     </div>
 
+    <label class="auth-field"><span>内测邀请码（未开放自由注册时必填）</span>
+      <input id="authInvite" type="text" maxlength="64" placeholder="获取方式见邀请通知" autocomplete="off" />
+    </label>
+    <button class="mini hidden" id="authInviteRetry" type="button">已完成云端登录？填入邀请码后点此完成验证</button>
+
     <p class="auth-err" id="authErr"></p>
-    <p class="auth-foot">登录即表示同意仅将创作内容用于本人查看与下载</p>
+    <p class="auth-foot">登录即表示同意 <a href="/legal#terms" target="_blank" rel="noopener">《服务条款》</a> 与 <a href="/legal#privacy" target="_blank" rel="noopener">《隐私说明》</a>；仅将创作内容用于本人查看与下载</p>
   </div>
 </div>
 
@@ -214,6 +219,9 @@
           <datalist id="ttsModelList"></datalist>
         </label>
         <p class="pnote">每类模型都有主流候选，点输入框下拉即可选；也可手填任意兼容名称。留空自动用默认。不填密钥则自动走「本地免费模型」——不接 API、不花额度，出演示级画质。</p>
+        <label class="field checkline"><input type="checkbox" id="rememberKeys" />
+          <span>在此设备记住密钥（默认只保留到关闭标签页；勾选后保存在本机浏览器，公共电脑勿勾选）</span>
+        </label>
         <p class="pnote" id="vendorHint"></p>
       </section>
 
@@ -301,7 +309,7 @@
           </div>
         </div>
         <label class="field checkline"><input type="checkbox" id="labelOn" checked />
-          <span>烧「AI生成」标识（合规用）</span></label>
+          <span>烧「AI生成」标识（合规用，默认开启；关闭后请自行承担标识义务）</span></label>
         <label class="field checkline"><input type="checkbox" id="fitAudio" checked />
           <span>旁白比镜头长时用末帧补足画面</span></label>
         <label class="field checkline"><input type="checkbox" id="cleanExport" checked />
@@ -452,6 +460,6 @@
 <div class="toast hidden" id="toast"></div>
 <script src="./vendor/workbuddy-cloud-sdk.js?v=20261218e"></script>
 <script src="./cloud.js?v=20261218e"></script>
-<script src="./app.js?v=20261227e"></script>
+<script src="./app.js?v=20261227f"></script>
 </body>
 </html>
