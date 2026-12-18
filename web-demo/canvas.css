@@ -558,3 +558,30 @@ a { color: var(--accent); text-decoration: none; }
 .cv-intent-impact b { color: var(--text); }
 .cv-intent-impact .hit { color: #7a6cf0; font-weight: 600; }
 @media (max-width: 780px) { .cv-intent-list, .cv-intent-tip, .cv-intent-impact { padding-left: 12px; padding-right: 12px; } }
+
+/* ---- 风格 DNA（Style DNA）---- */
+.cv-dna-sheet { width: min(940px, 96vw); height: min(720px, 90vh); }
+.cv-dna-body { flex: 1 1 auto; min-height: 0; display: flex; gap: 14px; padding: 12px 18px; overflow: auto; }
+.cv-dna-fields { flex: 1 1 58%; display: flex; flex-direction: column; gap: 10px; }
+.cv-dna-side { flex: 1 1 42%; min-width: 240px; display: flex; flex-direction: column; gap: 12px; }
+.cv-dna-block { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: #fff; }
+.cv-dna-block-t { font-size: 12px; font-weight: 700; color: var(--text); margin-bottom: 8px; }
+.cv-dna-field { display: flex; flex-direction: column; gap: 4px; }
+.cv-dna-field label { font-size: 12px; font-weight: 600; color: var(--text); }
+.cv-dna-field label span { font-weight: 400; color: var(--muted); margin-left: 6px; }
+.cv-dna-field input, .cv-dna-field textarea, .cv-dna-anchor-add input {
+  width: 100%; box-sizing: border-box; border: 1px solid var(--line); border-radius: 8px;
+  padding: 7px 9px; font-size: 12px; color: var(--text); background: #fff; font-family: inherit;
+}
+.cv-dna-field textarea { min-height: 44px; resize: vertical; }
+.cv-dna-anchors { display: flex; flex-wrap: wrap; gap: 8px; min-height: 34px; }
+.cv-dna-anchor { position: relative; width: 72px; height: 72px; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: #f6f7fb; }
+.cv-dna-anchor img { width: 100%; height: 100%; object-fit: cover; }
+.cv-dna-anchor .cv-dna-role { position: absolute; left: 0; bottom: 0; right: 0; font-size: 9px; color: #fff; background: rgba(0,0,0,.55); text-align: center; padding: 1px 0; }
+.cv-dna-anchor .cv-dna-del { position: absolute; top: 2px; right: 2px; width: 18px; height: 18px; border: 0; border-radius: 50%; background: rgba(0,0,0,.6); color: #fff; cursor: pointer; font-size: 12px; line-height: 18px; }
+.cv-dna-anchor-add { display: flex; gap: 6px; margin-top: 8px; }
+.cv-dna-consistency { font-size: 11.5px; color: var(--text-2); line-height: 1.6; max-height: 150px; overflow: auto; }
+.cv-dna-row-hit { color: #2f8f6b; } .cv-dna-row-miss { color: #c0392b; }
+.cv-dna-preview { padding: 8px 18px 14px; border-top: 1px solid var(--line); font-size: 11.5px; color: var(--muted); line-height: 1.6; }
+.cv-dna-preview b { color: var(--text); }
+@media (max-width: 780px) { .cv-dna-body { flex-direction: column; padding: 10px 12px; } .cv-dna-side { min-width: 0; } }

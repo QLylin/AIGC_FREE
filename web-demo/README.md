@@ -24,6 +24,7 @@ python start.py            # 读取 PORT，默认 8000
 - `auth.py`   服务端鉴权：云端 access_token 校验、内测邀请码、HMAC 会话 Cookie、请求归属识别
 - `limits.py` 内测防护阈值：滑动窗口限流、单账号并发保护、每日上传额度账本、磁盘水位与配额
 - `intents.py` 意图图谱：角色/场景/风格/情绪/节奏/镜头作为一等公民节点，独立存画布目录 `intents.json`，支持影响闭包（改一处只算受影响的镜头）
+- `style_dna.py` 风格 DNA：色调/质感/景别/运镜/节奏/音色 + 视觉锚点图，独立存画布目录 `style_dna.json`，支持抽取、注入新幕与一致性对比
 - `legal.html` 内测版服务条款与隐私说明（`/legal`）
 - `ops_backup.py` 运维备份/恢复脚本（资产库、角色、分享、模板、任务与额度账本）
 - `vendor/workbuddy-cloud-sdk.js`  本地化的官方云服务 SDK（不依赖 CDN）
@@ -113,4 +114,19 @@ python ops_backup.py restore backups/xxx.tar.gz --work-dir work --yes
 - 影响闭包：`POST /api/canvas/intents/{cid}/impact` 传入变更的意图 ID 与画布连线，返回 `direct`（直接绑定节点）+ `downstream`（沿 `from→to` 传递的依赖节点）。画布「意图」面板点选即可查看。
 - 接口：`GET /api/canvas/intents/{cid}`（旧画布返回空图）、`POST /api/canvas/intents/{cid}`（保存）、`POST .../impact`（闭包）；均按账号归属隔离，跨账号 404。
 
-> 当前为第一步：数据结构、持久化、播种、闭包计算与可视化已完成。把闭包接到「只重生成受影响节点」的实际执行、以及风格 DNA 自动抽取、版本分支/并排对比、预算感知调度，属后续步骤。
+> 意图图谱的数据结构、持久化、播种、闭包计算与可视化已完成。把闭包接到「只重生成受影响节点」的实际执行、版本分支/并排对比、预算感知调度，属后续步骤。
+
+## 风格 DNA（P22 · 第二步：项目级风格记忆）
+
+把「风格」从每段提示词里重复写的词，提升为一份可复用、可人工编辑的结构化设定，让新镜头自动继承、并可检查已有镜头是否遵守。与意图图谱的分工：**意图图谱管「改一处影响哪些镜头」，风格 DNA 管「所有镜头该长成什么样」**。原则是自动抽取只给「可人工修正的默认值」，不做黑箱。
+
+- 数据独立存到画布目录的 `style_dna.json`，不并入 `canvas.json`：旧画布无该文件返回默认空 DNA（零破坏兼容）。
+- 六个维度：`palette / texture / shot / motion / pace / sound`（色调/质感/景别/运镜/节奏/音色）+ 视觉锚点图（最多 12 张，区分风格锚点/主体锚点）。
+- 抽取：`extract_from_text` 从参考描述里保守识别维度关键词；`/extract` 接口给草案不落盘。
+- 播种：`/seed` 从意图图谱（style/emotion/camera/pacing）+ 节点提示词抽一份草案；导入会话到画布时同步播种。
+- 注入：`prompt_suffix` / `/apply` 把 DNA 拼成「统一风格设定」约束串，可追加或前置到新幕提示词。
+- 一致性：`/consistency` 按关键词弱匹配对比每个镜头的覆盖率与缺失维度，给整体一致度；画布「风格DNA」面板可一键检查。
+- 版本与身份稳定：内容变化才递增版本，锚点去重、字段截断、角色白名单；均按账号归属隔离，跨账号 404。
+- 接口：`GET /api/canvas/style-dna/{cid}`、`POST .../style-dna/{cid}`（保存）、`POST .../seed`、`POST .../extract`、`POST .../apply`、`POST .../consistency`。
+
+> 风格 DNA 的数据结构、抽取、播种、注入、一致性检查与可视化已完成。把锚点图真正接入多模态生成、一致性从「关键词弱匹配」升级为「视觉特征比对」，属后续步骤。

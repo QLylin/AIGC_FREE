@@ -825,6 +825,200 @@
     });
   }
 
+  // ---------------------------------------------------------------- 风格 DNA（项目级风格记忆）
+  const DNA_FIELDS = [
+    ['palette', '色调', '色温/主色/对比，如 冷调霓虹、暖黄低饱和'],
+    ['texture', '质感', '画风/介质，如 胶片颗粒、3D 写实、水彩'],
+    ['shot', '景别', '惯用景别，如 中近景为主、开场远景'],
+    ['motion', '运镜', '镜头语言，如 缓慢推近、手持跟随'],
+    ['pace', '节奏', '剪辑快慢，如 每幕 5 秒、舒缓留白'],
+    ['sound', '音色', '配乐/人声基调，如 低沉男声、冷电子氛围'],
+  ];
+  S.styleDna = null;
+
+  function closeDnaModal() { const m = $('cvDnaModal'); if (m) m.classList.add('hidden'); }
+
+  async function openDnaModal() {
+    const m = $('cvDnaModal');
+    if (!m) return;
+    m.classList.remove('hidden');
+    await loadStyleDna();
+  }
+
+  async function loadStyleDna() {
+    const cid = S.canvasId || await ensureCanvas();
+    if (!cid) return;
+    try {
+      const res = await cvFetch('/api/canvas/style-dna/' + encodeURIComponent(cid), { cache: 'no-store', headers: libHeaders() }, 1);
+      if (!res.ok) throw new Error('读取失败 ' + res.status);
+      S.styleDna = await res.json();
+      renderDna();
+    } catch (err) {
+      const box = $('cvDnaFields');
+      if (box) box.innerHTML = '<div class="cv-lib-empty">风格 DNA 加载失败：' + esc((err && err.message) || '未知错误') + '</div>';
+    }
+  }
+
+  function renderDna() {
+    const d = S.styleDna || { fields: {}, anchors: [], version: 0 };
+    const box = $('cvDnaFields');
+    if (box) {
+      box.innerHTML = DNA_FIELDS.map(([key, label, hint]) => {
+        const val = esc((d.fields || {})[key] || '');
+        return '<div class="cv-dna-field"><label data-for="' + key + '">' + label + '<span>' + esc(hint) + '</span></label>' +
+          '<textarea data-dna="' + key + '" rows="1" placeholder="' + esc(hint) + '">' + val + '</textarea></div>';
+      }).join('');
+    }
+    const meta = $('cvDnaMeta');
+    if (meta) meta.textContent = '项目级风格记忆 · v' + (d.version || 0) + ' · ' +
+      ((d.source === 'seed') ? '自动播种（可人工修正）' : '人工维护') +
+      ' · ' + ((d.anchors || []).length) + ' 张锚点图';
+    renderDnaAnchors();
+    const prev = $('cvDnaPreview');
+    if (prev) {
+      const suffix = DNA_FIELDS.filter(([k]) => (d.fields || {})[k])
+        .map(([k, l]) => l + '：' + esc(d.fields[k])).join('；');
+      prev.innerHTML = suffix
+        ? '<b>注入新幕的约束：</b>' + suffix + (((d.anchors || []).length) ? '；并严格参照 ' + d.anchors.length + ' 张锚点图。' : '。')
+        : '还没有风格设定。点「智能播种」或从描述抽取，也可以直接填写上方字段。';
+    }
+  }
+
+  function renderDnaAnchors() {
+    const box = $('cvDnaAnchors');
+    if (!box) return;
+    const list = (S.styleDna && S.styleDna.anchors) || [];
+    if (!list.length) { box.innerHTML = '<span style="font-size:11px;color:var(--muted)">暂无锚点图（加一张参考图可显著提高跨镜头一致性）</span>'; return; }
+    box.innerHTML = list.map((a) => {
+      const role = a.role === 'subject' ? '主体' : '风格';
+      return '<div class="cv-dna-anchor" data-anchor="' + esc(a.id) + '" title="' + esc(a.note || a.url) + '">' +
+        '<img src="' + esc(a.url) + '" alt="' + esc(role) + '" onerror="this.style.display=\'none\'" />' +
+        '<span class="cv-dna-role">' + role + '</span>' +
+        '<button class="cv-dna-del" data-dnadel="' + esc(a.id) + '" title="移除">×</button></div>';
+    }).join('');
+  }
+
+  function readDnaFields() {
+    const fields = {};
+    document.querySelectorAll('[data-dna]').forEach((el) => {
+      fields[el.getAttribute('data-dna')] = (el.value || '').trim();
+    });
+    return fields;
+  }
+
+  async function saveStyleDna() {
+    const cid = S.canvasId || await ensureCanvas();
+    if (!cid) return;
+    const d = S.styleDna || {};
+    const payload = {
+      fields: readDnaFields(),
+      anchors: d.anchors || [],
+      source: 'manual',
+      version: d.version || 0,
+    };
+    try {
+      const res = await api('/api/canvas/style-dna/' + encodeURIComponent(cid), payload);
+      S.styleDna = res;
+      renderDna();
+      toast('风格 DNA 已保存（v' + (res.version || 0) + '）');
+    } catch (err) {
+      toast('保存失败：' + ((err && err.message) || '未知错误'), true);
+    }
+  }
+
+  async function seedStyleDna() {
+    const cid = S.canvasId || await ensureCanvas();
+    if (!cid) return;
+    try {
+      const res = await api('/api/canvas/style-dna/' + encodeURIComponent(cid) + '/seed', {});
+      S.styleDna = res;
+      renderDna();
+      toast('已播种风格草案，确认无误后点保存');
+    } catch (err) {
+      toast('播种失败：' + ((err && err.message) || '未知错误'), true);
+    }
+  }
+
+  async function extractDnaFromText() {
+    const text = (window.prompt('粘贴一段参考描述 / 参考图说明，自动抽取色调·质感·运镜等字段') || '').trim();
+    if (!text) return;
+    const cid = S.canvasId || await ensureCanvas();
+    if (!cid) return;
+    try {
+      const res = await api('/api/canvas/style-dna/' + encodeURIComponent(cid) + '/extract', { text });
+      const fields = readDnaFields();
+      Object.keys(res.fields || {}).forEach((k) => {
+        const el = document.querySelector('[data-dna="' + k + '"]');
+        if (el && !el.value.trim()) el.value = res.fields[k];
+      });
+      toast('已抽取 ' + Object.keys(res.fields || {}).length + ' 项字段（填入空白项，请复核）');
+    } catch (err) {
+      toast('抽取失败：' + ((err && err.message) || '未知错误'), true);
+    }
+  }
+
+  async function checkDnaConsistency() {
+    const cid = S.canvasId || await ensureCanvas();
+    if (!cid) return;
+    const out = $('cvDnaConsistency');
+    if (out) out.innerHTML = '检查中…';
+    try {
+      const res = await api('/api/canvas/style-dna/' + encodeURIComponent(cid) + '/consistency', {});
+      const rows = res.nodes || [];
+      if (!rows.length) { if (out) out.innerHTML = '画布还没有镜头节点。'; return; }
+      const names = {}; (S.nodes || []).forEach((n) => { names[n.id] = n.note || n.type; });
+      const html = '<b>整体一致度 ' + Math.round((res.overall || 0) * 100) + '%</b>（' +
+        (res.checked_dimensions || 0) + ' 项维度 × ' + rows.length + ' 镜头）<br>' +
+        rows.map((r) => '<div class="' + (r.coverage >= 0.6 ? 'cv-dna-row-hit' : 'cv-dna-row-miss') + '">' +
+          esc(names[r.node_id] || r.node_id) + ' · ' + Math.round(r.coverage * 100) + '%' +
+          ((r.misses || []).length ? '（缺：' + r.misses.map((k) => {
+            const f = DNA_FIELDS.find(([kk]) => kk === k); return f ? f[1] : k;
+          }).join('、') + '）' : ' ✓') + '</div>').join('');
+      if (out) out.innerHTML = html;
+    } catch (err) {
+      if (out) out.innerHTML = '检查失败：' + esc((err && err.message) || '未知错误');
+    }
+  }
+
+  function bindDnaUI() {
+    const b = $('cvDnaBtn');
+    if (b) b.addEventListener('click', openDnaModal);
+    const c = $('cvDnaClose');
+    if (c) c.addEventListener('click', closeDnaModal);
+    const m = $('cvDnaModal');
+    if (m) m.addEventListener('click', (e) => {
+      if (e.target.closest('[data-dnaclose]')) { closeDnaModal(); return; }
+      const del = e.target.closest('[data-dnadel]');
+      if (del && S.styleDna) {
+        const id = del.getAttribute('data-dnadel');
+        S.styleDna.anchors = (S.styleDna.anchors || []).filter((a) => a.id !== id);
+        renderDnaAnchors(); return;
+      }
+    });
+    const sv = $('cvDnaSave'); if (sv) sv.addEventListener('click', saveStyleDna);
+    const sd = $('cvDnaSeed'); if (sd) sd.addEventListener('click', seedStyleDna);
+    const ex = $('cvDnaExtract'); if (ex) ex.addEventListener('click', extractDnaFromText);
+    const ck = $('cvDnaCheck'); if (ck) ck.addEventListener('click', checkDnaConsistency);
+    const add = $('cvDnaAnchorAdd');
+    if (add) add.addEventListener('click', () => {
+      const inp = $('cvDnaAnchorUrl');
+      const url = (inp && inp.value || '').trim();
+      if (!url) return;
+      if (!S.styleDna) S.styleDna = { fields: {}, anchors: [], version: 0 };
+      S.styleDna.anchors = S.styleDna.anchors || [];
+      if (S.styleDna.anchors.length >= 12) { toast('锚点图最多 12 张', true); return; }
+      S.styleDna.anchors.push({ id: 'sd-' + Math.random().toString(16).slice(2, 10), url, role: 'style', note: '' });
+      if (inp) inp.value = '';
+      renderDnaAnchors();
+      toast('已添加锚点，记得点保存');
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      const dm = $('cvDnaModal');
+      if (dm && !dm.classList.contains('hidden')) { e.preventDefault(); closeDnaModal(); }
+    });
+  }
+
   // ---------------------------------------------------------------- 只读分享链接
   const SHARE_KIND_LABEL = { canvas: '画布', final: '成片', template: '模板' };
   S.lastExportFile = '';
@@ -3612,6 +3806,7 @@
     bindCloudUI();
     bindTimelineUI();
     bindIntentUI();
+    bindDnaUI();
     panZoom();
     await loadConfig();
     try { $('cvKey').value = localStorage.getItem(KEY_STORE) || ''; } catch (_) { /* 无痕 */ }

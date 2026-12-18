@@ -51,6 +51,7 @@ import auth
 import free_media
 import intents
 import limits
+import style_dna
 import media
 import pipeline
 import qc
@@ -1213,7 +1214,7 @@ async def health():
     active_jobs = sum(1 for j in JOBS.values() if j.get("status") in ("queued", "running"))
     return {
         "ok": True, "version": 2,
-        "build": "v20261227g",
+        "build": "v20261227h",
         "auth_mode": auth.mode(),
         "disk_free_mb": round(limits.disk_free_mb(WORK_ROOT), 1),
         "active_jobs": active_jobs,
@@ -3067,6 +3068,169 @@ async def canvas_intents_impact(cid: str, req: IntentsImpactIn, request: Request
     return intents.impact_closure(graph, req.intent_ids, req.edges)
 
 
+# ---------------------------------------------------------------- 风格 DNA（项目级风格记忆）
+# 与 intents.json 并列存到画布目录的 style_dna.json：旧画布无文件返回默认 DNA，零破坏兼容。
+
+def _dna_path(cid: str) -> tuple[Path | None, Path | None]:
+    """返回 (画布目录, style_dna.json 路径)。画布必须存在且归属当前账号。"""
+    d = _session_dir(cid)
+    if not d:
+        return None, None
+    owner = _OWNER_CTX.get()
+    hint = _dir_owner_hint(d)
+    if owner and hint and hint != owner:
+        return None, None
+    return d, d / "style_dna.json"
+
+
+def _load_dna(p: Path, cid: str) -> dict:
+    if not p or not p.is_file():
+        return style_dna.empty_dna(cid)
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return style_dna.empty_dna(cid)
+    return style_dna.normalize_dna(raw, cid)
+
+
+def _save_dna(d: Path, p: Path, dna: dict) -> None:
+    tmp = d / f".dna.{uuid.uuid4().hex[:8]}.tmp"
+    tmp.write_text(json.dumps(dna, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(p)
+
+
+@app.get("/api/canvas/style-dna/{cid}")
+async def canvas_dna_get(cid: str, request: Request):
+    """读画布风格 DNA；旧画布返回默认空 DNA。"""
+    d, p = _dna_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    return _load_dna(p, cid)
+
+
+class DnaSaveIn(BaseModel):
+    canvas_id: str = ""
+    fields: dict = Field(default_factory=dict)
+    anchors: list = Field(default_factory=list)
+    source: str = "manual"
+    version: int = 0
+
+
+@app.post("/api/canvas/style-dna/{cid}")
+async def canvas_dna_save(cid: str, req: DnaSaveIn, request: Request):
+    """保存风格 DNA。内容有变化才递增版本，纯刷新不产生新版本。"""
+    d, p = _dna_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    now = time.time()
+    prev = _load_dna(p, cid)
+    incoming = style_dna.normalize_dna({
+        "fields": req.fields, "anchors": req.anchors,
+        "source": req.source, "version": req.version,
+    }, cid, now)
+    if style_dna.dna_changed(prev, incoming):
+        incoming["version"] = (prev.get("version") or 0) + 1
+        incoming["updated_at"] = now
+        if req.source == "manual":
+            incoming["source"] = "manual"
+    else:
+        incoming["version"] = prev.get("version") or 0
+        incoming["updated_at"] = prev.get("updated_at") or now
+        incoming["source"] = prev.get("source") or "manual"
+    _save_dna(d, p, incoming)
+    return {"ok": True, **incoming}
+
+
+@app.post("/api/canvas/style-dna/{cid}/seed")
+async def canvas_dna_seed(cid: str, request: Request):
+    """从当前画布的意图图谱 + 节点提示词播种 DNA 草案（可人工修正）。"""
+    d, p = _dna_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    idir, ipath = _intents_path(cid)
+    graph = _load_intents(ipath, cid) if ipath else {}
+    sdir, spath = _canvas_state_path(cid)
+    state = {}
+    if spath and spath.is_file():
+        try:
+            state = json.loads(spath.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            state = {}
+    nodes = state.get("nodes") or []
+    # 从节点提示词里抽取显性关键词作为补充默认值
+    texts = []
+    for n in nodes[:40]:
+        if not isinstance(n, dict):
+            continue
+        texts.append(str(n.get("note") or ""))
+        data = n.get("data") or {}
+        if isinstance(data, dict):
+            texts.append(str(data.get("prompt") or data.get("image_prompt") or ""))
+    extracted = style_dna.extract_from_text(" ".join(texts))
+    seed = style_dna.seed_dna(cid, graph, None, anchors=[])
+    for key, val in extracted.items():
+        if not seed["fields"].get(key):
+            seed["fields"][key] = val
+    seed["source"] = "seed"
+    seed["version"] = 1 if any(seed["fields"].values()) else 0
+    seed["updated_at"] = time.time() if seed["version"] else 0
+    _save_dna(d, p, seed)
+    return {"ok": True, **seed}
+
+
+class DnaExtractIn(BaseModel):
+    text: str = ""
+
+
+@app.post("/api/canvas/style-dna/{cid}/extract")
+async def canvas_dna_extract(cid: str, req: DnaExtractIn, request: Request):
+    """从一段参考描述/参考图说明里抽取风格字段草案（不落盘，供用户确认后再保存）。"""
+    d, p = _dna_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    fields = style_dna.extract_from_text(req.text)
+    return {"ok": True, "fields": fields}
+
+
+class DnaApplyIn(BaseModel):
+    prompt: str = ""
+    mode: str = "append"
+
+
+@app.post("/api/canvas/style-dna/{cid}/apply")
+async def canvas_dna_apply(cid: str, req: DnaApplyIn, request: Request):
+    """把 DNA 应用到一段提示词，返回带统一风格约束的结果（不落盘）。"""
+    d, p = _dna_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    dna = _load_dna(p, cid)
+    mode = req.mode if req.mode in ("append", "prepend") else "append"
+    return {"ok": True, "prompt": style_dna.apply_to_prompt(dna, req.prompt, mode),
+            "suffix": style_dna.prompt_suffix(dna)}
+
+
+class DnaConsistencyIn(BaseModel):
+    nodes: list = Field(default_factory=list)
+
+
+@app.post("/api/canvas/style-dna/{cid}/consistency")
+async def canvas_dna_consistency(cid: str, req: DnaConsistencyIn, request: Request):
+    """对比节点提示词是否遵守 DNA。nodes 为空时用画布当前节点。"""
+    d, p = _dna_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    dna = _load_dna(p, cid)
+    nodes = req.nodes
+    if not nodes:
+        spath = d / "canvas.json"
+        if spath.is_file():
+            try:
+                nodes = (json.loads(spath.read_text(encoding="utf-8")).get("nodes") or [])
+            except Exception:  # noqa: BLE001
+                nodes = []
+    return style_dna.consistency_report(dna, nodes)
+
+
 @app.get("/api/canvas/history/{cid}")
 async def canvas_history(cid: str, request: Request):
     """画布云端历史版本列表（不含完整节点，只给摘要；取单个版本用 history/get）。"""
@@ -3731,8 +3895,33 @@ async def canvas_import_session(req: CanvasImportIn, request: Request):
             seed_count = len(seed["intents"])
     except Exception:  # noqa: BLE001
         logger.warning("导入画布时播种意图图谱失败", exc_info=True)
+    # 同步播种风格 DNA：从会话风格 / 分镜语义抽取一份可人工修正的风格基线。
+    dna_seed_count = 0
+    try:
+        sm = _load_meta(sd)
+        dseed = style_dna.seed_dna(cid, seed, scene_meta, style=str(sm.get("style") or ""))
+        # 从节点提示词里补抽取显性关键词（色调/质感/运镜等）
+        texts = []
+        for n in nodes[:40]:
+            if not isinstance(n, dict):
+                continue
+            texts.append(str(n.get("note") or ""))
+            nd = n.get("data") or {}
+            if isinstance(nd, dict):
+                texts.append(str(nd.get("prompt") or nd.get("image_prompt") or ""))
+        for key, val in style_dna.extract_from_text(" ".join(texts)).items():
+            if not dseed["fields"].get(key):
+                dseed["fields"][key] = val
+        dseed["version"] = 1 if any(dseed["fields"].values()) else 0
+        dseed["updated_at"] = time.time() if dseed["version"] else 0
+        if dseed["version"]:
+            _save_dna(cd, cd / "style_dna.json", dseed)
+            dna_seed_count = sum(1 for v in dseed["fields"].values() if v)
+    except Exception:  # noqa: BLE001
+        logger.warning("导入画布时播种风格 DNA 失败", exc_info=True)
     return {"ok": True, "canvas_id": cid, "url": f"/canvas?c={cid}",
-            "nodes": len(nodes), "videos": n_vid, "intents": seed_count}
+            "nodes": len(nodes), "videos": n_vid,
+            "intents": seed_count, "style_dna": dna_seed_count}
 
 
 def _canvas_nid(req: "CanvasNodeIn") -> str:
