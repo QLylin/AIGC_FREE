@@ -49,6 +49,7 @@ from pydantic import BaseModel, Field
 import agents
 import auth
 import budget
+import executor
 import free_media
 import intents
 import limits
@@ -1216,7 +1217,7 @@ async def health():
     active_jobs = sum(1 for j in JOBS.values() if j.get("status") in ("queued", "running"))
     return {
         "ok": True, "version": 2,
-        "build": "v20261227j",
+        "build": "v20261227k",
         "auth_mode": auth.mode(),
         "disk_free_mb": round(limits.disk_free_mb(WORK_ROOT), 1),
         "active_jobs": active_jobs,
@@ -3607,6 +3608,459 @@ async def canvas_budget_advance(cid: str, req: BudgetAdvanceIn, request: Request
     return {"ok": True, "plan": plan,
             "spent_today": budget.spent_today(cfg),
             "remaining_today": budget.remaining_today(cfg)}
+
+
+# ================================================================== P25 计划执行器
+# 把预算计划真正落成一批「按序重出图/视频」：逐步骤调用既有生成链路，结果回写 canvas.json，
+# 成功才记账（与 budget.advance_plan 联动），可取消、失败可只重试失败项。
+# 运行记录独立存画布目录的 runs.json：旧画布无该文件返回空列表，零破坏兼容。
+
+RUN_TASKS: dict[str, asyncio.Task] = {}
+RUN_CANCEL: set[str] = set()
+MAX_ACTIVE_RUNS = 4
+
+
+def _runs_path(cid: str) -> tuple[Path | None, Path | None]:
+    """返回 (画布目录, runs.json 路径)。画布必须存在且归属当前账号。"""
+    d = _session_dir(cid)
+    if not d:
+        return None, None
+    owner = _OWNER_CTX.get()
+    hint = _dir_owner_hint(d)
+    if owner and hint and hint != owner:
+        return None, None
+    return d, d / "runs.json"
+
+
+def _load_runs(p: Path, cid: str) -> dict:
+    if not p or not p.is_file():
+        return executor.empty_store(cid)
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return executor.empty_store(cid)
+    return executor.normalize_store(raw, cid)
+
+
+def _save_runs(d: Path, p: Path, store: dict) -> None:
+    tmp = d / f".runs.{uuid.uuid4().hex[:8]}.tmp"
+    tmp.write_text(json.dumps(store, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(p)
+
+
+def _canvas_state_read(d: Path) -> dict:
+    sp = d / "canvas.json"
+    if not sp.is_file():
+        return {}
+    try:
+        data = json.loads(sp.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _canvas_state_write(d: Path, state: dict) -> None:
+    tmp = d / f".canvas.{uuid.uuid4().hex[:8]}.tmp"
+    tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(d / "canvas.json")
+
+
+def _state_node(state: dict, node_id: str) -> dict | None:
+    for n in (state.get("nodes") or []):
+        if isinstance(n, dict) and str(n.get("id") or "") == node_id:
+            return n
+    return None
+
+
+def _state_upstream(state: dict, node_id: str) -> list[dict]:
+    """节点直接上游节点列表（按连线顺序去重）。"""
+    by_id = {str((n or {}).get("id") or ""): n for n in (state.get("nodes") or []) if isinstance(n, dict)}
+    out = []
+    seen = set()
+    for e in (state.get("edges") or []):
+        if not isinstance(e, dict):
+            continue
+        src = str(e.get("from") or "").strip()
+        dst = str(e.get("to") or "").strip()
+        if dst != node_id or not src or src in seen:
+            continue
+        node = by_id.get(src)
+        if node:
+            seen.add(src)
+            out.append(node)
+    return out
+
+
+def _state_upstream_text(state: dict, node_id: str) -> str:
+    texts = []
+    for src in _state_upstream(state, node_id):
+        out = src.get("out") if isinstance(src.get("out"), dict) else {}
+        data = src.get("data") if isinstance(src.get("data"), dict) else {}
+        txt = ""
+        if out.get("kind") == "text":
+            txt = str(out.get("text") or "")
+        elif str(src.get("type") or "") == "text":
+            txt = str(data.get("text") or out.get("text") or "")
+        if txt.strip():
+            texts.append(txt.strip())
+    return "\n".join(texts).strip()
+
+
+def _state_upstream_images(state: dict, node_id: str) -> list[str]:
+    files = []
+    for src in _state_upstream(state, node_id):
+        out = src.get("out") if isinstance(src.get("out"), dict) else {}
+        if out.get("kind") == "image" and out.get("file"):
+            files.append(str(out.get("file")))
+    return files
+
+
+def _safe_float(value, default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _node_req_from_state(state: dict, node: dict, *, api_key: str = "",
+                         model: str = "") -> "CanvasNodeIn | None":
+    """把画布节点还原成一次生成请求（参数规则与前端 execNode 一致）。
+
+    缺提示词 / 非生成类节点返回 None，由调用方标失败原因。
+    """
+    kind = str(node.get("type") or "").strip().lower()
+    if kind not in ("image", "audio", "video"):
+        return None
+    data = node.get("data") if isinstance(node.get("data"), dict) else {}
+    nid = str(node.get("id") or "")
+    refs: list[NodeRefIn] = []
+    for r in (data.get("refs") if isinstance(data.get("refs"), list) else [])[:4]:
+        if not isinstance(r, dict) or not str(r.get("file") or "").strip():
+            continue
+        w = max(0.2, min(1.0, _safe_float(r.get("weight", 0.8), 0.8)))
+        refs.append(NodeRefIn(file=str(r.get("file")), role=str(r.get("role") or "character"), weight=w))
+    ref = str(data.get("ref") or (refs[0].file if refs else ""))
+    common = dict(
+        node_id=nid, kind=kind, model=str(model or data.get("model") or ""),
+        ratio=str(data.get("ratio") or "16:9"),
+        resolution=str(data.get("resolution") or "720p"),
+        duration=_safe_float(data.get("duration"), 5.0),
+        voice=str(data.get("voice") or ""),
+        camera=str(data.get("camera") or ""),
+        ref=ref, refs=refs, api_key=api_key, unique=True,
+        candidates=max(1, min(4, int(_safe_float(data.get("candidates"), 1)))),
+    )
+    if kind == "image":
+        prompt = str(data.get("prompt") or _state_upstream_text(state, nid) or "").strip()
+        if not prompt:
+            return None
+        return CanvasNodeIn(prompt=prompt[:1800], **common)
+    if kind == "audio":
+        text = str(data.get("text") or _state_upstream_text(state, nid) or "").strip()
+        if not text:
+            return None
+        return CanvasNodeIn(text=text[:1800], speed=max(0.5, min(2.0, _safe_float(data.get("speed"), 1.0))), **common)
+    prompt = str(data.get("prompt") or _state_upstream_text(state, nid) or "").strip()
+    if not prompt:
+        return None
+    imgs = _state_upstream_images(state, nid)
+    return CanvasNodeIn(prompt=prompt[:1800], first=imgs[0] if imgs else "",
+                        last=imgs[1] if len(imgs) > 1 else "", **common)
+
+
+def _apply_out_to_state(d: Path, node_id: str, out: dict, *, note: str = "") -> bool:
+    """把生成结果回写到 canvas.json 的节点（与前端 setNodeOut 同形状：out/vers/vidx/status）。"""
+    state = _canvas_state_read(d)
+    node = _state_node(state, node_id)
+    if not node:
+        return False
+    kind = str(out.get("kind") or "image")
+    clean: dict = {"kind": kind}
+    if kind == "text":
+        clean["text"] = str(out.get("text") or "")
+    else:
+        clean["url"] = str(out.get("url") or "")
+        clean["file"] = str(out.get("file") or "")
+        if out.get("duration") is not None:
+            clean["duration"] = out.get("duration")
+        cands = out.get("candidates")
+        if isinstance(cands, list) and len(cands) > 1:
+            clean["candidates"] = cands
+    vers = node.get("vers") if isinstance(node.get("vers"), list) else []
+    vers = [clean] + [v for v in vers if isinstance(v, dict)]
+    node["vers"] = vers[:6]   # 与前端一致：只留最近 6 个版本
+    node["vidx"] = 0
+    node["out"] = clean
+    node["status"] = "ok"
+    node.pop("phase", None)
+    node.pop("progress", None)
+    if note:
+        node["note"] = note
+    state["updated_at"] = time.time()
+    _canvas_state_write(d, state)
+    return True
+
+
+def _pick_out_from_upstream(state: dict, node_id: str) -> dict | None:
+    ups = _state_upstream(state, node_id)
+    for want in ("video", "image", "audio"):
+        for src in ups:
+            out = src.get("out")
+            if isinstance(out, dict) and out.get("kind") == want and out.get("file"):
+                return dict(out)
+    return None
+
+
+def _canvas_result_note(kind: str, engine: str, node: dict) -> str:
+    data = node.get("data") if isinstance(node.get("data"), dict) else {}
+    has_ref = bool(data.get("ref") or data.get("refs"))
+    if kind == "image":
+        if engine == "free":
+            return "免费出图 · 带参考" if has_ref else "免费出图"
+        return "模型出图 · 带参考" if has_ref else "模型出图"
+    if kind == "audio":
+        return "配音完成"
+    if kind == "video":
+        return "免费出片" if engine == "free" else "模型出片"
+    if kind == "text":
+        return "文本就绪"
+    return ""
+
+
+def _assert_batch_room() -> None:
+    active = sum(1 for t in RUN_TASKS.values() if not t.done())
+    if active >= MAX_ACTIVE_RUNS:
+        raise HTTPException(429, "同时执行的批次过多，请等待完成后再试")
+
+
+async def _run_plan_batch(cid: str, run_id: str, api_key: str, model: str,
+                          owner: str, autosave: bool) -> None:
+    """批次执行器：按计划步骤顺序逐节点执行，每步落盘，全部结束后由状态机定终态。"""
+    d, p = _runs_path(cid)
+    if not d or not p:
+        RUN_TASKS.pop(run_id, None)
+        return
+    try:
+        while True:
+            if run_id in RUN_CANCEL:
+                store = _load_runs(p, cid)
+                store, _ = executor.cancel_run(store, run_id)
+                _save_runs(d, p, store)
+                return
+            store = _load_runs(p, cid)
+            run = executor.get_run(store, run_id)
+            if not run or run.get("status") in executor.RUN_FINAL:
+                return
+            nid = executor.next_pending(run)
+            if not nid:
+                store, _ = executor.cancel_run(store, run_id)
+                _save_runs(d, p, store)
+                return
+            store, run = executor.start_step(store, run_id, nid)
+            _save_runs(d, p, store)
+
+            step = next((s for s in (run.get("steps") or []) if s.get("node_id") == nid), {}) or {}
+            kind = str(step.get("kind") or "image")
+            ok = False
+            res: dict = {}
+            err = ""
+            note = ""
+            try:
+                state = _canvas_state_read(d)
+                node = _state_node(state, nid)
+                if not node:
+                    raise RuntimeError("节点不存在（可能已被删除）")
+                ntype = str(node.get("type") or kind).strip().lower()
+                if ntype == "text":
+                    txt = str((node.get("data") or {}).get("text") or _state_upstream_text(state, nid) or "")
+                    out = {"kind": "text", "text": txt[:4000]}
+                    _apply_out_to_state(d, nid, out, note="文本就绪")
+                    kind, res, ok = "text", out, True
+                elif ntype == "out":
+                    out = _pick_out_from_upstream(state, nid)
+                    if not out:
+                        raise RuntimeError("输出节点还没有接上画面、视频或配音")
+                    note = {"video": "成片就绪", "image": "画面就绪",
+                            "audio": "配音就绪"}.get(str(out.get("kind")), "已连接上游产物")
+                    _apply_out_to_state(d, nid, out, note=note)
+                    kind = str(out.get("kind") or "image")
+                    res, ok = out, True
+                else:
+                    req = _node_req_from_state(state, node, api_key=api_key, model=model)
+                    if req is None:
+                        raise RuntimeError("节点缺少提示词，无法重生成")
+                    key = normalize_api_key(api_key)
+                    cfg = _canvas_cfg(req, key)
+
+                    def _save(path: Path, prompt_: str, meta: dict) -> None:
+                        _lib_save_job(d, owner, autosave, path, prompt=prompt_,
+                                      category=meta.get("category", "canvas"),
+                                      label=meta.get("label", "画布"),
+                                      engine=meta.get("engine", ""), model=meta.get("model", ""),
+                                      ratio=cfg.ratio, source="画布", media=meta.get("media", ""))
+
+                    async with CANVAS_GATE:
+                        res = await _canvas_exec_node(d, req, cfg, key, save=_save)
+                    kind = req.kind
+                    engine = str(res.get("engine") or "")
+                    out = {"kind": kind, "url": res.get("url"), "file": res.get("file"),
+                           "duration": res.get("duration"), "candidates": res.get("candidates")}
+                    note = _canvas_result_note(kind, engine, node)
+                    if not _apply_out_to_state(d, nid, out, note=note):
+                        raise RuntimeError("画布节点在生成期间被删除，结果未能回写")
+                    ok = True
+            except asyncio.CancelledError:
+                store = _load_runs(p, cid)
+                store, _ = executor.cancel_run(store, run_id)
+                _save_runs(d, p, store)
+                raise
+            except HTTPException as exc:
+                err = str(exc.detail)[:240]
+            except pipeline.PipelineError as exc:
+                err = str(exc)[:240]
+            except Exception as exc:  # noqa: BLE001
+                err = (str(exc) or exc.__class__.__name__)[:240]
+                logger.warning("批次 %s 节点 %s 执行异常", run_id, nid, exc_info=True)
+
+            store = _load_runs(p, cid)
+            store, run = executor.finish_step(
+                store, run_id, nid, ok,
+                url=str(res.get("url") or ""), file=str(res.get("file") or ""),
+                duration=res.get("duration"),
+                candidates=res.get("candidates") if isinstance(res.get("candidates"), list) else None,
+                engine=str(res.get("engine") or ""), note=note, error=err)
+            _save_runs(d, p, store)
+
+            # 账本联动：仅当步骤真正落为 done 才记账（取消/终态批次不扣额度）
+            step_now = next((s for s in (run.get("steps") or []) if s.get("node_id") == nid), {}) or {}
+            if step_now.get("status") != executor.STEP_DONE:
+                continue
+            try:
+                bp = d / "budget.json"
+                cfg_b = _load_budget(bp, cid)
+                plan_b = next((x for x in (cfg_b.get("plans") or [])
+                               if x.get("id") == run.get("plan_id")), None)
+                if plan_b:
+                    cfg_b, _ = budget.advance_plan(cfg_b, plan_b, nid, "done" if ok else "failed")
+                    _save_budget(d, bp, cfg_b)
+            except Exception:  # noqa: BLE001
+                logger.warning("批次 %s 同步账本失败", run_id, exc_info=True)
+    except asyncio.CancelledError:
+        try:
+            store = _load_runs(p, cid)
+            store, _ = executor.cancel_run(store, run_id)
+            _save_runs(d, p, store)
+        except Exception:  # noqa: BLE001
+            pass
+    finally:
+        RUN_TASKS.pop(run_id, None)
+        RUN_CANCEL.discard(run_id)
+
+
+class BudgetExecuteIn(BaseModel):
+    plan_id: str = ""
+    name: str = ""
+    api_key: str = ""
+    model: str = ""
+
+
+@app.post("/api/canvas/budget/{cid}/execute")
+async def canvas_budget_execute(cid: str, req: BudgetExecuteIn, request: Request):
+    """把预算计划真正执行成一批重生成：按计划步骤顺序逐节点执行，成功才记账。"""
+    d, p = _budget_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    cfg = _load_budget(p, cid)
+    plans = cfg.get("plans") or []
+    plan = None
+    if req.plan_id:
+        plan = next((x for x in plans if x.get("id") == req.plan_id), None)
+    elif plans:
+        plan = plans[-1]
+    if not plan:
+        raise HTTPException(404, "执行计划不存在，请先生成增量计划")
+    if not (plan.get("steps") or []):
+        raise HTTPException(400, "计划里没有可执行节点（可能都超出了预算）")
+    rp = d / "runs.json"
+    store = _load_runs(rp, cid)
+    active = next((r for r in store["runs"] if r.get("plan_id") == plan.get("id")
+                   and r.get("status") in (executor.RUN_QUEUED, executor.RUN_RUNNING)
+                   and r.get("id") in RUN_TASKS), None)
+    if active:
+        raise HTTPException(409, "该计划正在执行中，请等待完成或取消")
+    _assert_batch_room()
+    store, run = executor.create_run(store, plan, name=req.name)
+    _save_runs(d, rp, store)
+    task = asyncio.create_task(_run_plan_batch(cid, run["id"], req.api_key, req.model,
+                                               _owner_id(request), _lib_autosave(request)))
+    RUN_TASKS[run["id"]] = task
+    return {"ok": True, "run": run, "progress": executor.progress(run)}
+
+
+@app.get("/api/canvas/runs/{cid}")
+async def canvas_runs_list(cid: str, request: Request):
+    """批次运行记录（新→旧）：前端轮询执行进度用；服务重启遗留的批次自动复位为可重试。"""
+    d, p = _runs_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    store = _load_runs(p, cid)
+    fixed = executor.recover_stale(store, set(RUN_TASKS))
+    if fixed is not store:
+        _save_runs(d, p, fixed)
+        store = fixed
+    runs = [{**r, "progress": executor.progress(r)} for r in reversed(store["runs"])]
+    return {"runs": runs, "total": len(runs)}
+
+
+@app.post("/api/canvas/runs/{cid}/{run_id}/cancel")
+async def canvas_run_cancel(cid: str, run_id: str, request: Request):
+    """取消批次：中断当前生成，未完成步骤标 cancelled；已完成的结果保留。"""
+    d, p = _runs_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    store = _load_runs(p, cid)
+    run = executor.get_run(store, run_id)
+    if not run:
+        raise HTTPException(404, "批次不存在或已过期")
+    if run.get("status") in executor.RUN_FINAL:
+        return {"ok": True, "run": run, "progress": executor.progress(run)}
+    RUN_CANCEL.add(run_id)
+    task = RUN_TASKS.get(run_id)
+    if task and not task.done():
+        task.cancel()
+    store, run = executor.cancel_run(store, run_id)
+    _save_runs(d, p, store)
+    return {"ok": True, "run": run, "progress": executor.progress(run)}
+
+
+@app.post("/api/canvas/runs/{cid}/{run_id}/retry")
+async def canvas_run_retry(cid: str, run_id: str, request: Request):
+    """只重试失败步骤：failed → pending，已完成步骤不再重跑、已花额度不重复扣。"""
+    d, p = _runs_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    store = _load_runs(p, cid)
+    run = executor.get_run(store, run_id)
+    if not run:
+        raise HTTPException(404, "批次不存在或已过期")
+    if run.get("status") in (executor.RUN_QUEUED, executor.RUN_RUNNING):
+        raise HTTPException(409, "批次正在执行中")
+    if not any(s.get("status") == executor.STEP_FAILED for s in (run.get("steps") or [])):
+        raise HTTPException(400, "没有可重试的失败节点")
+    _assert_batch_room()
+    store, run = executor.retry_run(store, run_id)
+    _save_runs(d, p, store)
+    task = asyncio.create_task(_run_plan_batch(cid, run_id, str(body.get("api_key") or ""),
+                                               str(body.get("model") or ""),
+                                               _owner_id(request), _lib_autosave(request)))
+    RUN_TASKS[run_id] = task
+    return {"ok": True, "run": run, "progress": executor.progress(run)}
 
 
 @app.get("/api/canvas/history/{cid}")

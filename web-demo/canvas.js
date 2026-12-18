@@ -1217,11 +1217,13 @@
     if (!m) return;
     m.classList.remove('hidden');
     await loadBudgetConfig();
+    await refreshBudgetRuns(true);
   }
 
   function closeBudgetModal() {
     const m = $('cvBudgetModal');
     if (m) m.classList.add('hidden');
+    stopBudgetPoll();
   }
 
   async function loadBudgetConfig() {
@@ -1247,6 +1249,80 @@
     if (!u || !cfg) return;
     u.textContent = '今日已用 ' + (cfg.spent_today || 0) + ' · 剩余 ' +
       (cfg.remaining_today != null ? cfg.remaining_today : (cfg.daily_limit || 500));
+  }
+
+  // ---- 批次执行与进度（把预算计划真正跑成一批重生成）----
+  const BD_RUN_LABEL = { queued: '排队中', running: '执行中', completed: '已完成', partial: '部分完成', failed: '失败', cancelled: '已取消' };
+  const BD_STEP_LABEL = { pending: '待执行', running: '生成中', done: '完成', failed: '失败', cancelled: '已取消' };
+  const BD_RUN_FINAL = { completed: 1, partial: 1, failed: 1, cancelled: 1 };
+
+  function stopBudgetPoll() {
+    if (S.budgetPoll) { clearInterval(S.budgetPoll); S.budgetPoll = 0; }
+  }
+
+  function renderBudgetRuns(runs) {
+    const box = $('cvBdRuns');
+    if (!box) return;
+    if (!runs || !runs.length) {
+      box.textContent = '生成计划并点「执行计划」后，这里显示每个节点的执行进度。';
+      return;
+    }
+    const list = runs.slice(0, 3);
+    box.innerHTML = list.map((r) => {
+      const st = String(r.status || 'queued');
+      const pr = r.progress || {};
+      const steps = (r.steps || []).map((s) => {
+        const ss = String(s.status || 'pending');
+        const detail = ss === 'done' ? (s.file || (s.cost ? s.cost + ' 点' : '就绪'))
+          : ss === 'failed' ? (s.error || '失败')
+          : ss === 'running' ? '正在生成…' : (s.cost ? s.cost + ' 点' : '');
+        return '<div class="cv-bd-run-step ' + esc(ss) + '"><span>' + esc((s.node_id || '') + ' · ' + (s.kind || '')) +
+          '</span><b>' + esc(BD_STEP_LABEL[ss] || ss) + (detail ? ' · ' + esc(detail) : '') + '</b></div>';
+      }).join('');
+      const head = '批次 ' + String(r.id || '').slice(-6) + ' · ' + esc(r.name || '增量重生成') +
+        ' · ' + esc(BD_RUN_LABEL[st] || st) + (pr.total ? '（' + (pr.done || 0) + '/' + pr.total + '，' + (pr.percent || 0) + '%）' : '');
+      return '<div class="cv-bd-run-item" data-run="' + esc(r.id || '') + '" data-status="' + esc(st) + '">' +
+        '<div class="rh"><span>' + head + '</span><span>已花 ' + esc(String(r.spent || 0)) + ' 点</span></div>' +
+        steps + (r.error ? '<div class="cv-bd-run-step failed"><span>错误</span><b>' + esc(r.error) + '</b></div>' : '') + '</div>';
+    }).join('');
+  }
+
+  async function refreshBudgetRuns(silent) {
+    const cid = S.canvasId || await ensureCanvas();
+    if (!cid) return null;
+    try {
+      const res = await cvFetch('/api/canvas/runs/' + encodeURIComponent(cid), {
+        cache: 'no-store', headers: libHeaders(),
+      }, 1);
+      if (!res.ok) throw new Error('读取失败 ' + res.status);
+      const d = await res.json();
+      const runs = d.runs || [];
+      renderBudgetRuns(runs);
+      const latest = runs[0] || null;
+      const st = $('cvBdRunState');
+      if (st) st.textContent = latest ? (BD_RUN_LABEL[latest.status] || latest.status) : '未执行';
+      const active = runs.find((r) => !BD_RUN_FINAL[r.status]);
+      if (active) {
+        S.budgetRunId = active.id;
+        if (!S.budgetPoll) {
+          S.budgetPoll = setInterval(() => { refreshBudgetRuns(true); }, 1500);
+        }
+      } else {
+        S.budgetRunId = latest ? latest.id : '';
+        stopBudgetPoll();
+        if (S.budgetWasActive) {
+          S.budgetWasActive = false;
+          await loadCloudCanvas(cid);
+          await loadBudgetConfig();
+          if (latest) toast('批次' + (BD_RUN_LABEL[latest.status] || latest.status) + '，节点结果已回写画布');
+        }
+      }
+      S.budgetWasActive = !!active || (S.budgetWasActive && !!runs.find((r) => r.id === S.budgetRunId && !BD_RUN_FINAL[r.status]));
+      return d;
+    } catch (err) {
+      if (!silent) toast('读取批次进度失败：' + ((err && err.message) || '未知错误'), true);
+      return null;
+    }
   }
 
   function renderBudgetResult(title, rows, note) {
@@ -1309,6 +1385,7 @@
           node_ids: ids, budget: budgetV, name: '增量重生成',
         });
         const p = d.plan || {};
+        S.budgetPlanId = p.id || '';
         const rows = (p.steps || []).map((s) => ({
           label: s.node_id + ' · ' + s.kind, value: s.cost + ' 点', tag: '执行', tagClass: 'plan',
         }));
@@ -1322,6 +1399,59 @@
         toast('已生成计划（' + (p.steps || []).length + ' 个节点）');
       } catch (err) { toast('生成计划失败：' + ((err && err.message) || '未知错误'), true); }
     });
+
+    const exec = $('cvBdExec');
+    if (exec) exec.addEventListener('click', async () => {
+      const cid = S.canvasId || await ensureCanvas();
+      if (!cid) return;
+      if (!S.budgetPlanId) { toast('先生成一份增量重生成计划', true); return; }
+      try {
+        const d = await api('/api/canvas/budget/' + encodeURIComponent(cid) + '/execute', {
+          plan_id: S.budgetPlanId, api_key: '', model: '',
+        });
+        S.budgetRunId = (d.run && d.run.id) || '';
+        S.budgetWasActive = true;
+        renderBudgetRuns(d.run ? [d.run] : []);
+        const st = $('cvBdRunState'); if (st) st.textContent = BD_RUN_LABEL[d.run && d.run.status] || '排队中';
+        await refreshBudgetRuns(true);
+        if (!S.budgetPoll) S.budgetPoll = setInterval(() => { refreshBudgetRuns(true); }, 1500);
+        toast('批次已提交，开始按计划重生成');
+      } catch (err) { toast('执行失败：' + ((err && err.message) || '未知错误'), true); }
+    });
+
+    const cancel = $('cvBdCancel');
+    if (cancel) cancel.addEventListener('click', async () => {
+      const cid = S.canvasId || await ensureCanvas();
+      if (!cid) return;
+      if (!S.budgetRunId) { toast('还没有可取消的批次', true); return; }
+      try {
+        await api('/api/canvas/runs/' + encodeURIComponent(cid) + '/' + encodeURIComponent(S.budgetRunId) + '/cancel', {});
+        stopBudgetPoll();
+        S.budgetWasActive = false;
+        await refreshBudgetRuns(true);
+        await loadCloudCanvas(cid);
+        toast('批次已取消，已完成的结果保留');
+      } catch (err) { toast('取消失败：' + ((err && err.message) || '未知错误'), true); }
+    });
+
+    const retry = $('cvBdRetry');
+    if (retry) retry.addEventListener('click', async () => {
+      const cid = S.canvasId || await ensureCanvas();
+      if (!cid) return;
+      if (!S.budgetRunId) { toast('还没有可重试的批次', true); return; }
+      try {
+        const d = await api('/api/canvas/runs/' + encodeURIComponent(cid) + '/' + encodeURIComponent(S.budgetRunId) + '/retry', {
+          api_key: '', model: '',
+        });
+        S.budgetWasActive = true;
+        renderBudgetRuns(d.run ? [d.run] : []);
+        if (!S.budgetPoll) S.budgetPoll = setInterval(() => { refreshBudgetRuns(true); }, 1500);
+        toast('已重试失败节点（已完成的不会重跑）');
+      } catch (err) { toast('重试失败：' + ((err && err.message) || '未知错误'), true); }
+    });
+
+    const rr = $('cvBdRunsRefresh');
+    if (rr) rr.addEventListener('click', () => { refreshBudgetRuns(false); });
 
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape' || e.defaultPrevented) return;

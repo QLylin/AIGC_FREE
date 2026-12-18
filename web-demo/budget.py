@@ -34,6 +34,7 @@ BASE_COST = {
     "audio": 2,
     "text": 0,
     "note": 0,
+    "out": 0,     # 输出/汇总节点直接取上游产物，不触发生成，成本必须为 0
 }
 DEFAULT_BASE = 3
 
@@ -42,8 +43,8 @@ RES_FACTOR = {"480p": 0.6, "720p": 1.0, "1080p": 1.8, "4k": 3.0}
 # 时长（秒）按每超出 5 秒加一档，向下取整。
 DURATION_STEP = 5.0
 
-# 优先级：值越小越先执行。
-PRIORITY = {"image": 10, "audio": 20, "video": 30}
+# 优先级：值越小越先执行（文本先产出提示词，汇总节点只取上游产物排最后）。
+PRIORITY = {"text": 5, "image": 10, "audio": 20, "video": 30, "out": 40}
 
 DEFAULT_BUDGET = 100          # 单次计划默认预算上限
 DEFAULT_DAILY_LIMIT = 500     # 画布每日默认额度

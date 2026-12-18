@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>画布工作流 · 智绘工坊</title>
-<link rel="stylesheet" href="./canvas.css?v=20261227j" />
+<link rel="stylesheet" href="./canvas.css?v=20261227k" />
 </head>
 <body>
 <header class="cv-top">
@@ -373,6 +373,16 @@
           <div class="cv-dna-block-t">成本估算 / 执行计划</div>
           <div class="cv-bd-out" id="cvBdOut">设置预算并生成计划后，这里显示要重生成的节点、花费与延后项。</div>
         </div>
+        <div class="cv-dna-block cv-bd-run">
+          <div class="cv-dna-block-t">批次执行 <span class="cv-bd-run-sub" id="cvBdRunState">未执行</span></div>
+          <div class="cv-bd-actions">
+            <button class="cv-btn cv-btn-main" id="cvBdExec" title="按计划逐节点执行重生成，成功才记账">执行计划</button>
+            <button class="cv-btn" id="cvBdCancel" title="中断当前批次，已完成结果保留">取消批次</button>
+            <button class="cv-btn" id="cvBdRetry" title="只重跑失败节点，已完成的不重复扣">重试失败项</button>
+            <button class="cv-btn" id="cvBdRunsRefresh" title="刷新批次进度">刷新进度</button>
+          </div>
+          <div class="cv-bd-runs" id="cvBdRuns">生成计划并点「执行计划」后，这里显示每个节点的执行进度。</div>
+        </div>
       </div>
     </div>
   </div>
@@ -396,6 +406,6 @@
 
 <div class="cv-toast" id="cvToast"></div>
 
-<script src="./canvas.js?v=20261227j"></script>
+<script src="./canvas.js?v=20261227k"></script>
 </body>
 </html>
