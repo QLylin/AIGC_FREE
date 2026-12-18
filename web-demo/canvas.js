@@ -708,6 +708,123 @@
     });
   }
 
+  // ---------------------------------------------------------------- 意图图谱（Intent Graph）
+  // 一等公民的语义节点：角色/场景/风格/情绪/节奏/镜头。改一个意图时算出受影响的镜头闭包。
+  const INTENT_LABEL = { character: '角色', scene: '场景', style: '风格', emotion: '情绪', pacing: '节奏', camera: '镜头' };
+  S.intentGraph = { schema: 1, version: 0, intents: [] };
+  S.selectedIntent = '';
+
+  function closeIntentModal() { const m = $('cvIntentModal'); if (m) m.classList.add('hidden'); }
+
+  async function openIntentModal() {
+    const m = $('cvIntentModal');
+    if (!m) return;
+    m.classList.remove('hidden');
+    await loadIntentGraph();
+  }
+
+  async function loadIntentGraph() {
+    const cid = S.canvasId || await ensureCanvas();
+    if (!cid) return;
+    try {
+      const res = await cvFetch('/api/canvas/intents/' + encodeURIComponent(cid), { cache: 'no-store', headers: libHeaders() }, 1);
+      if (!res.ok) throw new Error('读取失败 ' + res.status);
+      S.intentGraph = await res.json();
+      renderIntentList();
+    } catch (err) {
+      const box = $('cvIntentList');
+      if (box) box.innerHTML = '<div class="cv-lib-empty">意图图谱加载失败：' + esc((err && err.message) || '未知错误') + '</div>';
+    }
+  }
+
+  function renderIntentList() {
+    const box = $('cvIntentList');
+    const meta = $('cvIntentMeta');
+    if (!box) return;
+    const list = (S.intentGraph && S.intentGraph.intents) || [];
+    if (meta) meta.textContent = list.length
+      ? ('版本 ' + (S.intentGraph.version || 0) + ' · ' + list.length + ' 个意图 · 点选查看影响')
+      : '把角色/风格/情绪作为独立节点管理（当前画布还没有意图）';
+    if (!list.length) {
+      box.innerHTML = '<div class="cv-lib-empty">还没有意图。从创作台导入画布会自动播种；也可点右上「＋ 新增」。</div>';
+      return;
+    }
+    box.innerHTML = list.map((it) => {
+      const label = INTENT_LABEL[it.type] || it.type;
+      const on = it.id === S.selectedIntent ? ' on' : '';
+      return '<div class="cv-intent-row' + on + '" data-intent="' + esc(it.id) + '">' +
+        '<span class="cv-intent-badge t-' + esc(it.type) + '">' + esc(label.slice(0, 1)) + '</span>' +
+        '<div class="cv-intent-main">' +
+          '<div class="cv-intent-name">' + esc(label) + ' · ' + esc(it.name || '') + '</div>' +
+          '<div class="cv-intent-val">' + esc(it.value || '') + '</div>' +
+          '<div class="cv-intent-meta">绑定 ' + ((it.bindings || []).length) + ' 个镜头 · v' + (it.version || 1) +
+            (it.source === 'seed' ? ' · 自动播种' : '') + '</div>' +
+        '</div></div>';
+    }).join('');
+  }
+
+  async function showIntentImpact(iid) {
+    S.selectedIntent = iid;
+    renderIntentList();
+    const out = $('cvIntentImpact');
+    if (!out) return;
+    out.innerHTML = '计算影响中…';
+    try {
+      const res = await cvFetch('/api/canvas/intents/' + encodeURIComponent(S.canvasId) + '/impact', {
+        method: 'POST', headers: libHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ intent_ids: [iid], edges: S.edges || [] }),
+      }, 1);
+      let d = {}; try { d = await res.json(); } catch (_) {}
+      if (!res.ok) throw new Error(d.detail || ('请求失败 ' + res.status));
+      const nodes = d.nodes || [];
+      const names = {};
+      (S.nodes || []).forEach((n) => { names[n.id] = n.note || n.type; });
+      out.innerHTML = nodes.length
+        ? ('改动这个意图会影响 <b>' + nodes.length + '</b> 个节点：' +
+           nodes.map((id) => '<span class="hit">' + esc(names[id] || id) + '</span>').join('、') +
+           '<br><span style="color:var(--muted)">其中 ' + ((d.direct || []).length) + ' 个直接绑定，' +
+           ((d.downstream || []).length) + ' 个沿连线间接受影响。</span>')
+        : '<span style="color:var(--muted)">这个意图还没有绑定镜头，改动它不会影响任何画面。</span>';
+    } catch (err) {
+      out.innerHTML = '影响计算失败：' + esc((err && err.message) || '未知错误');
+    }
+  }
+
+  function bindIntentUI() {
+    const b = $('cvIntentBtn');
+    if (b) b.addEventListener('click', openIntentModal);
+    const c = $('cvIntentClose');
+    if (c) c.addEventListener('click', closeIntentModal);
+    const m = $('cvIntentModal');
+    if (m) m.addEventListener('click', (e) => {
+      if (e.target.closest('[data-intentclose]')) { closeIntentModal(); return; }
+      const row = e.target.closest('[data-intent]');
+      if (row) { showIntentImpact(row.dataset.intent); return; }
+    });
+    const add = $('cvIntentAdd');
+    if (add) add.addEventListener('click', async () => {
+      const value = (window.prompt('新意图的内容（例如：冷色调霓虹 / 主角小林 / 缓慢推近）') || '').trim();
+      if (!value) return;
+      const next = JSON.parse(JSON.stringify(S.intentGraph || { intents: [] }));
+      next.intents = next.intents || [];
+      next.intents.push({ type: 'style', name: '新意图', value, bindings: [], enabled: true });
+      try {
+        const cid = S.canvasId || await ensureCanvas();
+        const d = await api('/api/canvas/intents/' + encodeURIComponent(cid), next);
+        S.intentGraph = d;
+        renderIntentList();
+        toast('已新增意图（后续步骤可在画布上把它绑到镜头）');
+      } catch (err) {
+        toast('新增失败：' + ((err && err.message) || '未知错误'), true);
+      }
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      const im = $('cvIntentModal');
+      if (im && !im.classList.contains('hidden')) { e.preventDefault(); closeIntentModal(); }
+    });
+  }
+
   // ---------------------------------------------------------------- 只读分享链接
   const SHARE_KIND_LABEL = { canvas: '画布', final: '成片', template: '模板' };
   S.lastExportFile = '';
@@ -3494,6 +3611,7 @@
     bindLibUI();
     bindCloudUI();
     bindTimelineUI();
+    bindIntentUI();
     panZoom();
     await loadConfig();
     try { $('cvKey').value = localStorage.getItem(KEY_STORE) || ''; } catch (_) { /* 无痕 */ }

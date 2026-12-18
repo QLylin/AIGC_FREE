@@ -23,6 +23,7 @@ python start.py            # 读取 PORT，默认 8000
 - `cloud.js`  云端账号与隐私隔离层：手机号验证码 / 微信扫码登录、云端记录与素材读写；登录后换取后端 HttpOnly 会话 Cookie
 - `auth.py`   服务端鉴权：云端 access_token 校验、内测邀请码、HMAC 会话 Cookie、请求归属识别
 - `limits.py` 内测防护阈值：滑动窗口限流、单账号并发保护、每日上传额度账本、磁盘水位与配额
+- `intents.py` 意图图谱：角色/场景/风格/情绪/节奏/镜头作为一等公民节点，独立存画布目录 `intents.json`，支持影响闭包（改一处只算受影响的镜头）
 - `legal.html` 内测版服务条款与隐私说明（`/legal`）
 - `ops_backup.py` 运维备份/恢复脚本（资产库、角色、分享、模板、任务与额度账本）
 - `vendor/workbuddy-cloud-sdk.js`  本地化的官方云服务 SDK（不依赖 CDN）
@@ -100,3 +101,16 @@ python ops_backup.py restore backups/xxx.tar.gz --work-dir work --yes
 
 - 常用环境变量：`AIGC_AUTH_MODE=cloud|dev`（`dev` 仅本地/回归测试，允许 `X-Owner-Id`）、`AIGC_CLOUD_ENDPOINT`、`AIGC_CLOUD_PUBLISHABLE_KEY`、`AIGC_SESSION_SECRET`（未配置时启动随机生成，重启会使已登录 Cookie 失效，线上务必显式配置）、`AIGC_SESSION_TTL`、`AIGC_COOKIE_SECURE=0/1`、`AIGC_INVITE_CODES`、`AIGC_RL_*`、`AIGC_DAILY_UPLOAD_MB`、`AIGC_OWNER_DISK_MB`、`AIGC_DISK_WATERMARK_MB`、`AIGC_VIDEO_QUEUE_MAX`、`AIGC_MAX_SESSIONS_PER_OWNER`、`AIGC_MAX_CANVAS_PER_OWNER`、`AIGC_RETENTION_HOURS`。
 - `/health` 返回 `build / auth_mode / disk_free_mb / active_jobs / video_queue_max / retention_hours / session_secret`，供发布与监控探活。
+
+## 意图图谱（P21 · 第一步：数据结构）
+
+把角色 / 场景 / 风格 / 情绪 / 节奏 / 镜头语言从「提示词里的词」提升为有稳定 ID、有版本、有绑定关系的一等公民节点。目标：改一个意图时只重生成相关镜头，其余保持像素级一致。
+
+- 数据独立存到画布目录的 `intents.json`，不并入 `canvas.json`：**旧画布没有该文件也能照常打开**（读到空图谱，零破坏兼容）。
+- 六类意图：`character / scene / style / emotion / pacing / camera`；每条含 `id / type / name / value / source / enabled / version / bindings`。
+- 从创作台「导入会话到画布」自动播种：会话风格 → style，各幕语气/运镜去重 → emotion/camera，角色名 → character；style 绑到全部视觉节点，emotion/camera 按「第 N 幕」绑到对应节点。
+- 版本与身份稳定：前端只提交 `type/value/bindings` 时，服务端按 `type+value` 复用上一版 `id`，内容没变不涨版本，避免误判。
+- 影响闭包：`POST /api/canvas/intents/{cid}/impact` 传入变更的意图 ID 与画布连线，返回 `direct`（直接绑定节点）+ `downstream`（沿 `from→to` 传递的依赖节点）。画布「意图」面板点选即可查看。
+- 接口：`GET /api/canvas/intents/{cid}`（旧画布返回空图）、`POST /api/canvas/intents/{cid}`（保存）、`POST .../impact`（闭包）；均按账号归属隔离，跨账号 404。
+
+> 当前为第一步：数据结构、持久化、播种、闭包计算与可视化已完成。把闭包接到「只重生成受影响节点」的实际执行、以及风格 DNA 自动抽取、版本分支/并排对比、预算感知调度，属后续步骤。

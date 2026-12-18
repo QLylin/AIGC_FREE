@@ -49,6 +49,7 @@ from pydantic import BaseModel, Field
 import agents
 import auth
 import free_media
+import intents
 import limits
 import media
 import pipeline
@@ -1212,7 +1213,7 @@ async def health():
     active_jobs = sum(1 for j in JOBS.values() if j.get("status") in ("queued", "running"))
     return {
         "ok": True, "version": 2,
-        "build": "v20261227f",
+        "build": "v20261227g",
         "auth_mode": auth.mode(),
         "disk_free_mb": round(limits.disk_free_mb(WORK_ROOT), 1),
         "active_jobs": active_jobs,
@@ -2982,6 +2983,90 @@ async def canvas_state(cid: str, request: Request):
     return state
 
 
+# ---------------------------------------------------------------- 意图图谱（一等公民的语义节点）
+# 独立存到画布目录的 intents.json，不并入 canvas.json：旧画布没有这个文件也能照常打开。
+
+def _intents_path(cid: str) -> tuple[Path | None, Path | None]:
+    """返回 (画布目录, intents.json 路径)。画布必须存在且归属当前账号。"""
+    d = _session_dir(cid)
+    if not d:
+        return None, None
+    # _session_dir 在 cloud 模式已按归属校验；dev 模式再补一层 hint 校验。
+    owner = _OWNER_CTX.get()
+    hint = _dir_owner_hint(d)
+    if owner and hint and hint != owner:
+        return None, None
+    return d, d / "intents.json"
+
+
+def _load_intents(p: Path, cid: str) -> dict:
+    if not p or not p.is_file():
+        return intents.empty_graph(cid)
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return intents.empty_graph(cid)
+    return intents.normalize_graph(raw, cid)
+
+
+def _save_intents(d: Path, p: Path, graph: dict) -> None:
+    tmp = d / f".intents.{uuid.uuid4().hex[:8]}.tmp"
+    tmp.write_text(json.dumps(graph, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(p)
+
+
+@app.get("/api/canvas/intents/{cid}")
+async def canvas_intents_get(cid: str, request: Request):
+    """读画布的意图图谱；旧画布无文件时返回空图（零破坏兼容）。"""
+    d, p = _intents_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    return _load_intents(p, cid)
+
+
+class IntentsSaveIn(BaseModel):
+    canvas_id: str = ""
+    intents: list = Field(default_factory=list)
+    version: int = 0
+
+
+@app.post("/api/canvas/intents/{cid}")
+async def canvas_intents_save(cid: str, req: IntentsSaveIn, request: Request):
+    """保存意图图谱。内容有变化才递增版本，纯刷新不产生新版本。"""
+    d, p = _intents_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    now = time.time()
+    prev = _load_intents(p, cid)
+    carried = intents.carry_over_ids(req.intents, prev)
+    incoming = intents.normalize_graph(
+        {"intents": carried, "version": req.version}, cid, now)
+    if intents.graph_changed(prev, incoming):
+        incoming["version"] = (prev.get("version") or 0) + 1
+        incoming["updated_at"] = now
+    else:
+        incoming["version"] = prev.get("version") or 0
+        incoming["updated_at"] = prev.get("updated_at") or now
+    _save_intents(d, p, incoming)
+    return {"ok": True, **incoming}
+
+
+class IntentsImpactIn(BaseModel):
+    intent_ids: list[str] = Field(default_factory=list)
+    nodes: list = Field(default_factory=list)
+    edges: list = Field(default_factory=list)
+
+
+@app.post("/api/canvas/intents/{cid}/impact")
+async def canvas_intents_impact(cid: str, req: IntentsImpactIn, request: Request):
+    """算变更闭包：哪些画布节点依赖了被修改的意图。前端据此高亮/只重生成相关镜头。"""
+    d, p = _intents_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    graph = _load_intents(p, cid)
+    return intents.impact_closure(graph, req.intent_ids, req.edges)
+
+
 @app.get("/api/canvas/history/{cid}")
 async def canvas_history(cid: str, request: Request):
     """画布云端历史版本列表（不含完整节点，只给摘要；取单个版本用 history/get）。"""
@@ -3628,8 +3713,26 @@ async def canvas_import_session(req: CanvasImportIn, request: Request):
              "nodes": nodes, "edges": edges, "seq": seq + 10, "view": {},
              "updated_at": time.time()}
     (cd / "canvas.json").write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    # 播种初始意图图谱：从会话风格 / 各幕情绪·运镜抽出语义节点并做初步绑定。
+    # 失败不影响导入本身（意图图谱是增量能力，旧数据没有也照常用）。
+    seed_count = 0
+    try:
+        sm = _load_meta(sd)
+        chars: list[str] = []
+        for sc in (req.scenes or []):
+            if isinstance(sc, dict):
+                for ch in (sc.get("characters") or []):
+                    if isinstance(ch, str) and ch.strip():
+                        chars.append(ch.strip())
+        seed = intents.seed_graph(cid, scene_meta, nodes, characters=chars,
+                                  style=str(sm.get("style") or ""))
+        if seed["intents"]:
+            _save_intents(cd, cd / "intents.json", seed)
+            seed_count = len(seed["intents"])
+    except Exception:  # noqa: BLE001
+        logger.warning("导入画布时播种意图图谱失败", exc_info=True)
     return {"ok": True, "canvas_id": cid, "url": f"/canvas?c={cid}",
-            "nodes": len(nodes), "videos": n_vid}
+            "nodes": len(nodes), "videos": n_vid, "intents": seed_count}
 
 
 def _canvas_nid(req: "CanvasNodeIn") -> str:

@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>画布工作流 · 智绘工坊</title>
-<link rel="stylesheet" href="./canvas.css?v=20261227f" />
+<link rel="stylesheet" href="./canvas.css?v=20261227g" />
 </head>
 <body>
 <header class="cv-top">
@@ -27,6 +27,7 @@
     <button class="cv-btn" id="cvBoardBtn" title="云端画布：换设备/换浏览器也能继续做">我的画布</button>
     <button class="cv-btn cv-btn-main" id="cvExportBtn" title="时间线精剪：裁剪、排序、替换镜头，加配音/BGM/字幕后导出成片">时间线导出</button>
     <button class="cv-btn" id="cvHistoryBtn" title="云端保存自动留存最近几版，可一键恢复">历史版本</button>
+    <button class="cv-btn" id="cvIntentBtn" title="意图图谱：角色/风格/情绪等作为独立节点管理，改一处只看受影响镜头">意图</button>
     <button class="cv-btn" id="cvShareBtn" title="生成只读分享链接：别人免登录可看，不能修改">分享</button>
     <button class="cv-btn" id="cvClear" title="清空画布">清空</button>
     <button class="cv-btn cv-retry hidden" id="cvRetry" title="只重跑上次运行失败的节点，已成功的节点不动">重试失败</button>
@@ -250,8 +251,24 @@
   </div>
 </div>
 
+<div class="cv-lib hidden" id="cvIntentModal" role="dialog" aria-modal="true" aria-label="意图图谱">
+  <div class="cv-lib-mask" data-intentclose="1"></div>
+  <div class="cv-lib-sheet cv-intent-sheet">
+    <header class="cv-lib-head">
+      <div class="cv-lib-title"><b>意图图谱</b><span id="cvIntentMeta">把角色/风格/情绪作为独立节点管理</span></div>
+      <div class="cv-lib-tools">
+        <button class="cv-btn" id="cvIntentAdd" title="新增一个意图节点">＋ 新增</button>
+        <button class="cv-btn" id="cvIntentClose" title="关闭">关闭</button>
+      </div>
+    </header>
+    <div class="cv-intent-tip" id="cvIntentTip">从创作台导入画布时会自动播种意图；选中意图可查看它影响的镜头。</div>
+    <div class="cv-intent-list" id="cvIntentList"><div class="cv-lib-empty">加载中…</div></div>
+    <div class="cv-intent-impact" id="cvIntentImpact"></div>
+  </div>
+</div>
+
 <div class="cv-toast" id="cvToast"></div>
 
-<script src="./canvas.js?v=20261227f"></script>
+<script src="./canvas.js?v=20261227g"></script>
 </body>
 </html>
