@@ -1019,6 +1019,222 @@
     });
   }
 
+  // ---------------------------------------------------------------- 版本 DAG（分支 / 回放 / 并排评选）
+  S.versionGraph = null;
+  S.selectedVersion = '';
+  S.versionChecked = new Set();
+
+  function closeVersionModal() { const m = $('cvVersionModal'); if (m) m.classList.add('hidden'); }
+
+  async function openVersionModal() {
+    const m = $('cvVersionModal');
+    if (!m) return;
+    m.classList.remove('hidden');
+    await loadVersions();
+  }
+
+  async function loadVersions() {
+    const cid = S.canvasId || await ensureCanvas();
+    if (!cid) return;
+    try {
+      const res = await cvFetch('/api/canvas/versions/' + encodeURIComponent(cid), { cache: 'no-store', headers: libHeaders() }, 1);
+      if (!res.ok) throw new Error('读取失败 ' + res.status);
+      S.versionGraph = await res.json();
+      if (!S.versionGraph.nodes.some((n) => n.id === S.selectedVersion)) {
+        S.selectedVersion = S.versionGraph.current || '';
+      }
+      S.versionChecked = new Set([...S.versionChecked].filter((id) => S.versionGraph.nodes.some((n) => n.id === id)));
+      renderVersionTree();
+    } catch (err) {
+      const box = $('cvVerTree');
+      if (box) box.innerHTML = '<div class="cv-lib-empty">版本 DAG 加载失败：' + esc((err && err.message) || '未知错误') + '</div>';
+    }
+  }
+
+  function renderVersionTree() {
+    const box = $('cvVerTree');
+    const g = S.versionGraph;
+    if (!box || !g) return;
+    const meta = $('cvVerMeta');
+    if (meta) meta.textContent = '项目级版本 DAG · v' + (g.version || 0) + ' · ' +
+      (g.nodes || []).length + ' 个版本 · ' + Object.keys(g.branches || {}).length + ' 条分支';
+    const list = g.nodes || [];
+    if (!list.length) {
+      box.innerHTML = '<div class="cv-lib-empty">还没有版本。点右上「＋ 新分支」把当前画布存成一个版本，之后可分叉 A/B/C 方案。</div>';
+      return;
+    }
+    // 树形缩进：按 parent 深度
+    const byParent = {};
+    list.forEach((n) => { (byParent[n.parent || '_root'] = byParent[n.parent || '_root'] || []).push(n); });
+    const lines = [];
+    const visit = (parentKey, depth, seen) => {
+      (byParent[parentKey] || []).forEach((n) => {
+        if (seen.has(n.id)) return;
+        seen.add(n.id);
+        const on = n.id === S.selectedVersion ? ' on' : '';
+        const arch = n.status === 'archived' ? ' archived' : '';
+        const cls = 'b-' + String(n.branch || 'main').toLowerCase().slice(0, 4);
+        const checked = S.versionChecked.has(n.id) ? ' checked' : '';
+        const score = n.score !== null && n.score !== undefined
+          ? '<span class="cv-ver-score">★ ' + n.score + '</span>' : '';
+        const isCur = n.id === g.current ? '<span style="color:#4a9d7f">当前</span>' : '';
+        lines.push('<div class="cv-ver-row' + on + arch + '" data-ver="' + esc(n.id) + '" style="margin-left:' + (depth * 18) + 'px">' +
+          '<input type="checkbox" data-vercheck="' + esc(n.id) + '"' + checked + ' />' +
+          '<span class="cv-ver-branch ' + cls + '">' + esc((n.branch || 'main').slice(0, 2).toUpperCase()) + '</span>' +
+          '<div class="cv-ver-main">' +
+            '<div class="cv-ver-label">' + esc(n.label || '未命名版本') + '</div>' +
+            (n.note ? '<div class="cv-ver-note">' + esc(n.note) + '</div>' : '') +
+            '<div class="cv-ver-meta">' + score + isCur +
+              (n.status === 'archived' ? '<span>已归档</span>' : '') +
+              (n.snapshot ? '<span>有快照</span>' : '') +
+              '<span class="cv-ver-ops">' +
+                '<button data-vercur="' + esc(n.id) + '" title="回放并设为当前">回放</button>' +
+                '<button data-verarch="' + esc(n.id) + '">' + (n.status === 'archived' ? '召回' : '归档') + '</button>' +
+              '</span>' +
+            '</div>' +
+          '</div></div>');
+        visit(n.id, depth + 1, seen);
+      });
+    };
+    visit('_root', 0, new Set());
+    box.innerHTML = lines.join('');
+  }
+
+  async function showVersionReplay(nodeId) {
+    const out = $('cvVerReplay');
+    if (!out) return;
+    out.innerHTML = '读取回放路径…';
+    const cid = S.canvasId || await ensureCanvas();
+    try {
+      const res = await api('/api/canvas/versions/' + encodeURIComponent(cid) + '/replay', { node_id: nodeId });
+      const steps = res.path || [];
+      out.innerHTML = steps.map((s, i) =>
+        '<div class="step' + (s.id === nodeId ? ' on' : '') + '">' +
+        (i + 1) + '. [' + esc(s.branch) + '] ' + esc(s.label) +
+        (s.node_count !== null && s.node_count !== undefined ? ' · ' + s.node_count + ' 节点' : '') + '</div>').join('') || '路径为空';
+    } catch (err) {
+      out.innerHTML = '回放读取失败：' + esc((err && err.message) || '未知错误');
+    }
+  }
+
+  async function doVersionCompare() {
+    const out = $('cvVerCompareOut');
+    const ids = [...S.versionChecked].slice(0, 4);
+    if (ids.length < 2) { toast('请勾选 2~4 个版本再评选', true); return; }
+    if (out) out.innerHTML = '评选中…';
+    const cid = S.canvasId || await ensureCanvas();
+    try {
+      const res = await api('/api/canvas/versions/' + encodeURIComponent(cid) + '/compare', { node_ids: ids });
+      const rows = res.rows || [];
+      out.innerHTML = '<div class="cv-ver-compare-items">' + rows.map((r) =>
+        '<div class="cv-ver-card' + (r.id === res.best ? ' best' : '') + '">' +
+          '<div class="t">[' + esc(r.branch) + '] ' + esc(r.label) + (r.id === res.best ? ' ★ 最优' : '') + '</div>' +
+          '<div class="d">评分：' + (r.score !== null && r.score !== undefined ? r.score : '未评') +
+            '<br>快照：' + (r.snapshot_state ? (r.snapshot_state.nodes || 0) + ' 节点' : '无') +
+            '<br>继承深度：' + (r.path_len || 0) + ' 步' +
+            (r.note ? '<br>' + esc(r.note) : '') + '</div>' +
+        '</div>').join('') + '</div>';
+    } catch (err) {
+      out.innerHTML = '评选失败：' + esc((err && err.message) || '未知错误');
+    }
+  }
+
+  function bindVersionUI() {
+    const b = $('cvVersionBtn');
+    if (b) b.addEventListener('click', openVersionModal);
+    const c = $('cvVerClose');
+    if (c) c.addEventListener('click', closeVersionModal);
+    const m = $('cvVersionModal');
+    if (m) m.addEventListener('click', async (e) => {
+      if (e.target.closest('[data-verclose]')) { closeVersionModal(); return; }
+      const chk = e.target.closest('[data-vercheck]');
+      if (chk) {
+        const id = chk.getAttribute('data-vercheck');
+        if (chk.checked) S.versionChecked.add(id); else S.versionChecked.delete(id);
+        return;
+      }
+      const cur = e.target.closest('[data-vercur]');
+      if (cur) {
+        const id = cur.getAttribute('data-vercur');
+        const cid = S.canvasId || await ensureCanvas();
+        try {
+          await api('/api/canvas/versions/' + encodeURIComponent(cid) + '/current', { node_id: id });
+          S.selectedVersion = id;
+          await loadVersions();
+          toast('已回放并设为当前版本');
+        } catch (err) { toast('回放失败：' + ((err && err.message) || '未知错误'), true); }
+        return;
+      }
+      const arch = e.target.closest('[data-verarch]');
+      if (arch) {
+        const id = arch.getAttribute('data-verarch');
+        const node = (S.versionGraph.nodes || []).find((n) => n.id === id);
+        const status = node && node.status === 'archived' ? 'active' : 'archived';
+        const cid = S.canvasId || await ensureCanvas();
+        try {
+          await api('/api/canvas/versions/' + encodeURIComponent(cid) + '/status', { node_id: id, status });
+          await loadVersions();
+          toast(status === 'archived' ? '已归档（可随时召回）' : '已召回');
+        } catch (err) { toast('操作失败：' + ((err && err.message) || '未知错误'), true); }
+        return;
+      }
+      const row = e.target.closest('[data-ver]');
+      if (row) {
+        S.selectedVersion = row.getAttribute('data-ver');
+        renderVersionTree();
+        showVersionReplay(S.selectedVersion);
+      }
+    });
+    const add = $('cvVerAdd');
+    if (add) add.addEventListener('click', async () => {
+      const label = (window.prompt('给这个版本起个名字（例如：方案A 冷调开场）') || '').trim();
+      if (!label) return;
+      const branch = (window.prompt('分支名（main / A / B / C，直接回车用 A）') || 'A').trim() || 'A';
+      const cid = S.canvasId || await ensureCanvas();
+      try {
+        const d = await api('/api/canvas/versions/' + encodeURIComponent(cid) + '/add', {
+          branch, label, intents_version: (S.intentGraph && S.intentGraph.version) || 0,
+          dna_version: (S.styleDna && S.styleDna.version) || 0,
+        });
+        S.versionGraph = d;
+        S.selectedVersion = d.current || '';
+        renderVersionTree();
+        toast('已派生版本（当前画布已留快照）');
+      } catch (err) { toast('新建分支失败：' + ((err && err.message) || '未知错误'), true); }
+    });
+    const cmp = $('cvVerCompare');
+    if (cmp) cmp.addEventListener('click', doVersionCompare);
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      const vm = $('cvVersionModal');
+      if (vm && !vm.classList.contains('hidden')) { e.preventDefault(); closeVersionModal(); }
+    });
+  }
+
+  // 创作记忆统一入口（窄屏顶栏收起三个面板按钮后，从侧栏进入）
+  function bindMemoryUI() {
+    const mb = $('cvMemoryBtn');
+    const mm = $('cvMemoryModal');
+    const close = () => { if (mm) mm.classList.add('hidden'); };
+    if (mb) mb.addEventListener('click', () => { if (mm) mm.classList.remove('hidden'); });
+    const mc = $('cvMemoryClose');
+    if (mc) mc.addEventListener('click', close);
+    if (mm) mm.addEventListener('click', (e) => {
+      if (e.target.closest('[data-memclose]')) { close(); return; }
+      const card = e.target.closest('[data-mem]');
+      if (!card) return;
+      close();
+      const which = card.getAttribute('data-mem');
+      if (which === 'intent') openIntentModal();
+      else if (which === 'dna') openDnaModal();
+      else if (which === 'version') openVersionModal();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (mm && !mm.classList.contains('hidden')) { e.preventDefault(); close(); }
+    });
+  }
+
   // ---------------------------------------------------------------- 只读分享链接
   const SHARE_KIND_LABEL = { canvas: '画布', final: '成片', template: '模板' };
   S.lastExportFile = '';
@@ -3807,6 +4023,8 @@
     bindTimelineUI();
     bindIntentUI();
     bindDnaUI();
+    bindVersionUI();
+    bindMemoryUI();
     panZoom();
     await loadConfig();
     try { $('cvKey').value = localStorage.getItem(KEY_STORE) || ''; } catch (_) { /* 无痕 */ }

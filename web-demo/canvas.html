@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>画布工作流 · 智绘工坊</title>
-<link rel="stylesheet" href="./canvas.css?v=20261227h" />
+<link rel="stylesheet" href="./canvas.css?v=20261227i" />
 </head>
 <body>
 <header class="cv-top">
@@ -29,6 +29,7 @@
     <button class="cv-btn" id="cvHistoryBtn" title="云端保存自动留存最近几版，可一键恢复">历史版本</button>
     <button class="cv-btn" id="cvIntentBtn" title="意图图谱：角色/风格/情绪等作为独立节点管理，改一处只看受影响镜头">意图</button>
     <button class="cv-btn" id="cvDnaBtn" title="风格 DNA：把色调/质感/运镜/音色固化成项目级设定，新镜头自动继承">风格DNA</button>
+    <button class="cv-btn" id="cvVersionBtn" title="版本分支：A/B/C 方案分叉、回放路径、并排评选、归档召回">版本分支</button>
     <button class="cv-btn" id="cvShareBtn" title="生成只读分享链接：别人免登录可看，不能修改">分享</button>
     <button class="cv-btn" id="cvClear" title="清空画布">清空</button>
     <button class="cv-btn cv-retry hidden" id="cvRetry" title="只重跑上次运行失败的节点，已成功的节点不动">重试失败</button>
@@ -50,6 +51,8 @@
   <button class="dock-item tpl" id="cvTplBtn" title="模板库：5 个场景模板 + 我的模板，一键铺好节点和连线"><i class="di di-tpl">✦</i><span>模板库<small>场景模板 + 我的模板</small></span></button>
   <div class="dock-head">资产</div>
   <button class="dock-item" id="cvLibBtn" title="资产库：生成过的图都在这里，可一键加入画布当首帧"><i class="di di-lib">库</i><span>资产库<small>用已存的图</small></span></button>
+  <div class="dock-head">创作记忆</div>
+  <button class="dock-item" id="cvMemoryBtn" title="意图图谱 / 风格 DNA / 版本分支"><i class="di di-lib">忆</i><span>创作记忆<small>意图·风格·分支</small></span></button>
   <div class="dock-foot">
     <label class="dock-key"><span>媒体密钥</span>
       <input id="cvKey" type="password" placeholder="留空=本地免费模型" autocomplete="off" />
@@ -302,8 +305,50 @@
   </div>
 </div>
 
+<div class="cv-lib hidden" id="cvVersionModal" role="dialog" aria-modal="true" aria-label="版本分支">
+  <div class="cv-lib-mask" data-verclose="1"></div>
+  <div class="cv-lib-sheet cv-ver-sheet">
+    <header class="cv-lib-head">
+      <div class="cv-lib-title"><b>版本分支</b><span id="cvVerMeta">把 A/B/C 方案分叉保存，回放路径并排评选</span></div>
+      <div class="cv-lib-tools">
+        <button class="cv-btn" id="cvVerAdd" title="当前画布派生一个新版本分支">＋ 新分支</button>
+        <button class="cv-btn" id="cvVerCompare" title="把勾选的版本并排评选">并排评选</button>
+        <button class="cv-btn" id="cvVerClose" title="关闭">关闭</button>
+      </div>
+    </header>
+    <div class="cv-ver-body">
+      <div class="cv-ver-tree" id="cvVerTree"><div class="cv-lib-empty">加载中…</div></div>
+      <div class="cv-ver-side">
+        <div class="cv-dna-block">
+          <div class="cv-dna-block-t">回放路径</div>
+          <div class="cv-ver-replay" id="cvVerReplay">点选一个版本，查看从最初到它的完整路径。</div>
+        </div>
+        <div class="cv-dna-block">
+          <div class="cv-dna-block-t">并排评选</div>
+          <div class="cv-ver-compare" id="cvVerCompareOut">勾选 2~4 个版本后点「并排评选」。</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="cv-lib hidden" id="cvMemoryModal" role="dialog" aria-modal="true" aria-label="创作记忆">
+  <div class="cv-lib-mask" data-memclose="1"></div>
+  <div class="cv-lib-sheet cv-mem-sheet">
+    <header class="cv-lib-head">
+      <div class="cv-lib-title"><b>创作记忆</b><span>把意图、风格与版本沉淀成可复用的资产</span></div>
+      <div class="cv-lib-tools"><button class="cv-btn" id="cvMemoryClose" title="关闭">关闭</button></div>
+    </header>
+    <div class="cv-mem-grid">
+      <button class="cv-mem-card" data-mem="intent"><b>意图图谱</b><span>角色 / 风格 / 情绪作为独立节点，改一处只看受影响镜头</span></button>
+      <button class="cv-mem-card" data-mem="dna"><b>风格 DNA</b><span>色调 / 质感 / 运镜 / 音色统一设定，新镜头自动继承</span></button>
+      <button class="cv-mem-card" data-mem="version"><b>版本分支</b><span>A/B/C 方案分叉、回放路径、并排评选与归档召回</span></button>
+    </div>
+  </div>
+</div>
+
 <div class="cv-toast" id="cvToast"></div>
 
-<script src="./canvas.js?v=20261227h"></script>
+<script src="./canvas.js?v=20261227i"></script>
 </body>
 </html>

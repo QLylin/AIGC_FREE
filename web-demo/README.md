@@ -25,6 +25,7 @@ python start.py            # 读取 PORT，默认 8000
 - `limits.py` 内测防护阈值：滑动窗口限流、单账号并发保护、每日上传额度账本、磁盘水位与配额
 - `intents.py` 意图图谱：角色/场景/风格/情绪/节奏/镜头作为一等公民节点，独立存画布目录 `intents.json`，支持影响闭包（改一处只算受影响的镜头）
 - `style_dna.py` 风格 DNA：色调/质感/景别/运镜/节奏/音色 + 视觉锚点图，独立存画布目录 `style_dna.json`，支持抽取、注入新幕与一致性对比
+- `versions.py` 版本 DAG：A/B/C 分支、回放路径、并排评选、归档召回，独立存画布目录 `versions.json`，引用 P18 的 history 快照
 - `legal.html` 内测版服务条款与隐私说明（`/legal`）
 - `ops_backup.py` 运维备份/恢复脚本（资产库、角色、分享、模板、任务与额度账本）
 - `vendor/workbuddy-cloud-sdk.js`  本地化的官方云服务 SDK（不依赖 CDN）
@@ -130,3 +131,19 @@ python ops_backup.py restore backups/xxx.tar.gz --work-dir work --yes
 - 接口：`GET /api/canvas/style-dna/{cid}`、`POST .../style-dna/{cid}`（保存）、`POST .../seed`、`POST .../extract`、`POST .../apply`、`POST .../consistency`。
 
 > 风格 DNA 的数据结构、抽取、播种、注入、一致性检查与可视化已完成。把锚点图真正接入多模态生成、一致性从「关键词弱匹配」升级为「视觉特征比对」，属后续步骤。
+
+## 版本 DAG（P23 · 第三步：分支 / 回放 / 并排评选）
+
+把「试了 A/B/C 三版，选一个，其余归档但可召回」变成一等公民。不重写 P18 已有的 `history/h-*.json` 快照与恢复机制，而是在其上加一层关系边（`versions.json`）。与风格 DNA 的分工：**风格 DNA 管「所有镜头该长成什么样」，版本 DAG 管「哪个方案被选中、其余怎么召回」**。
+
+- 数据独立存到画布目录的 `versions.json`：旧画布无文件时，用现有 history 快照自动播种一条 main 分支（不写盘），零破坏兼容。
+- 版本节点：`parent → children` 构成 DAG；`branch` 命名分支（main/A/B/C），每条分支有 head；状态 `active / archived`（归档不删除）；含评分、快照引用、意图/DNA 版本快照、标签。
+- 派生分支：`/add` 从当前分支 head 派生；未指定 parent 时自动挂在 current 下，保持一棵连通 DAG；`auto_snapshot=1` 时先把当前画布留档。
+- 回放：`/replay` 返回 root → 目标版本的完整路径（每步含标签与快照节点数），前端树视图可点选查看。
+- 并排评选：`/compare` 取 2~4 个版本的元信息 + 快照内容 + 分叉点，标出评分最优；前端勾选后并排展示。
+- 归档 / 召回：`/status` 切换 active ↔ archived；切换 current 用 `/current`。
+- 接口：`GET /api/canvas/versions/{cid}`、`POST .../{cid}/add|current|status|score|compare|replay`；均按账号归属隔离，跨账号 404。
+
+> 版本 DAG 的数据结构、派生、回放、评选、归档召回与可视化已完成。把「只重生成受影响节点」接到评选后的方案落地、以及真正的多模态成片并排播放，属后续步骤。
+
+> 窄屏（≤780px）顶栏空间有限，意图图谱 / 风格 DNA / 版本分支三个按钮会收起，统一从左侧「创作记忆」入口进入；桌面端顶栏直接可见。

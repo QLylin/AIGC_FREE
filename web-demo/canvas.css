@@ -534,7 +534,7 @@ a { color: var(--accent); text-decoration: none; }
 .cv-share-btns .cv-btn { height: 26px; padding: 0 8px; font-size: 11.5px; display: inline-flex; align-items: center; }
 #cvShareOpen.disabled { opacity: .45; pointer-events: none; }
 @media (max-width: 780px) {
-  #cvHistoryBtn { display: none; }
+  #cvHistoryBtn, #cvIntentBtn, #cvDnaBtn, #cvVersionBtn { display: none; }
   .cv-tpl-filter, .cv-share-new { padding-left: 12px; padding-right: 12px; }
   .cv-hist-list { padding: 10px 12px 14px; }
   .cv-hist-sheet, .cv-share-sheet { width: 100%; height: min(560px, 86vh); }
@@ -585,3 +585,42 @@ a { color: var(--accent); text-decoration: none; }
 .cv-dna-preview { padding: 8px 18px 14px; border-top: 1px solid var(--line); font-size: 11.5px; color: var(--muted); line-height: 1.6; }
 .cv-dna-preview b { color: var(--text); }
 @media (max-width: 780px) { .cv-dna-body { flex-direction: column; padding: 10px 12px; } .cv-dna-side { min-width: 0; } }
+
+/* ---- 版本 DAG（分支 / 回放 / 并排评选）---- */
+.cv-ver-sheet { width: min(960px, 96vw); height: min(720px, 90vh); }
+.cv-ver-body { flex: 1 1 auto; min-height: 0; display: flex; gap: 14px; padding: 12px 18px; overflow: auto; }
+.cv-ver-tree { flex: 1 1 56%; display: flex; flex-direction: column; gap: 6px; }
+.cv-ver-side { flex: 1 1 44%; min-width: 260px; display: flex; flex-direction: column; gap: 12px; }
+.cv-ver-row { border: 1px solid var(--line); border-radius: 10px; padding: 8px 11px; display: flex; gap: 9px; align-items: flex-start; background: #fff; cursor: pointer; }
+.cv-ver-row.on { border-color: #7a6cf0; box-shadow: 0 0 0 2px rgba(122,108,240,.12); }
+.cv-ver-row.archived { opacity: .6; }
+.cv-ver-branch { flex: none; min-width: 26px; height: 26px; border-radius: 7px; display: grid; place-items: center; font-size: 11px; font-weight: 700; color: #fff; background: #7a6cf0; padding: 0 6px; }
+.cv-ver-branch.b-main { background: #4a9d7f; } .cv-ver-branch.b-a { background: #3d8bbf; }
+.cv-ver-branch.b-b { background: #e07a5f; } .cv-ver-branch.b-c { background: #c99a2e; }
+.cv-ver-main { flex: 1 1 auto; min-width: 0; }
+.cv-ver-label { font-size: 13px; font-weight: 600; color: var(--text); }
+.cv-ver-note { font-size: 11px; color: var(--muted); margin-top: 2px; word-break: break-all; }
+.cv-ver-meta { font-size: 10.5px; color: var(--muted); margin-top: 4px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.cv-ver-meta input { vertical-align: middle; }
+.cv-ver-score { color: #c99a2e; font-weight: 700; }
+.cv-ver-ops { display: flex; gap: 4px; }
+.cv-ver-ops button { border: 1px solid var(--line); background: #fff; border-radius: 6px; font-size: 10.5px; padding: 2px 6px; cursor: pointer; color: var(--text-2); }
+.cv-ver-ops button:hover { border-color: #7a6cf0; color: #7a6cf0; }
+.cv-ver-replay, .cv-ver-compare { font-size: 11.5px; color: var(--text-2); line-height: 1.7; max-height: 180px; overflow: auto; }
+.cv-ver-replay .step { padding: 2px 0; }
+.cv-ver-replay .step.on { color: #7a6cf0; font-weight: 700; }
+.cv-ver-compare-items { display: flex; gap: 8px; flex-wrap: wrap; }
+.cv-ver-card { flex: 1 1 44%; min-width: 120px; border: 1px solid var(--line); border-radius: 8px; padding: 8px; background: #fafbff; }
+.cv-ver-card .t { font-size: 12px; font-weight: 700; color: var(--text); }
+.cv-ver-card .d { font-size: 10.5px; color: var(--muted); line-height: 1.6; margin-top: 3px; }
+.cv-ver-card.best { border-color: #c99a2e; background: #fffdf5; }
+@media (max-width: 780px) { .cv-ver-body { flex-direction: column; padding: 10px 12px; } .cv-ver-side { min-width: 0; } }
+
+/* ---- 创作记忆统一入口 ---- */
+.cv-mem-sheet { width: min(560px, 94vw); }
+.cv-mem-grid { display: grid; grid-template-columns: 1fr; gap: 10px; padding: 16px 18px 20px; }
+.cv-mem-card { text-align: left; border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; background: #fff; cursor: pointer; display: flex; flex-direction: column; gap: 5px; }
+.cv-mem-card:hover { border-color: #7a6cf0; box-shadow: 0 2px 12px rgba(122,108,240,.12); }
+.cv-mem-card b { font-size: 14px; color: var(--text); }
+.cv-mem-card span { font-size: 11.5px; color: var(--muted); line-height: 1.6; }
+@media (min-width: 720px) { .cv-mem-grid { grid-template-columns: repeat(3, 1fr); } }

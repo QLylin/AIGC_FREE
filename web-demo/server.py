@@ -52,6 +52,7 @@ import free_media
 import intents
 import limits
 import style_dna
+import versions
 import media
 import pipeline
 import qc
@@ -1214,7 +1215,7 @@ async def health():
     active_jobs = sum(1 for j in JOBS.values() if j.get("status") in ("queued", "running"))
     return {
         "ok": True, "version": 2,
-        "build": "v20261227h",
+        "build": "v20261227i",
         "auth_mode": auth.mode(),
         "disk_free_mb": round(limits.disk_free_mb(WORK_ROOT), 1),
         "active_jobs": active_jobs,
@@ -3229,6 +3230,222 @@ async def canvas_dna_consistency(cid: str, req: DnaConsistencyIn, request: Reque
             except Exception:  # noqa: BLE001
                 nodes = []
     return style_dna.consistency_report(dna, nodes)
+
+
+# ---------------------------------------------------------------- 版本 DAG（分支 / 回放 / 并排评选）
+# 在 P18 已有的 history/h-*.json 快照之上加一层关系边，独立存 versions.json。
+# 旧画布无文件返回空 DAG；不改动已有快照与恢复机制。
+
+def _versions_path(cid: str) -> tuple[Path | None, Path | None]:
+    """返回 (画布目录, versions.json 路径)。画布必须存在且归属当前账号。"""
+    d = _session_dir(cid)
+    if not d:
+        return None, None
+    owner = _OWNER_CTX.get()
+    hint = _dir_owner_hint(d)
+    if owner and hint and hint != owner:
+        return None, None
+    return d, d / "versions.json"
+
+
+def _list_canvas_snapshots(d: Path) -> list[dict]:
+    """列出画布的 history/h-*.json 快照摘要（供播种 DAG / 并排评选取内容）。"""
+    out: list[dict] = []
+    hd = d / "history"
+    if not hd.is_dir():
+        return out
+    try:
+        for fp in sorted(hd.glob("h-*.json")):
+            snap = json.loads(fp.read_text(encoding="utf-8"))
+            state = snap.get("state") or {}
+            out.append({
+                "id": fp.stem,
+                "saved_at": snap.get("saved_at") or 0,
+                "title": state.get("title") or "",
+                "nodes": len(state.get("nodes") or []),
+                "state": state,
+            })
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def _load_versions(p: Path, cid: str) -> dict:
+    if not p or not p.is_file():
+        return versions.empty_graph(cid)
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return versions.empty_graph(cid)
+    return versions.normalize_graph(raw, cid)
+
+
+def _save_versions(d: Path, p: Path, graph: dict) -> None:
+    tmp = d / f".versions.{uuid.uuid4().hex[:8]}.tmp"
+    tmp.write_text(json.dumps(graph, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(p)
+
+
+def _commit_versions(d: Path, p: Path, cid: str, prev: dict, nxt: dict) -> dict:
+    """统一提交：只有内容变化才递增版本并落盘。"""
+    if versions.graph_changed(prev, nxt):
+        nxt["version"] = (prev.get("version") or 0) + 1
+        nxt["updated_at"] = time.time()
+    else:
+        nxt["version"] = prev.get("version") or 0
+        nxt["updated_at"] = prev.get("updated_at") or time.time()
+    _save_versions(d, p, nxt)
+    return nxt
+
+
+@app.get("/api/canvas/versions/{cid}")
+async def canvas_versions_get(cid: str, request: Request):
+    """读版本 DAG；旧画布无 versions.json 时用现有历史快照播种一条 main 分支（不写盘）。"""
+    d, p = _versions_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    g = _load_versions(p, cid)
+    if not g["nodes"]:
+        snaps = _list_canvas_snapshots(d)
+        if snaps:
+            g = versions.seed_from_history(cid, snaps)
+    return g
+
+
+class VersionAddIn(BaseModel):
+    parent: str = ""
+    branch: str = "main"
+    label: str = ""
+    note: str = ""
+    snapshot: str = ""
+    refs: list = Field(default_factory=list)
+    score: int | None = None
+    intents_version: int = 0
+    dna_version: int = 0
+    tags: list = Field(default_factory=list)
+    auto_snapshot: bool = True   # 自动把当前画布状态存成一份 history 快照并引用
+
+
+@app.post("/api/canvas/versions/{cid}/add")
+async def canvas_versions_add(cid: str, req: VersionAddIn, request: Request):
+    """从某版本派生新版本（A/B/C 分支）。auto_snapshot=1 时先把当前画布留档。"""
+    d, p = _versions_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    prev = _load_versions(p, cid)
+    if not prev["nodes"]:
+        prev = versions.seed_from_history(cid, _list_canvas_snapshots(d))
+    # 未指定父版本时，默认从当前分支的 head 派生（维持一棵连贯的 DAG）
+    parent = req.parent.strip() or prev.get("current") or ""
+    snap = req.snapshot.strip()
+    if req.auto_snapshot and not snap:
+        spath = d / "canvas.json"
+        if spath.is_file():
+            try:
+                raw_old = spath.read_text(encoding="utf-8")
+                _canvas_keep_history(d, raw_old)
+                snaps = _list_canvas_snapshots(d)
+                if snaps:
+                    snap = snaps[-1]["id"]
+            except Exception:  # noqa: BLE001
+                logger.warning("派生版本时留存画布快照失败", exc_info=True)
+    nxt = versions.add_branch(
+        prev, parent, req.branch, req.label, snapshot=snap, refs=req.refs,
+        note=req.note, score=req.score, intents_version=req.intents_version,
+        dna_version=req.dna_version, tags=req.tags)
+    nxt["canvas_id"] = cid
+    result = _commit_versions(d, p, cid, prev, nxt)
+    return {"ok": True, **result}
+
+
+class VersionCurrentIn(BaseModel):
+    node_id: str = ""
+
+
+@app.post("/api/canvas/versions/{cid}/current")
+async def canvas_versions_current(cid: str, req: VersionCurrentIn, request: Request):
+    """切换当前版本（回放选中）。"""
+    d, p = _versions_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    prev = _load_versions(p, cid)
+    nxt = versions.set_current(prev, req.node_id)
+    result = _commit_versions(d, p, cid, prev, nxt)
+    return {"ok": True, **result}
+
+
+class VersionStatusIn(BaseModel):
+    node_id: str = ""
+    status: str = "active"
+
+
+@app.post("/api/canvas/versions/{cid}/status")
+async def canvas_versions_status(cid: str, req: VersionStatusIn, request: Request):
+    """归档 / 召回版本（归档不删除）。"""
+    d, p = _versions_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    prev = _load_versions(p, cid)
+    nxt = versions.set_status(prev, req.node_id, req.status)
+    result = _commit_versions(d, p, cid, prev, nxt)
+    return {"ok": True, **result}
+
+
+class VersionScoreIn(BaseModel):
+    scores: dict = Field(default_factory=dict)
+
+
+@app.post("/api/canvas/versions/{cid}/score")
+async def canvas_versions_score(cid: str, req: VersionScoreIn, request: Request):
+    """批量评选打分。"""
+    d, p = _versions_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    prev = _load_versions(p, cid)
+    nxt = versions.set_score(prev, req.scores)
+    result = _commit_versions(d, p, cid, prev, nxt)
+    return {"ok": True, **result}
+
+
+class VersionCompareIn(BaseModel):
+    node_ids: list[str] = Field(default_factory=list)
+
+
+@app.post("/api/canvas/versions/{cid}/compare")
+async def canvas_versions_compare(cid: str, req: VersionCompareIn, request: Request):
+    """并排评选：返回最多 4 个版本的元信息 + 快照内容 + 分叉点。"""
+    d, p = _versions_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    g = _load_versions(p, cid)
+    snaps = {s["id"]: s["state"] for s in _list_canvas_snapshots(d)}
+    return versions.compare(g, req.node_ids, snaps)
+
+
+class VersionReplayIn(BaseModel):
+    node_id: str = ""
+
+
+@app.post("/api/canvas/versions/{cid}/replay")
+async def canvas_versions_replay(cid: str, req: VersionReplayIn, request: Request):
+    """回放：返回 root → 目标版本的路径（每步含标签与快照）。"""
+    d, p = _versions_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    g = _load_versions(p, cid)
+    path_ids = versions.replay_path(g, req.node_id)
+    by_id = {n["id"]: n for n in g["nodes"]}
+    snaps = {s["id"]: s["state"] for s in _list_canvas_snapshots(d)}
+    steps = []
+    for vid in path_ids:
+        n = by_id[vid]
+        steps.append({
+            "id": vid, "label": n["label"], "branch": n["branch"],
+            "snapshot": n.get("snapshot"),
+            "node_count": len((snaps.get(n.get("snapshot") or "").get("nodes") or [])) if snaps.get(n.get("snapshot") or "") else None,
+            "created_at": n.get("created_at"),
+        })
+    return {"ok": True, "path": steps}
 
 
 @app.get("/api/canvas/history/{cid}")
