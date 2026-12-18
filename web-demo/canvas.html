@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>画布工作流 · 智绘工坊</title>
-<link rel="stylesheet" href="./canvas.css?v=20261227i" />
+<link rel="stylesheet" href="./canvas.css?v=20261227j" />
 </head>
 <body>
 <header class="cv-top">
@@ -30,6 +30,7 @@
     <button class="cv-btn" id="cvIntentBtn" title="意图图谱：角色/风格/情绪等作为独立节点管理，改一处只看受影响镜头">意图</button>
     <button class="cv-btn" id="cvDnaBtn" title="风格 DNA：把色调/质感/运镜/音色固化成项目级设定，新镜头自动继承">风格DNA</button>
     <button class="cv-btn" id="cvVersionBtn" title="版本分支：A/B/C 方案分叉、回放路径、并排评选、归档召回">版本分支</button>
+    <button class="cv-btn" id="cvBudgetBtn" title="预算调度：只重生成受影响节点，按预算切批次，控制花费">预算</button>
     <button class="cv-btn" id="cvShareBtn" title="生成只读分享链接：别人免登录可看，不能修改">分享</button>
     <button class="cv-btn" id="cvClear" title="清空画布">清空</button>
     <button class="cv-btn cv-retry hidden" id="cvRetry" title="只重跑上次运行失败的节点，已成功的节点不动">重试失败</button>
@@ -52,7 +53,7 @@
   <div class="dock-head">资产</div>
   <button class="dock-item" id="cvLibBtn" title="资产库：生成过的图都在这里，可一键加入画布当首帧"><i class="di di-lib">库</i><span>资产库<small>用已存的图</small></span></button>
   <div class="dock-head">创作记忆</div>
-  <button class="dock-item" id="cvMemoryBtn" title="意图图谱 / 风格 DNA / 版本分支"><i class="di di-lib">忆</i><span>创作记忆<small>意图·风格·分支</small></span></button>
+  <button class="dock-item" id="cvMemoryBtn" title="意图图谱 / 风格 DNA / 版本分支 / 预算调度"><i class="di di-lib">忆</i><span>创作记忆<small>意图·风格·分支·预算</small></span></button>
   <div class="dock-foot">
     <label class="dock-key"><span>媒体密钥</span>
       <input id="cvKey" type="password" placeholder="留空=本地免费模型" autocomplete="off" />
@@ -332,6 +333,51 @@
   </div>
 </div>
 
+<div class="cv-lib hidden" id="cvBudgetModal" role="dialog" aria-modal="true" aria-label="预算调度">
+  <div class="cv-lib-mask" data-bdclose="1"></div>
+  <div class="cv-lib-sheet cv-bd-sheet">
+    <header class="cv-lib-head">
+      <div class="cv-lib-title"><b>预算调度</b><span id="cvBdMeta">只重生成受影响节点，按预算切批次</span></div>
+      <div class="cv-lib-tools">
+        <button class="cv-btn" id="cvBdSave" title="保存预算设置">保存设置</button>
+        <button class="cv-btn" id="cvBdClose" title="关闭">关闭</button>
+      </div>
+    </header>
+    <div class="cv-bd-body">
+      <div class="cv-bd-config">
+        <div class="cv-dna-block">
+          <div class="cv-dna-block-t">预算与额度</div>
+          <label class="cv-bd-field">单次预算上限 <input id="cvBdBudget" type="number" min="1" max="1000000" value="100" /></label>
+          <label class="cv-bd-field">每日额度上限 <input id="cvBdDaily" type="number" min="1" max="1000000" value="500" /></label>
+          <label class="cv-bd-field">调度策略
+            <select id="cvBdStrategy">
+              <option value="dependency_first">依赖优先（先生成被依赖的）</option>
+              <option value="cheapest_first">成本优先（先出便宜的）</option>
+              <option value="scene_order">按镜头顺序</option>
+            </select>
+          </label>
+          <div class="cv-bd-usage" id="cvBdUsage">今日已用 0 · 剩余 500</div>
+        </div>
+        <div class="cv-dna-block">
+          <div class="cv-dna-block-t">增量重生成计划</div>
+          <div class="cv-bd-hint">从「意图」面板选变更的意图可自动算受影响镜头；也可在此直接选节点。生成计划后只会重生成计划内节点，其余像素级不动。</div>
+          <label class="cv-bd-field">受影响节点 ID（逗号分隔） <input id="cvBdNodes" type="text" placeholder="n1,n2,n3" /></label>
+          <div class="cv-bd-actions">
+            <button class="cv-btn" id="cvBdEstimate" title="只估算花费，不生成">估算花费</button>
+            <button class="cv-btn cv-btn-main" id="cvBdPlan" title="生成增量重生成计划">生成计划</button>
+          </div>
+        </div>
+      </div>
+      <div class="cv-bd-result">
+        <div class="cv-dna-block">
+          <div class="cv-dna-block-t">成本估算 / 执行计划</div>
+          <div class="cv-bd-out" id="cvBdOut">设置预算并生成计划后，这里显示要重生成的节点、花费与延后项。</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div class="cv-lib hidden" id="cvMemoryModal" role="dialog" aria-modal="true" aria-label="创作记忆">
   <div class="cv-lib-mask" data-memclose="1"></div>
   <div class="cv-lib-sheet cv-mem-sheet">
@@ -343,12 +389,13 @@
       <button class="cv-mem-card" data-mem="intent"><b>意图图谱</b><span>角色 / 风格 / 情绪作为独立节点，改一处只看受影响镜头</span></button>
       <button class="cv-mem-card" data-mem="dna"><b>风格 DNA</b><span>色调 / 质感 / 运镜 / 音色统一设定，新镜头自动继承</span></button>
       <button class="cv-mem-card" data-mem="version"><b>版本分支</b><span>A/B/C 方案分叉、回放路径、并排评选与归档召回</span></button>
+      <button class="cv-mem-card" data-mem="budget"><b>预算调度</b><span>只重生成受影响节点，按预算切批次，控制花费</span></button>
     </div>
   </div>
 </div>
 
 <div class="cv-toast" id="cvToast"></div>
 
-<script src="./canvas.js?v=20261227i"></script>
+<script src="./canvas.js?v=20261227j"></script>
 </body>
 </html>

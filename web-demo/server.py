@@ -48,6 +48,7 @@ from pydantic import BaseModel, Field
 
 import agents
 import auth
+import budget
 import free_media
 import intents
 import limits
@@ -1215,7 +1216,7 @@ async def health():
     active_jobs = sum(1 for j in JOBS.values() if j.get("status") in ("queued", "running"))
     return {
         "ok": True, "version": 2,
-        "build": "v20261227i",
+        "build": "v20261227j",
         "auth_mode": auth.mode(),
         "disk_free_mb": round(limits.disk_free_mb(WORK_ROOT), 1),
         "active_jobs": active_jobs,
@@ -3446,6 +3447,166 @@ async def canvas_versions_replay(cid: str, req: VersionReplayIn, request: Reques
             "created_at": n.get("created_at"),
         })
     return {"ok": True, "path": steps}
+
+
+# ---------------------------------------------------------------- 预算感知调度（增量重生成执行计划）
+# 与 intents.json / style_dna.json / versions.json 并列存 budget.json：旧画布无文件返回默认配置。
+# 把「意图图谱的影响闭包」接到执行上：只重生成受影响节点，按预算切批次、记录账本。
+
+def _budget_path(cid: str) -> tuple[Path | None, Path | None]:
+    """返回 (画布目录, budget.json 路径)。画布必须存在且归属当前账号。"""
+    d = _session_dir(cid)
+    if not d:
+        return None, None
+    owner = _OWNER_CTX.get()
+    hint = _dir_owner_hint(d)
+    if owner and hint and hint != owner:
+        return None, None
+    return d, d / "budget.json"
+
+
+def _load_budget(p: Path, cid: str) -> dict:
+    if not p or not p.is_file():
+        return budget.empty_config(cid)
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return budget.empty_config(cid)
+    return budget.normalize_config(raw, cid)
+
+
+def _save_budget(d: Path, p: Path, cfg: dict) -> None:
+    tmp = d / f".budget.{uuid.uuid4().hex[:8]}.tmp"
+    tmp.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(p)
+
+
+def _canvas_nodes_for_budget(d: Path) -> list:
+    """读画布当前节点列表（用于成本估算与计划），失败返回空。"""
+    sp = d / "canvas.json"
+    if not sp.is_file():
+        return []
+    try:
+        data = json.loads(sp.read_text(encoding="utf-8"))
+        nodes = data.get("nodes") or []
+        return [n for n in nodes if isinstance(n, dict)] if isinstance(nodes, list) else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+class BudgetSaveIn(BaseModel):
+    budget: int = 0
+    daily_limit: int = 0
+    strategy: str = ""
+
+
+@app.get("/api/canvas/budget/{cid}")
+async def canvas_budget_get(cid: str, request: Request):
+    """读预算配置；旧画布无文件返回默认配置（零破坏兼容）。"""
+    d, p = _budget_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    cfg = _load_budget(p, cid)
+    return {**cfg, "spent_today": budget.spent_today(cfg),
+            "remaining_today": budget.remaining_today(cfg)}
+
+
+@app.post("/api/canvas/budget/{cid}")
+async def canvas_budget_save(cid: str, req: BudgetSaveIn, request: Request):
+    """保存预算上限/每日额度/调度策略；内容变化才递增版本。"""
+    d, p = _budget_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    prev = _load_budget(p, cid)
+    patch = {"budget": req.budget, "daily_limit": req.daily_limit, "strategy": req.strategy}
+    incoming = budget.normalize_config({**prev, **patch}, cid)
+    if budget.config_changed(prev, incoming):
+        incoming["version"] = (prev.get("version") or 0) + 1
+        incoming["updated_at"] = time.time()
+        incoming["plans"] = prev.get("plans") or []
+        incoming["ledger"] = prev.get("ledger") or {}
+    _save_budget(d, p, incoming)
+    return {"ok": True, **incoming,
+            "spent_today": budget.spent_today(incoming),
+            "remaining_today": budget.remaining_today(incoming)}
+
+
+class BudgetEstimateIn(BaseModel):
+    node_ids: list[str] = Field(default_factory=list)
+
+
+@app.post("/api/canvas/budget/{cid}/estimate")
+async def canvas_budget_estimate(cid: str, req: BudgetEstimateIn, request: Request):
+    """估算指定节点的成本（不落盘）。前端在生成前预览花费用。"""
+    d, p = _budget_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    nodes = _canvas_nodes_for_budget(d)
+    wanted = {str(x) for x in (req.node_ids or [])}
+    selected = [n for n in nodes if wanted and str(n.get("id") or "") in wanted]
+    cfg = _load_budget(p, cid)
+    est = budget.estimate_nodes(selected)
+    return {**est, "remaining_today": budget.remaining_today(cfg)}
+
+
+class BudgetPlanIn(BaseModel):
+    intent_ids: list[str] = Field(default_factory=list)
+    node_ids: list[str] = Field(default_factory=list)
+    edges: list = Field(default_factory=list)
+    budget: int = 0
+    name: str = ""
+
+
+@app.post("/api/canvas/budget/{cid}/plan")
+async def canvas_budget_plan(cid: str, req: BudgetPlanIn, request: Request):
+    """生成增量重生成计划：只纳入影响闭包节点，按预算切批次；保存为 draft。"""
+    d, p = _budget_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    cfg = _load_budget(p, cid)
+    nodes = _canvas_nodes_for_budget(d)
+
+    impact = {"nodes": list(req.node_ids or [])}
+    if req.intent_ids:
+        igraph = _load_intents(d / "intents.json", cid)
+        closure = intents.impact_closure(igraph, req.intent_ids, req.edges)
+        # 若显式给了 node_ids，取交集；否则用闭包节点
+        if req.node_ids:
+            wanted = set(req.node_ids)
+            impact["nodes"] = [n for n in closure["nodes"] if n in wanted]
+        else:
+            impact["nodes"] = closure["nodes"]
+
+    plan = budget.make_plan(cfg, nodes, impact, req.edges,
+                            budget=req.budget or None, name=req.name)
+    cfg = budget.save_plan(cfg, plan)
+    _save_budget(d, p, cfg)
+    return {"ok": True, "plan": plan,
+            "spent_today": budget.spent_today(cfg),
+            "remaining_today": budget.remaining_today(cfg)}
+
+
+class BudgetAdvanceIn(BaseModel):
+    plan_id: str = ""
+    node_id: str = ""
+    status: str = "done"
+
+
+@app.post("/api/canvas/budget/{cid}/advance")
+async def canvas_budget_advance(cid: str, req: BudgetAdvanceIn, request: Request):
+    """推进计划节点状态；标记 done 时把成本记入当日账本。"""
+    d, p = _budget_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    cfg = _load_budget(p, cid)
+    plan = next((x for x in (cfg.get("plans") or []) if x.get("id") == req.plan_id), None)
+    if not plan:
+        raise HTTPException(404, "执行计划不存在或已过期")
+    cfg, plan = budget.advance_plan(cfg, plan, req.node_id, req.status)
+    _save_budget(d, p, cfg)
+    return {"ok": True, "plan": plan,
+            "spent_today": budget.spent_today(cfg),
+            "remaining_today": budget.remaining_today(cfg)}
 
 
 @app.get("/api/canvas/history/{cid}")

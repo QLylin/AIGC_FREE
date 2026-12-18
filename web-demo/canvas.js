@@ -1211,7 +1211,126 @@
     });
   }
 
-  // 创作记忆统一入口（窄屏顶栏收起三个面板按钮后，从侧栏进入）
+  // ---------------------------------------------------------------- 预算感知调度（增量重生成）
+  async function openBudgetModal() {
+    const m = $('cvBudgetModal');
+    if (!m) return;
+    m.classList.remove('hidden');
+    await loadBudgetConfig();
+  }
+
+  function closeBudgetModal() {
+    const m = $('cvBudgetModal');
+    if (m) m.classList.add('hidden');
+  }
+
+  async function loadBudgetConfig() {
+    const cid = S.canvasId || await ensureCanvas();
+    if (!cid) return;
+    try {
+      const res = await cvFetch('/api/canvas/budget/' + encodeURIComponent(cid), {
+        cache: 'no-store', headers: libHeaders(),
+      }, 1);
+      if (!res.ok) throw new Error('读取失败 ' + res.status);
+      const cfg = await res.json();
+      S.budgetConfig = cfg;
+      const b = $('cvBdBudget'), d = $('cvBdDaily'), s = $('cvBdStrategy');
+      if (b) b.value = cfg.budget || 100;
+      if (d) d.value = cfg.daily_limit || 500;
+      if (s) s.value = cfg.strategy || 'dependency_first';
+      renderBudgetUsage(cfg);
+    } catch (err) { toast('读取预算配置失败：' + ((err && err.message) || '未知错误'), true); }
+  }
+
+  function renderBudgetUsage(cfg) {
+    const u = $('cvBdUsage');
+    if (!u || !cfg) return;
+    u.textContent = '今日已用 ' + (cfg.spent_today || 0) + ' · 剩余 ' +
+      (cfg.remaining_today != null ? cfg.remaining_today : (cfg.daily_limit || 500));
+  }
+
+  function renderBudgetResult(title, rows, note) {
+    const out = $('cvBdOut');
+    if (!out) return;
+    const parts = [];
+    if (note) parts.push(note);
+    if (title) parts.push(title);
+    for (const r of (rows || [])) {
+      const tag = r.tag ? '<span class="cv-bd-tag ' + (r.tagClass || 'plan') + '">' + esc(r.tag) + '</span>' : '';
+      parts.push('<div class="cv-bd-row"><span>' + esc(r.label) + tag + '</span><b>' + esc(r.value) + '</b></div>');
+    }
+    out.innerHTML = parts.join('') || '暂无可展示结果。';
+  }
+
+  function bindBudgetUI() {
+    const b = $('cvBudgetBtn');
+    if (b) b.addEventListener('click', openBudgetModal);
+    const c = $('cvBdClose');
+    if (c) c.addEventListener('click', closeBudgetModal);
+    const m = $('cvBudgetModal');
+    if (m) m.addEventListener('click', (e) => { if (e.target.closest('[data-bdclose]')) closeBudgetModal(); });
+
+    const save = $('cvBdSave');
+    if (save) save.addEventListener('click', async () => {
+      const cid = S.canvasId || await ensureCanvas();
+      const budgetV = parseInt(($('cvBdBudget') || {}).value, 10);
+      const dailyV = parseInt(($('cvBdDaily') || {}).value, 10);
+      const strategy = ($('cvBdStrategy') || {}).value || 'dependency_first';
+      try {
+        const cfg = await api('/api/canvas/budget/' + encodeURIComponent(cid), {
+          budget: budgetV || 0, daily_limit: dailyV || 0, strategy,
+        });
+        S.budgetConfig = cfg;
+        renderBudgetUsage(cfg);
+        toast('预算设置已保存');
+      } catch (err) { toast('保存失败：' + ((err && err.message) || '未知错误'), true); }
+    });
+
+    const est = $('cvBdEstimate');
+    if (est) est.addEventListener('click', async () => {
+      const cid = S.canvasId || await ensureCanvas();
+      const ids = (($('cvBdNodes') || {}).value || '').split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean);
+      if (!ids.length) { toast('先填要估算的节点 ID', true); return; }
+      try {
+        const d = await api('/api/canvas/budget/' + encodeURIComponent(cid) + '/estimate', { node_ids: ids });
+        const rows = (d.rows || []).map((r) => ({ label: r.node_id + ' · ' + r.kind, value: r.cost + ' 点' }));
+        rows.push({ label: '合计', value: d.total + ' 点' });
+        renderBudgetResult('成本估算', rows, '今日剩余 ' + d.remaining_today + ' 点。估算仅供相对比较，不等于真实账单。');
+      } catch (err) { toast('估算失败：' + ((err && err.message) || '未知错误'), true); }
+    });
+
+    const plan = $('cvBdPlan');
+    if (plan) plan.addEventListener('click', async () => {
+      const cid = S.canvasId || await ensureCanvas();
+      const ids = (($('cvBdNodes') || {}).value || '').split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean);
+      const budgetV = parseInt(($('cvBdBudget') || {}).value, 10) || 0;
+      try {
+        const d = await api('/api/canvas/budget/' + encodeURIComponent(cid) + '/plan', {
+          node_ids: ids, budget: budgetV, name: '增量重生成',
+        });
+        const p = d.plan || {};
+        const rows = (p.steps || []).map((s) => ({
+          label: s.node_id + ' · ' + s.kind, value: s.cost + ' 点', tag: '执行', tagClass: 'plan',
+        }));
+        for (const nid of (p.deferred || [])) {
+          rows.push({ label: nid, value: '超出预算', tag: '延后', tagClass: 'wait' });
+        }
+        rows.push({ label: '本次计划花费', value: p.planned_cost + ' / ' + p.total_cost + ' 点' });
+        renderBudgetResult('增量重生成计划 · ' + (p.strategy || ''), rows,
+          '只重生成计划内节点，其余保持原样；延后项在提高预算或次日额度恢复后可再排。');
+        renderBudgetUsage(d);
+        toast('已生成计划（' + (p.steps || []).length + ' 个节点）');
+      } catch (err) { toast('生成计划失败：' + ((err && err.message) || '未知错误'), true); }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      const bm = $('cvBudgetModal');
+      if (bm && !bm.classList.contains('hidden')) { e.preventDefault(); closeBudgetModal(); }
+    });
+  }
+
+  // 创作记忆统一入口（窄屏顶栏收起面板按钮后，从侧栏进入）
   function bindMemoryUI() {
     const mb = $('cvMemoryBtn');
     const mm = $('cvMemoryModal');
@@ -1228,6 +1347,7 @@
       if (which === 'intent') openIntentModal();
       else if (which === 'dna') openDnaModal();
       else if (which === 'version') openVersionModal();
+      else if (which === 'budget') openBudgetModal();
     });
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape' || e.defaultPrevented) return;
@@ -4024,6 +4144,7 @@
     bindIntentUI();
     bindDnaUI();
     bindVersionUI();
+    bindBudgetUI();
     bindMemoryUI();
     panZoom();
     await loadConfig();
