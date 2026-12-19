@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>画布工作流 · 智绘工坊</title>
-<link rel="stylesheet" href="./canvas.css?v=20261227k" />
+<link rel="stylesheet" href="./canvas.css?v=20261227l" />
 </head>
 <body>
 <header class="cv-top">
@@ -31,6 +31,7 @@
     <button class="cv-btn" id="cvDnaBtn" title="风格 DNA：把色调/质感/运镜/音色固化成项目级设定，新镜头自动继承">风格DNA</button>
     <button class="cv-btn" id="cvVersionBtn" title="版本分支：A/B/C 方案分叉、回放路径、并排评选、归档召回">版本分支</button>
     <button class="cv-btn" id="cvBudgetBtn" title="预算调度：只重生成受影响节点，按预算切批次，控制花费">预算</button>
+    <button class="cv-btn" id="cvRouterBtn" title="意图路由：用一句话描述要改什么，自动识别意图、算影响节点、生成预算计划草案">意图路由</button>
     <button class="cv-btn" id="cvShareBtn" title="生成只读分享链接：别人免登录可看，不能修改">分享</button>
     <button class="cv-btn" id="cvClear" title="清空画布">清空</button>
     <button class="cv-btn cv-retry hidden" id="cvRetry" title="只重跑上次运行失败的节点，已成功的节点不动">重试失败</button>
@@ -400,12 +401,65 @@
       <button class="cv-mem-card" data-mem="dna"><b>风格 DNA</b><span>色调 / 质感 / 运镜 / 音色统一设定，新镜头自动继承</span></button>
       <button class="cv-mem-card" data-mem="version"><b>版本分支</b><span>A/B/C 方案分叉、回放路径、并排评选与归档召回</span></button>
       <button class="cv-mem-card" data-mem="budget"><b>预算调度</b><span>只重生成受影响节点，按预算切批次，控制花费</span></button>
+      <button class="cv-mem-card" data-mem="router"><b>意图路由</b><span>一句话描述改动，自动识别意图并生成预算计划草案</span></button>
+    </div>
+  </div>
+</div>
+
+<div class="cv-lib hidden" id="cvRouterModal" role="dialog" aria-modal="true" aria-label="意图路由">
+  <div class="cv-lib-mask" data-rtclose="1"></div>
+  <div class="cv-lib-sheet cv-rt-sheet">
+    <header class="cv-lib-head">
+      <div class="cv-lib-title"><b>意图路由</b><span id="cvRtMeta">一句话 → 意图 → 计划草案</span></div>
+      <div class="cv-lib-tools"><button class="cv-btn" id="cvRtClose" title="关闭">关闭</button></div>
+    </header>
+    <div class="cv-rt-body">
+      <div class="cv-rt-config">
+        <div class="cv-dna-block">
+          <div class="cv-dna-block-t">你想改什么</div>
+          <textarea id="cvRtText" rows="3" placeholder="例如：把第 1 幕换成雪景风格，只重生成这张图">把第 1 幕换成雪景风格</textarea>
+          <label class="cv-bd-field">识别方式
+            <select id="cvRtProvider">
+              <option value="auto">自动（Jev / Nemotron → 模型 → 规则，逐级降级）</option>
+              <option value="rules">规则（离线可用，无需密钥）</option>
+              <option value="llm">策划模型（结构化判断）</option>
+              <option value="jev">Jev 决策模型（需配置端点）</option>
+              <option value="nemotron">Nemotron 3.5 Decision（需配置端点）</option>
+            </select>
+          </label>
+          <details class="cv-rt-adv">
+            <summary>外部决策端点（Jev / Nemotron，可选）</summary>
+            <label class="cv-bd-field">Base URL <input id="cvRtBase" type="text" placeholder="https://openrouter.ai/api/v1" /></label>
+            <label class="cv-bd-field">模型 <input id="cvRtModel" type="text" placeholder="typesafe/jev-1.13" /></label>
+            <label class="cv-bd-field">密钥 <input id="cvRtKey" type="password" placeholder="留空则不启用外部 provider" /></label>
+            <div class="cv-bd-hint">不填就走规则/策划模型，功能不缺失。Jev 与 Nemotron 共用这组 OpenAI 兼容配置。</div>
+          </details>
+          <div class="cv-bd-actions">
+            <button class="cv-btn" id="cvRtPreview" title="只识别预览，不落盘">识别预览</button>
+            <button class="cv-btn cv-btn-main" id="cvRtDraft" title="识别并保存草案">生成草案</button>
+          </div>
+        </div>
+      </div>
+      <div class="cv-rt-result">
+        <div class="cv-dna-block">
+          <div class="cv-dna-block-t">识别结果 <span class="cv-bd-run-sub" id="cvRtConfidence">—</span></div>
+          <div class="cv-bd-out" id="cvRtIntent">输入一句话并点「识别预览」，这里显示动作、范围、置信度与来源。</div>
+        </div>
+        <div class="cv-dna-block">
+          <div class="cv-dna-block-t">计划草案 <span class="cv-bd-run-sub" id="cvRtGate">—</span></div>
+          <div class="cv-bd-out" id="cvRtDraftOut">草案会显示受影响节点、花费与执行项。采纳后进入预算面板即可执行。</div>
+          <div class="cv-bd-actions">
+            <button class="cv-btn cv-btn-main" id="cvRtAdopt" title="采纳草案为可执行计划">采纳为计划</button>
+            <button class="cv-btn" id="cvRtGoBudget" title="打开预算面板执行">去预算面板</button>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 </div>
 
 <div class="cv-toast" id="cvToast"></div>
 
-<script src="./canvas.js?v=20261227k"></script>
+<script src="./canvas.js?v=20261227l"></script>
 </body>
 </html>

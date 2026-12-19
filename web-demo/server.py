@@ -58,7 +58,8 @@ import versions
 import media
 import pipeline
 import qc
-from llm import PRESETS, LLMConfig, LLMError, chat as llm_chat, validate_base_url
+import router as router_mod
+from llm import PRESETS, LLMConfig, LLMError, chat as llm_chat, chat_json, validate_base_url
 from pipeline import PipelineConfig, PipelineError, run_pipeline
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -1217,7 +1218,7 @@ async def health():
     active_jobs = sum(1 for j in JOBS.values() if j.get("status") in ("queued", "running"))
     return {
         "ok": True, "version": 2,
-        "build": "v20261227k",
+        "build": "v20261227l",
         "auth_mode": auth.mode(),
         "disk_free_mb": round(limits.disk_free_mb(WORK_ROOT), 1),
         "active_jobs": active_jobs,
@@ -3605,6 +3606,208 @@ async def canvas_budget_advance(cid: str, req: BudgetAdvanceIn, request: Request
         raise HTTPException(404, "执行计划不存在或已过期")
     cfg, plan = budget.advance_plan(cfg, plan, req.node_id, req.status)
     _save_budget(d, p, cfg)
+    return {"ok": True, "plan": plan,
+            "spent_today": budget.spent_today(cfg),
+            "remaining_today": budget.remaining_today(cfg)}
+
+
+# ================================================================== P26 意图路由（快判层 + 动态规划）
+# 自然语言 → 受限意图（动作/范围/高风险）→ 置信度门禁 → 预算计划草案。
+# provider 可插拔：rules/llm/jev/nemotron，外部决策端点走 OpenAI 兼容协议并复用 SSRF 校验；
+# 任一外部 provider 不可用逐级降级到 rules，绝不成为单点依赖。草案独立存 router.json，
+# 采纳时才写进 budget.json 成为可执行计划。旧画布无文件返回空草案，零破坏兼容。
+
+def _router_path(cid: str) -> tuple[Path | None, Path | None]:
+    """返回 (画布目录, router.json 路径)。画布必须存在且归属当前账号。"""
+    d = _session_dir(cid)
+    if not d:
+        return None, None
+    owner = _OWNER_CTX.get()
+    hint = _dir_owner_hint(d)
+    if owner and hint and hint != owner:
+        return None, None
+    return d, d / "router.json"
+
+
+def _load_router(p: Path, cid: str) -> dict:
+    empty = {"schema": router_mod.SCHEMA, "canvas_id": cid,
+             "draft": None, "updated_at": 0, "history": []}
+    if not p or not p.is_file():
+        return empty
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return empty
+    out = dict(empty)
+    if isinstance(raw, dict):
+        d = router_mod.normalize_draft(raw.get("draft"))
+        out["draft"] = d
+        try:
+            out["updated_at"] = float(raw.get("updated_at") or 0)
+        except (TypeError, ValueError):
+            pass
+        hist = raw.get("history") if isinstance(raw.get("history"), list) else []
+        out["history"] = [x for x in
+                          (router_mod.normalize_draft(h) for h in hist[:10]) if x]
+    return out
+
+
+def _save_router(d: Path, p: Path, state: dict) -> None:
+    tmp = d / f".router.{uuid.uuid4().hex[:8]}.tmp"
+    tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(p)
+
+
+class RouterDecisionIn(BaseModel):
+    """外部决策端点（Jev / Nemotron）：OpenAI 兼容 Base URL + 模型 + 密钥。"""
+    base_url: str = ""
+    model: str = ""
+    api_key: str = ""
+
+
+class RouterRecognizeIn(BaseModel):
+    text: str = ""
+    provider: str = "auto"
+    llm: LLMIn | None = None
+    api_key: str = ""
+    jev: RouterDecisionIn | None = None
+    nemotron: RouterDecisionIn | None = None
+
+
+def _external_decider(cfg: "LLMConfig", name: str):
+    """把一个 OpenAI 兼容端点包装成 router 的 decide_fn（复用 chat_json 的 SSRF 校验与 JSON 修复）。"""
+    async def decide(state: str, questions: list) -> dict:
+        prompt = router_mod.build_decide_prompt(state, questions)
+        return await chat_json(cfg, router_mod.DECIDE_SYS, prompt, temperature=0.1)
+    return decide
+
+
+async def _prepare_router_providers(req: RouterRecognizeIn):
+    """按 provider 配置构造依赖。外部端点缺配置即留空，recognize 内部自动降级。"""
+    llm_cfg = resolve_llm(req.llm, req.api_key)
+    jev_fn = None
+    nemotron_fn = None
+    for name, item, slot in (("jev", req.jev, "jev"), ("nemotron", req.nemotron, "nemotron")):
+        if not item or not item.base_url or not item.model:
+            continue
+        key = normalize_api_key(item.api_key)
+        if not key:
+            continue
+        try:
+            cfg = LLMConfig(base_url=validate_base_url(item.base_url),
+                            model=item.model, api_key=key)
+        except LLMError:
+            continue
+        if slot == "jev":
+            jev_fn = _external_decider(cfg, name)
+        else:
+            nemotron_fn = _external_decider(cfg, name)
+    return llm_cfg, jev_fn, nemotron_fn
+
+
+@app.get("/api/canvas/router/{cid}")
+async def canvas_router_get(cid: str, request: Request):
+    """读意图路由状态；旧画布无文件返回空草案（零破坏兼容）。"""
+    d, p = _router_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    state = _load_router(p, cid)
+    return {**state,
+            "providers": list(router_mod.PROVIDERS),
+            "actions": [{"key": k, "desc": v} for k, v in router_mod.ACTIONS.items()]}
+
+
+@app.post("/api/canvas/router/{cid}/recognize")
+async def canvas_router_recognize(cid: str, req: RouterRecognizeIn, request: Request):
+    """只识别意图 + 生成草案预览，不落盘、不改画布。前端可反复试探。"""
+    d, p = _router_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    text = (req.text or "").strip()[:router_mod.MAX_TEXT]
+    if not text:
+        raise HTTPException(400, "请先描述你想改什么")
+    nodes = _canvas_nodes_for_budget(d)
+    candidates = router_mod.compress_candidates(nodes)
+    llm_cfg, jev_fn, nemotron_fn = await _prepare_router_providers(req)
+    intent = await router_mod.recognize(
+        text, candidates, req.provider,
+        llm_cfg=llm_cfg, jev_fn=jev_fn, nemotron_fn=nemotron_fn)
+    graph = _load_intents(d / "intents.json", cid)
+    cfg = _load_budget(_budget_path(cid)[1], cid)
+    state = _canvas_state_read(d)
+    edges = (state.get("edges") or []) if isinstance(state, dict) else []
+    draft = router_mod.build_draft(intent, graph=graph, nodes=nodes, edges=edges, cfg=cfg)
+    return {"ok": True, "intent": intent, "draft": draft, "candidates": candidates}
+
+
+class RouterDraftIn(RouterRecognizeIn):
+    pass
+
+
+@app.post("/api/canvas/router/{cid}/draft")
+async def canvas_router_draft(cid: str, req: RouterDraftIn, request: Request):
+    """识别 + 生成草案并落盘 router.json（不执行、不写画布）。"""
+    d, p = _router_path(cid)
+    if not d or not p:
+        raise HTTPException(404, "画布不存在或无权访问")
+    text = (req.text or "").strip()[:router_mod.MAX_TEXT]
+    if not text:
+        raise HTTPException(400, "请先描述你想改什么")
+    nodes = _canvas_nodes_for_budget(d)
+    candidates = router_mod.compress_candidates(nodes)
+    llm_cfg, jev_fn, nemotron_fn = await _prepare_router_providers(req)
+    intent = await router_mod.recognize(
+        text, candidates, req.provider,
+        llm_cfg=llm_cfg, jev_fn=jev_fn, nemotron_fn=nemotron_fn)
+    graph = _load_intents(d / "intents.json", cid)
+    cfg = _load_budget(_budget_path(cid)[1], cid)
+    state = _canvas_state_read(d)
+    edges = (state.get("edges") or []) if isinstance(state, dict) else []
+    draft = router_mod.build_draft(intent, graph=graph, nodes=nodes, edges=edges, cfg=cfg)
+    store = _load_router(p, cid)
+    store["draft"] = draft
+    hist = [h for h in (store.get("history") or []) if h.get("id") != draft["id"]]
+    if store.get("draft"):
+        hist.insert(0, store["draft"])
+    store["history"] = hist[:10]
+    store["updated_at"] = time.time()
+    _save_router(d, p, store)
+    return {"ok": True, "intent": intent, "draft": draft}
+
+
+class RouterAdoptIn(BaseModel):
+    draft_id: str = ""
+    budget: int = 0
+    name: str = ""
+
+
+@app.post("/api/canvas/router/{cid}/adopt")
+async def canvas_router_adopt(cid: str, req: RouterAdoptIn, request: Request):
+    """采纳草案：把它转成 budget.json 里的正式计划，供既有预算面板/批次执行器使用。"""
+    rd, rp = _router_path(cid)
+    bd, bp = _budget_path(cid)
+    if not rd or not rp or not bd or not bp:
+        raise HTTPException(404, "画布不存在或无权访问")
+    store = _load_router(rp, cid)
+    draft = store.get("draft")
+    if not draft:
+        raise HTTPException(404, "没有可采纳的草案")
+    if req.draft_id and draft.get("id") != req.draft_id:
+        raise HTTPException(404, "草案不存在或已被替换")
+    if draft.get("gate") == router_mod.GATE_FALLBACK:
+        raise HTTPException(400, "低置信草案不能直接采纳，请补充说明或改用手动计划")
+    plan = dict(draft.get("plan") or {})
+    if not isinstance(plan, dict) or not plan.get("steps"):
+        raise HTTPException(400, "草案里没有可执行节点")
+    plan["id"] = budget.new_id()
+    plan["name"] = (req.name or "").strip()[:60] or f"意图生成 · {draft.get('action', '')}"
+    if req.budget > 0:
+        plan["budget"] = int(req.budget)
+    plan["source"] = {"router": draft.get("provider"), "action": draft.get("action"),
+                      "confidence": draft.get("confidence"), "gate": draft.get("gate")}
+    cfg = _load_budget(bp, cid)
+    cfg = budget.save_plan(cfg, plan)
+    _save_budget(bd, bp, cfg)
     return {"ok": True, "plan": plan,
             "spent_today": budget.spent_today(cfg),
             "remaining_today": budget.remaining_today(cfg)}

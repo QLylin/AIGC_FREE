@@ -1338,6 +1338,151 @@
     out.innerHTML = parts.join('') || '暂无可展示结果。';
   }
 
+  // ---------------------------------------------------------------- 意图路由（快判层 + 动态规划草案）
+  const RT_ACTION_CN = {
+    restyle: '改风格', revise_scene: '改某幕内容', regenerate_node: '重生成节点',
+    pick_variant: '切换候选', export: '导出成片', ask: '需要补充信息',
+  };
+  const RT_GATE_CN = { auto: '高置信 · 可自动', confirm: '需确认', fallback: '低置信 · 需补充' };
+  S.routerDraft = null;
+
+  async function openRouterModal() {
+    const m = $('cvRouterModal');
+    if (!m) return;
+    m.classList.remove('hidden');
+    await loadRouterState();
+  }
+
+  function closeRouterModal() {
+    const m = $('cvRouterModal');
+    if (m) m.classList.add('hidden');
+  }
+
+  async function loadRouterState() {
+    const cid = S.canvasId || await ensureCanvas();
+    if (!cid) return;
+    try {
+      const d = await getJsonNoCache('/api/canvas/router/' + encodeURIComponent(cid));
+      S.routerDraft = d.draft || null;
+      const meta = $('cvRtMeta');
+      if (meta) meta.textContent = '一句话 → 意图 → 计划草案 · ' +
+        (d.providers || []).length + ' 种识别方式';
+      if (S.routerDraft) renderRouterDraft(S.routerDraft);
+    } catch (_) { /* 旧服务未升级时静默 */ }
+  }
+
+  function routerProviderPayload() {
+    const provider = ($('cvRtProvider') || {}).value || 'auto';
+    const base = (($('cvRtBase') || {}).value || '').trim();
+    const model = (($('cvRtModel') || {}).value || '').trim();
+    const key = (($('cvRtKey') || {}).value || '').trim();
+    const ext = (base && model) ? { base_url: base, model, api_key: key } : null;
+    return {
+      text: ($('cvRtText') || {}).value || '',
+      provider,
+      jev: ext,
+      nemotron: ext,
+    };
+  }
+
+  function renderRouterIntent(intent, draft) {
+    const box = $('cvRtIntent');
+    const conf = $('cvRtConfidence');
+    if (!box || !intent) return;
+    const slots = intent.slots || {};
+    const lines = [
+      '动作：' + (RT_ACTION_CN[intent.action] || intent.action),
+      '范围：' + ((slots.node_ids || []).length ? slots.node_ids.join(', ')
+        : (slots.scene ? '第 ' + slots.scene + ' 幕' : '未指定')),
+      '来源：' + (intent.provider || '-') +
+        (intent.degraded_from && intent.degraded_from.length ? '（已降级：' + intent.degraded_from.join('、') + '）' : ''),
+      '理由：' + (intent.reason || '-'),
+    ];
+    if (slots.desired) lines.push('改动描述：' + slots.desired);
+    box.textContent = lines.join('\n');
+    if (conf) conf.textContent = '置信 ' + Math.round((intent.confidence || 0) * 100) + '%';
+    if (draft) renderRouterDraft(draft);
+  }
+
+  function renderRouterDraft(draft) {
+    const box = $('cvRtDraftOut');
+    const gate = $('cvRtGate');
+    if (!box) return;
+    if (!draft || !draft.plan) {
+      box.textContent = '草案会显示受影响节点、花费与执行项。采纳后进入预算面板即可执行。';
+      if (gate) gate.textContent = '—';
+      return;
+    }
+    const steps = draft.plan.steps || [];
+    const deferred = draft.plan.deferred || [];
+    const lines = [
+      '目标节点：' + ((draft.resolved && draft.resolved.nodes || []).join(', ') || '无'),
+      '来源：' + ((draft.resolved && draft.resolved.source) || '-'),
+      '执行项：' + (steps.length ? steps.map((s) => s.node_id + '(' + s.kind + ',' + s.cost + ')').join('、') : '无'),
+      '延后项：' + (deferred.length ? deferred.join(', ') : '无'),
+      '预计花费：' + (draft.plan.planned_cost || 0) + ' 点',
+    ];
+    box.textContent = lines.join('\n');
+    if (gate) {
+      gate.textContent = RT_GATE_CN[draft.gate] || draft.gate;
+      gate.className = 'cv-rt-badge ' + (draft.gate || 'fallback');
+    }
+    const adopt = $('cvRtAdopt');
+    if (adopt) adopt.disabled = draft.gate === 'fallback' || !steps.length;
+  }
+
+  async function routerRecognize(save) {
+    const cid = S.canvasId || await ensureCanvas();
+    if (!cid) return;
+    const text = (($('cvRtText') || {}).value || '').trim();
+    if (!text) { toast('先描述你想改什么', true); return; }
+    const payload = routerProviderPayload();
+    payload.text = text;
+    try {
+      const d = await api('/api/canvas/router/' + encodeURIComponent(cid) +
+        (save ? '/draft' : '/recognize'), payload);
+      if (save) {
+        S.routerDraft = d.draft;
+        renderRouterIntent(d.intent, d.draft);
+        toast(d.draft && d.draft.gate === 'auto' ? '草案已生成（高置信，可直接采纳）' : '草案已生成，请确认后再采纳');
+      } else {
+        renderRouterIntent(d.intent, d.draft);
+      }
+    } catch (err) { toast('识别失败：' + ((err && err.message) || '未知错误'), true); }
+  }
+
+  function bindRouterUI() {
+    const b = $('cvRouterBtn');
+    if (b) b.addEventListener('click', openRouterModal);
+    const c = $('cvRtClose');
+    if (c) c.addEventListener('click', closeRouterModal);
+    const m = $('cvRouterModal');
+    if (m) m.addEventListener('click', (e) => { if (e.target.closest('[data-rtclose]')) closeRouterModal(); });
+    const preview = $('cvRtPreview');
+    if (preview) preview.addEventListener('click', () => routerRecognize(false));
+    const draft = $('cvRtDraft');
+    if (draft) draft.addEventListener('click', () => routerRecognize(true));
+    const adopt = $('cvRtAdopt');
+    if (adopt) adopt.addEventListener('click', async () => {
+      const cid = S.canvasId || await ensureCanvas();
+      if (!S.routerDraft) { toast('先生成草案', true); return; }
+      try {
+        const d = await api('/api/canvas/router/' + encodeURIComponent(cid) + '/adopt', {
+          draft_id: S.routerDraft.id,
+        });
+        S.budgetConfig = S.budgetConfig || {};
+        toast('已采纳为预算计划，去预算面板执行');
+        renderRouterDraft(S.routerDraft);
+      } catch (err) { toast('采纳失败：' + ((err && err.message) || '未知错误'), true); }
+    });
+    const go = $('cvRtGoBudget');
+    if (go) go.addEventListener('click', () => { closeRouterModal(); openBudgetModal(); });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (m && !m.classList.contains('hidden')) { e.preventDefault(); closeRouterModal(); }
+    });
+  }
+
   function bindBudgetUI() {
     const b = $('cvBudgetBtn');
     if (b) b.addEventListener('click', openBudgetModal);
@@ -1478,6 +1623,7 @@
       else if (which === 'dna') openDnaModal();
       else if (which === 'version') openVersionModal();
       else if (which === 'budget') openBudgetModal();
+      else if (which === 'router') openRouterModal();
     });
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape' || e.defaultPrevented) return;
@@ -4275,6 +4421,7 @@
     bindDnaUI();
     bindVersionUI();
     bindBudgetUI();
+    bindRouterUI();
     bindMemoryUI();
     panZoom();
     await loadConfig();

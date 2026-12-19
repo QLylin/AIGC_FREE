@@ -250,7 +250,25 @@ def normalize_plan(raw: dict) -> dict | None:
         "steps": steps,
         "deferred": [_clean(x, 64) for x in (raw.get("deferred") or []) if str(x).strip()][:MAX_NODES],
         "status": _clean(raw.get("status"), 16) or "draft",
+        "source": _clean_source(raw.get("source")),
     }
+
+
+def _clean_source(value) -> dict:
+    """保留计划来源标记（如意图路由的 provider/action/gate），供追溯；仅接受受限 dict。"""
+    if not isinstance(value, dict):
+        return {}
+    out = {}
+    for k in ("router", "action", "gate", "name"):
+        v = value.get(k)
+        if v not in (None, ""):
+            out[k] = _clean(v, 40)
+    if "confidence" in value:
+        try:
+            out["confidence"] = max(0.0, min(1.0, float(value["confidence"])))
+        except (TypeError, ValueError):
+            pass
+    return out
 
 
 def _scene_index(note) -> int:
